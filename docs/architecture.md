@@ -49,7 +49,7 @@ MAC 不重新实现以上控制语义。升级 Codex 版本时先更新源码映
 | Codex app-server client | 透明传输 thread/turn/event/server-request，不解释业务阶段 |
 | ProjectService | 保存项目、Root thread identity、问题、通知、成本和展示投影 |
 | Feishu adapter | 把用户消息 steer 到活跃 turn，或启动新 turn；把原生问题和事件渲染为卡片 |
-| External agent adapter | 把 Claude Code、Codex、Kimi、Pi 等后端包装成 Root Agent 可调用的额外执行工具 |
+| External agent adapter | 把 Claude Code 和 Kimi 等后端包装成 Root Agent 可调用的额外执行工具 |
 | Runtime/hosting | 单一受管服务进程、服务地址、日志、计费与恢复 |
 
 不存在以下组件：
@@ -110,8 +110,7 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
 
 ## 外部 provider 选择
 
-- `run_external_agent` 的 `provider` 由 Root Agent 在调用时显式选择，runtime 严格执行该
-  provider，不静默 fallback。
+- `run_external_agent` 的 `provider` 由 Root Agent 在调用时显式选择；provider 不可用时，runtime 会回退到 `claude_code`。
 - 工具向 Root 提供启用状态、非敏感配置说明，以及最近执行的进程完成率、平均耗时、平均
   工具调用数和已报告成本；这些指标只说明执行后端是否正常返回，不等于产物语义验收通过，
   且不暴露其他项目的任务内容。
