@@ -32,7 +32,7 @@ MAC 是本机 coding agent 的移动端项目宿主。一个项目绑定一个�
 - 用户运行中补充内容使用 `turn/steer`，idle 后继续同一 thread；
 - 原生 `request_user_input` 显示为飞书选择/输入卡，并在原 turn 中继续；
 - 一轮结束后项目保持可迭代，支持新建、修改、debug 和已有目录继续开发；
-- Claude Code、Kimi 和 Pi 通过额外后端适配器供 Root Agent 按需调用。
+- Claude Code、Kimi、Codex 和 Pi 通过额外后端适配器供 Root Agent 按需调用。
 
 MAC 不包含固定的需求→架构→编码→测试状态机，也没有额外 Coordinator Agent。
 
