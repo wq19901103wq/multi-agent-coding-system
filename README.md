@@ -571,6 +571,7 @@ FakeRuntime、注入接口、脚本终态或健康接口不能替代 T5–T9。
 | --- | --- |
 | [飞书接入](docs/feishu_onboarding.md) | 配置机器人、多账号和消息通道 |
 | [架构](docs/architecture.md) | 了解 runtime、Root、Owner 与持久化职责 |
+| [Agent 调用关系图](docs/agent-collaboration.md) | 查看 Project Lead 如何委派任务、Owner 何时介入，以及后台任务如何衔接 |
 | [设计原则](docs/mac-design-principles.md) | 理解不重写 provider 执行循环等边界 |
 | [交互规范](docs/interaction-spec.md) | 核对项目、消息、审批和卡片的预期行为 |
 | [安全与隐私](SECURITY.md) | 部署、目录权限、凭据、历史数据和发布前检查 |
