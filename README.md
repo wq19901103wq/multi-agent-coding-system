@@ -23,6 +23,7 @@ MAC 是本机 coding agent 的移动端项目宿主。一个项目绑定一个�
 - **项目复盘** 由 Project Lead 写进原结果汇报，简记有效做法、错误、影响、防复发措施和待验事项。单次指令与选择留在项目历史，长期原则保留真人来源并按需读取。
 
 [查看开发分支的完整架构说明](https://github.com/wq19901103wq/multi-agent-coding-system/blob/codex/rebuild-core/README.md#架构与核心概念)
+· [查看开发分支的 Agent 调用关系图](https://github.com/wq19901103wq/multi-agent-coding-system/blob/codex/rebuild-core/docs/agent-collaboration.md)
 
 ## 核心行为
 
