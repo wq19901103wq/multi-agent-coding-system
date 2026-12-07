@@ -3,7 +3,7 @@
 用户可观察的命令、卡片和状态语义以 [interaction-spec.md](interaction-spec.md) 为实施与验收基线；
 本文只说明支撑这些行为的技术边界。
 
-开发分支的执行委派与 Project Owner 介入流程见 [Agent 调用关系图](https://github.com/wq19901103wq/multi-agent-coding-system/blob/codex/rebuild-core/docs/agent-collaboration.md)。
+开发分支的执行委派与 Project Owner 介入流程见 [Agent 调用关系图](agent-collaboration.md)。
 
 ## 结论
 
