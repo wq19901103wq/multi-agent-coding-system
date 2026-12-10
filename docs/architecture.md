@@ -39,6 +39,86 @@ flowchart LR
     X --> E
 ```
 
+## 系统全景
+
+完整分层视图（自治层已停用，见下节）：
+
+```mermaid
+flowchart TB
+    subgraph USER["用户层"]
+        U["飞书真人用户<br/>消息 / 卡片选择"]
+        OWN["隔离 Project Owner<br/>独立临时 Thread，只读治理"]
+    end
+    subgraph ACCESS["接入层"]
+        FH["Feishu 处理器 handlers.py<br/>事件 + 卡片回调 + 多 Bot 账号"]
+        FB["Feishu Bridge<br/>API 调用 / outbox 投递"]
+        FC["卡片构造 card.py<br/>schema 2.0"]
+    end
+    subgraph COMPOSE["组合层"]
+        API["app 组合 api/main.py<br/>路由 + 后台 drain 任务"]
+        OR["orchestrator.py<br/>兼容 facade，不承担编排决策"]
+    end
+    subgraph CORE["执行内核"]
+        RA["RootAgentEngine<br/>持久 Project Lead Thread 宿主"]
+        RT["ProjectLeadRuntime 注册表<br/>codex / kimi_code / claude_code / dsh"]
+        EXT["外部 CLI provider<br/>run_external_agent / _agents"]
+        CHILD["Codex 原生 Child Agent<br/>analyst / reviewer / git / delivery_acceptance"]
+    end
+    subgraph AUTO["自治层（2026-12-11 停用）"]
+        DD["demand_discovery<br/>v1 信号 → 提案卡"]
+        DM["demand_mining<br/>LLM 对话提炼"]
+        W["agent_work_items<br/>提案台账"]
+        AD["auto_delegation<br/>自动接续裁决"]
+    end
+    subgraph PERSIST["持久化"]
+        DB[("mac_system.db<br/>项目 / 回合 / outbox / 决定 / 问题 / 台账")]
+    end
+    subgraph HOST["宿主运维"]
+        PR["proxy_recovery<br/>mihomo 节点自愈"]
+        PS["provider_status<br/>执行后端 quota 注册表"]
+        RS["result_sanitize<br/>结果卡过程噪音净化"]
+        WD["service_watchdog<br/>进程监护 + launchd"]
+    end
+    U --> FH
+    U --> OWN
+    FH --> API
+    API --> RA
+    RA --> RT
+    RA --> EXT
+    RA --> CHILD
+    RA --> OWN
+    RA --> DB
+    OWN --> DB
+    FH --> FC
+    FB --> FH
+    DB --> FB
+    PR -.-> PS
+    PS -.-> EXT
+    RS -.-> FH
+    AUTO -. 停用 .-> RA
+    DD --> W
+    DM --> W
+    W --> AD
+```
+
+## 需求发现与自治层（已停用）
+
+2026-12-11 用户停用整个需求发现层：提案出现频率过高、重复需求未过滤、部分已在做的工作仍被提案、
+卡片交互体验差。恢复前需要重新设计去重、进行中状态感知和交互方式。
+
+- `core/demand_discovery.py`：v1 信号 → 分类 → 去重 → 提案卡（`proposed` 台账行）。
+  首个真实信号是失败的 Root 轮次。停用开关：`agent_config.json` 的
+  `demand_discovery.enabled`（2026-12-11 新增，默认启用保兼容）。
+- `core/demand_mining.py`：P3.2 LLM 需求提炼，后台 drain 每 60s 扫描，为符合冷却条件的项目
+  调度一轮 Root 提炼 turn，6h 冷却，停用开关 `demand_mining.enabled`。
+- `core/agent_work_items.py`：提案台账（ledger），Root 工具可见并可结算。
+- `core/auto_delegation.py`：对 `proposed` 条目按白名单项目、每日次数限制和成本预算自动接续，
+  停用开关 `auto_delegation.enabled`。
+- Root 失败兜底路径中的自动提案已加配置门（`root_agent._publish_failure`），
+  `demand_discovery.enabled=false` 时失败轮不会自动产生提案卡。
+- Root 手动 `propose_demand` 工具保留：Root agent 显式决定时仍可写入台账，这是人工触发的
+  手动路径，不在自动层内。
+
 ## 源码基线
 
 实现固定对照 OpenAI Codex `rust-v0.144.1`，提交
@@ -69,6 +149,14 @@ MAC 不重新实现以上控制语义。升级 Codex 版本时先更新源码映
 | `core/project_owner.py` | 独立 Owner 的公开上下文与用户权威边界 | 读源码、实现、技术评审或测试 |
 | `core/notification_service.py`、`feishu/card.py` | outbox 投递与纯卡片构造 | 运行 Provider 或决定项目方向 |
 | `utils/identifiers.py`、`utils/usage.py`、`utils/redaction.py` | 无宿主状态的 ID、用量和脱敏工具 | 数据库连接、会话或执行策略 |
+| `agents/orchestrator.py` | 兼容 facade，向旧调用方暴露统一 Agent 接口 | 编排决策、阶段路由或工作流状态机 |
+| `feishu/accounts.py` | 多 Bot 账号注册表与 Bridge 构造（`FEISHU_BOT_ACCOUNTS_JSON`） | 消息路由或聊天归属判断 |
+| `core/demand_discovery.py`、`core/demand_mining.py`、`core/auto_delegation.py`（已停用） | 失败信号 / LLM 提炼 / 自动接续的提案与委派 | 执行循环、项目治理 |
+| `core/agent_work_items.py` | 提案台账（ledger）与结算 | 代替 Root 决策 |
+| `agents/proxy_recovery.py` | mihomo/clash 代理节点健康检查与切换 | 模型选择或执行调度 |
+| `core/provider_status.py` | 执行后端可用性注册表（TTL 30min） | 执行本身或项目状态 |
+| `core/result_sanitize.py` | 结果卡投递前的 GateGuard 声明等过程噪音净化 | 修改 Agent 输出或重新决策 |
+| `core/lock_manager.py`、`core/workflow_links.py`、`core/project_workflow.py` | 项目级 asyncio 锁、协作链接与协作记录只读投影 | 另建工作流或替代 Root |
 
 进度展示可以独立于 runtime 和数据库测试。Root 仍负责时间线轮换、交互暂停和
 outbox 投递；展示模块只接收已观察到的内存状态，不解释协议或触发副作用。
@@ -144,6 +232,39 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
   服务重启复用同一 Kimi UUID；接管后的项目继续使用 Kimi，不自动切回或循环切换。
 - 此能力覆盖 Project Lead provider 故障，不替代 MAC 宿主的进程监护，也不保证全局网络故障
   时备用模型可用。备用失败原样展示；Project Owner 仍使用其独立后端。
+
+## Agent / 渠道 / 模型 关系
+
+"Agent / provider" 在代码中有四个互不共享配置的命名空间，重名但不同空间：
+
+| 命名空间 | 成员 | 注册/配置位置 | 生命周期 |
+| --- | --- | --- | --- |
+| 项目执行助手 | codex（默认）/ kimi_code / claude_code / dsh | `ProjectLeadRuntimeRegistry`，持久化在 `RootAgentSession.provider` | 每项目一条持久 native thread，`/agent` 切换 |
+| Owner 代理 | codex / kimi_code | project_owner 独立 registry | 每轮独立临时 thread |
+| 外部 CLI 任务 provider | claude_code / kimi_code / codex / pi / zcode | `agent_config.json` runtimes | 每次调用独立进程，模型固定写在配置里 |
+| Codex 原生子 Agent 角色 | analyst / reviewer / delivery_acceptance / git | `codex_agent_roles` | 不是 provider，是 codex 原生 multi-agent 角色 |
+
+渠道（channel）只挂在 Claude Code 和 DSH 两个执行助手下，是计费账户而非执行者：
+
+- `deepseek` 官方（`api.deepseek.com/anthropic`）与 `volcengine` 火山方舟（ark coding 端点）。
+- 凭证回退链：`DEEPSEEK_API_KEY` → 兼容既有 `ANTHROPIC_*` 官方配置 → DSH 原生凭据存储。
+- 无显式 `/model` 选择时，默认渠道由 `.env` 的 base URL 域名推断，推断只发生在
+  `ds_models.effective_channel()` 这一个入口。
+- 渠道欠费（402/QUOTA 类）时自动切换与告警见 [README](../README.md) `/model` 段。
+
+模型选择按助手分两类，持久化在 `project.context`：
+
+- Codex：真·模型选择（gpt-6.x 目录），key 为 `lead_model`，内置默认 `gpt-6.2-sol`。
+- Claude/DSH：模型恒为 `deepseek-v4-{flash,pro}`（`ds_models.ds_model_name()` 派生），
+  选择的实际是"渠道+规格"组合，持久化为两个 key：`lead_channel_{provider}` 与
+  `lead_size_{provider}`；两 key 缺失表示"助手默认接口和模型"（由 `.env` 决定）。
+  旧组合 key `lead_model_{provider}` 已废弃：`ds_models.read_ds_selection()` 读取端兼容，
+  任何写入（`/model`、欠费自动切换）都会顺手完成迁移；存量数据由
+  `scripts/migrate_ds_selection_keys.py --apply` 一次性迁完。
+- 飞书选项卡上的 `"{channel}-{size}"` 只是边界线格式（选项 id），不进存储；
+  解析与构造只允许走 `ds_models.parse_ds_choice()` / `compose_ds_choice()` 这一对 API，
+  `selection_to_choice()` 负责存储态到线格式的转换。`DS_MODELS` 是渠道、规格的唯一映射。
+- Kimi 不支持 `/model`。外部 CLI 任务 provider 的模型不在此机制内，固定于各自配置。
 
 ## 生命周期
 
@@ -272,7 +393,11 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
   清单；技术不确定性只要求 Root 补足可用性证据。Codex
   隔离 Thread 的固定系统上下文仍会计入输入
   Token，不能为了伪造缓存命中而共享 Owner 与执行 Thread；费用卡应如实显示这部分后端成本。
-- 用户问题在原 turn 中等待飞书答案；回答后继续同一个 turn，不创建“恢复阶段”。
+- 阻塞式原生问题在原 turn 中等待飞书答案，答复后继续同一个 turn。
+- Codex 通过已完成的异步消息发布题面与选项时，MAC 按项目、原 thread 和消息项去重，用
+  outbox 投递确认卡。用户选择或输入答复后，向同一 thread 的活跃 turn steer，或为该 thread
+  排队新 turn。此卡允许模型继续运行，由真人答复。服务重启后只保留仍绑定原 Codex thread 的
+  待答卡，已换会话的卡会拒绝答复。
 - 用户在运行中发送新消息时使用 `turn/steer`；展示层同时冻结旧进度卡，并在消息之后创建新的
   当前进度卡。Root idle 或 native steer 拒绝时开始下一 turn；是否延续 Turn 不影响卡片轮换。
 - `waiting_user` 仍是活跃 Turn。未引用问题卡的新消息可以 steer 给 Root，但不等于
@@ -296,13 +421,15 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
   不存在独立的“下一次新建项目目录”状态。
 - `/new` 只替换当前 Project 的 Root Thread，项目和工作目录保持不变；普通消息只能进入当前
   明确选中的 Project，不回退到用户最近更新的其他项目。
-- 进度卡保存 Agent 公开 commentary 形成的大步骤历史，以及当前大步骤中的真实工具、验证、
-  Child Agent 和外部 provider 小步骤历史。它是 app-server 事件投影，不是固定研发状态机。
+- 进度卡保存 Project Lead 公开 commentary 形成的大步骤历史，以及当前大步骤中的真实工具、验证、
+  协作和外部 provider 小步骤历史。主卡默认展示协作人数、各 Agent 状态和近期公开进展。
+  子 Agent 的进展归属各自线程。子线程有原生轮次事件时，以它的 `turn/completed` 确认终态，
+  只有新一轮 `turn/started` 才重新显示运行中。并行关系来自重叠的真实执行事件。
 - 同一事件投影按渐进披露生成一个视图：蓝、绿、红三种卡片颜色表达运行、完成和失败；卡片
   上方用默认展开的“执行步骤”呈现大步骤，运行中附带当前小步骤；溢出历史进入可点击的“···”
-  折叠区域，完成后只保留大步骤。当前执行者和耗时位于步骤下方；真实执行链、并行状态、实际
-  Agent、模型、选择原因及分项用量位于下方默认折叠的详情中。并行关系来自重叠的真实执行
-  事件，不能把同时运行的 Agent 排成伪串行流程。
+  折叠区域，完成后收起小步骤。当前执行者和耗时位于步骤下方，执行链、模型、选择原因及分项
+  用量放在默认折叠的详情中。成功结果卡汇总本轮参与者及其返回状态，最多列出四位参与者。
+  最终采用哪些结果由 Project Lead 在交付正文中说明。
 
 ## 外部 provider 选择
 
@@ -337,6 +464,24 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
   升级工具合同时只能由用户显式执行 `/new`。
 - `analyst`、`reviewer` 等可选角色通过 Codex 原生 `[agents.<role>]` 配置提供，仅描述委派时
   的责任和边界，不组成固定流水线；内置 worker 继续承担普通实现任务。
+- `agent_config.json` 的 `codex_agent_roles.git` 启用按需 Git Agent。角色文件的相对路径基于
+  `AGENT_CONFIG_PATH` 所指配置文件的目录，绑定外部仓库时也使用同一位置。
+  配置启用的角色时，使用 Codex 原生设置在 `spawn_agent` 中展示 `agent_type` 和角色说明。
+- 有已授权的 Git 交付时，Project Lead 用原生 `spawn_agent` 选择 `agent_type="git"` 和
+  `fork_turns="none"`。交接只包含工作树、获准文件或精确提交、各项操作的授权和目标、已有的验证结论。
+  提交、推送和合并各自按授权执行。推送前扫描拟发布的文件树和历史，托管仓库的合并遵循目标分支保护。
+  子线程保留 diff 和命令日志，只向 Lead 回传提交 SHA、远端分支或 PR、合并结果和具体阻塞。
+- 运维可将 `codex_agent_roles.git.enabled` 设为 `false` 关闭试点。角色配置随服务正常维护重载，
+  原有 Project Lead 会话可以通过原生 `thread/resume` 加载角色。
+- Codex、DSH、Claude Code 和 Kimi 共用 MAC 上线验收入口。一次性维护和手动部署都将已启用的版本和
+  必验场景写入 SQLite。定时任务按项目 ID 和操作 ID 发现交接、核对实际运行版本，并从 SQLite 领取 T4
+  通过且仍需 T5 证据的操作。独立交付验收 Agent 从结构化状态判断待补场景，将回执写回同一记录。
+  有权限的独立执行者可在同一记录提交真实界面观察。Lead 对话留在原会话。恢复通知和 Owner 审阅各自流转。
+  见 [变更后交付验收](mac-delivery-acceptance.md)。
+- `codex_agent_roles.delivery_acceptance` 提供一种按需执行方式。Codex Lead 可用原生
+  `spawn_agent` 选择 `agent_type="delivery_acceptance"` 和 `fork_turns="none"`，提供工作树
+  或 MAC 部署操作、获准入口和场景。子线程回传各场景结果和证据引用。运维可将
+  `codex_agent_roles.delivery_acceptance.enabled` 设为 `false`，随正常维护关闭该角色。
 
 ## 服务托管与恢复
 
