@@ -18,6 +18,7 @@ from sqlmodel import Session, select
 from mac_system.config import get_settings, path_within_allowed_bind_roots
 from mac_system.core.secret_store import LocalSecretStore
 from mac_system.models import (
+    ASYNC_USER_INPUT_STAGE,
     Approval,
     CardProjection,
     ChatDirectoryBinding,
@@ -47,6 +48,9 @@ from mac_system.models import (
 )
 from mac_system.utils.redaction import redact_secrets, redact_text
 from mac_system.utils.identifiers import generate_id as generate_id
+
+
+NOTIFICATION_RETRY_MAX_AGE_SECONDS = 3600
 
 
 def _now() -> datetime:
@@ -794,6 +798,10 @@ class ProjectService:
         chat_ids: list[str] = []
         for row in rows:
             if self.bot_account_id == "default":
+                # Rows scoped to another bot account carry an "account\x1f"
+                # prefix and are not valid receive_ids for this account.
+                if "\x1f" in row.chat_id:
+                    continue
                 chat_ids.append(row.chat_id)
             elif row.chat_id.startswith(f"{self.bot_account_id}\x1f"):
                 chat_ids.append(row.chat_id[len(self.bot_account_id) + 1:])
@@ -959,7 +967,7 @@ class ProjectService:
                     ProjectDecision.decision_type == "governance",
                     ProjectDecision.status.in_(["applied", "adjusted"]),
                     ProjectDecision.execution_status.in_(
-                        ["active", "blocked", "needs_revision"]
+                        ["active", "blocked", "needs_revision", "waiting"]
                     ),
                 )
                 .order_by(ProjectDecision.updated_at.desc())
@@ -978,6 +986,7 @@ class ProjectService:
         result_ref: str | None = None,
         increment_execution_rounds: bool = False,
         user_choice_actor: str | None = None,
+        commit: bool = True,
     ) -> ProjectDecision:
         row = self.get_project_decision(decision_id)
         if row is None:
@@ -1031,7 +1040,8 @@ class ProjectService:
             row.execution_rounds = max(0, int(row.execution_rounds or 0)) + 1
         row.updated_at = _now()
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return row
 
     def get_active_project_decision(self, project_id: str) -> ProjectDecision | None:
@@ -2808,9 +2818,8 @@ class ProjectService:
                     "kind": "owner_correction" if is_correction else "user_choice",
                     "question": decision.question,
                     "options": (
-                        choice_event["options"] if choice_event
-                        else self._public_decision_options(decision.options, owner_card=True)
-                    ),
+                        choice_event.get("options") if choice_event else None
+                    ) or self._public_decision_options(decision.options, owner_card=True),
                     "context": context,
                     "responded_by": choice_event.get("responded_by") if choice_event else None,
                     "source": "project_owner_decision",
@@ -2969,9 +2978,8 @@ class ProjectService:
                     "question": decision.question,
                     "choice": override,
                     "options": (
-                        choice_event["options"] if choice_event
-                        else self._public_decision_options(decision.options, owner_card=True)
-                    ),
+                        choice_event.get("options") if choice_event else None
+                    ) or self._public_decision_options(decision.options, owner_card=True),
                     "context": (
                         choice_event.get("context") if choice_event else None
                     ) or self._public_owner_choice_context(decision),
@@ -3143,7 +3151,7 @@ class ProjectService:
         for index, raw in enumerate(questions):
             options = list(raw.get("options") or [])
             recommended = raw.get("recommended_option")
-            if recommended is None and options:
+            if recommended is None and options and stage != ASYNC_USER_INPUT_STAGE:
                 recommended = options[0].get("key")
             self.session.add(
                 Question(
@@ -3207,6 +3215,10 @@ class ProjectService:
             .where(
                 QuestionInteraction.project_id == project_id,
                 QuestionInteraction.status == "pending",
+                or_(
+                    QuestionInteraction.stage.is_(None),
+                    QuestionInteraction.stage != ASYNC_USER_INPUT_STAGE,
+                ),
             )
             .order_by(QuestionInteraction.created_at.desc())
         ).first()
@@ -3506,7 +3518,7 @@ class ProjectService:
         *,
         max_attempts: int = 6,
         min_age_seconds: float = 5,
-        max_age_seconds: float = 3600,
+        max_age_seconds: float = NOTIFICATION_RETRY_MAX_AGE_SECONDS,
         limit: int = 20,
     ) -> list[NotificationOutbox]:
         newest = _now() - timedelta(seconds=min_age_seconds)

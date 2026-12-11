@@ -4,6 +4,11 @@ import socket
 
 import pytest
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 from mac_system.agents.root_runtime import (
     AgentEvent,
     AppServerProtocolError,
@@ -14,6 +19,7 @@ from mac_system.agents.root_runtime import (
     ProjectLeadRuntimeError,
     ProjectLeadRuntimeRegistry,
     TurnResult,
+    _codex_config_toml_value,
     _https_reachable_blocking,
     _isolated_project_process_env,
     _probe_tcp_reachable,
@@ -89,6 +95,29 @@ def test_project_process_does_not_inherit_mac_virtualenv(tmp_path):
     assert "PYTHONPATH" not in result
     assert str(host_bin) not in result["PATH"].split(":")
     assert result["HTTPS_PROXY"] == "http://proxy.example"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        'OpenAI HTTPS "接口"\nC:\\models\x7f',
+        True,
+        80_000,
+        0.5,
+        [],
+        {},
+        {"wire_api": "responses", "supports_websockets": False, "stream_max_retries": 10},
+        [{"nested.key": {"enabled": True}}, "模型"],
+    ],
+)
+def test_codex_cli_config_preserves_toml_types(value):
+    assert tomllib.loads(f"value = {_codex_config_toml_value(value)}")["value"] == value
+
+
+@pytest.mark.parametrize("value", [None, float("nan"), {"nested": None}])
+def test_codex_cli_config_rejects_values_toml_cannot_represent(value):
+    with pytest.raises(ValueError):
+        _codex_config_toml_value(value)
 
 
 class _FakeProcess:
@@ -2494,9 +2523,11 @@ async def test_root_codex_home_isolated_from_global_tools_and_reuses_only_auth(
     )
     monkeypatch.setenv("CODEX_HOME", str(global_home))
     process = _FakeProcess()
+    process_args = []
     process_kwargs = {}
 
     async def fake_subprocess(*_args, **kwargs):
+        process_args.extend(_args)
         process_kwargs.update(kwargs)
         return process
 
@@ -2514,9 +2545,93 @@ async def test_root_codex_home_isolated_from_global_tools_and_reuses_only_auth(
         await runtime.close()
 
     assert process_kwargs["env"]["CODEX_HOME"] == str(isolated_home.resolve())
+    assert process_args == ["codex", "app-server", "--stdio"]
     assert process_kwargs["limit"] == 16 * 1024 * 1024
     assert (isolated_home / "auth.json").resolve() == (global_home / "auth.json").resolve()
     assert not (isolated_home / "config.toml").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lifecycle", ["create", "resume", "restart"])
+async def test_codex_custom_provider_is_consistent_between_process_thread_and_turn(
+    monkeypatch, tmp_path, lifecycle
+):
+    config = {
+        "model_provider": "mac_openai_https",
+        "model_providers.mac_openai_https": {
+            "name": "OpenAI HTTPS",
+            "wire_api": "responses",
+            "requires_openai_auth": True,
+            "supports_websockets": False,
+            "stream_max_retries": 10,
+        },
+        "features.multi_agent_v2": True,
+        "mcp_servers.mac_chrome": {
+            "command": "/node/bin/npx",
+            "args": ["--yes", "chrome-devtools-mcp@1.13.0", "--autoConnect"],
+            "startup_timeout_sec": 60,
+        },
+        "model_auto_compact_token_limit": 80_000,
+    }
+    processes = []
+
+    class ProviderCheckingProcess(_FakeProcess):
+        def __init__(self, process_config):
+            super().__init__()
+            self.process_config = process_config
+            self.thread_provider = None
+
+        async def receive(self, message):
+            method = message.get("method")
+            if method in {"thread/start", "thread/resume"}:
+                assert message["params"]["config"] == config
+                self.thread_provider = message["params"]["config"]["model_provider"]
+            if method == "turn/start":
+                provider = self.process_config.get("model_provider", "openai")
+                if provider != self.thread_provider:
+                    self._feed({
+                        "id": message["id"],
+                        "error": {
+                            "code": -32600,
+                            "message": f"This chat uses {self.thread_provider}, "
+                            f"but your current provider is {provider}.",
+                        },
+                    })
+                    return
+            await super().receive(message)
+
+    async def fake_subprocess(*args, **_kwargs):
+        process_config = {}
+        for index, arg in enumerate(args):
+            if arg == "-c":
+                key, value = args[index + 1].split("=", 1)
+                process_config[key] = tomllib.loads(f"value = {value}")["value"]
+        process = ProviderCheckingProcess(process_config)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    runtime = CodexAppServerThread(
+        codex_bin="codex",
+        cwd=tmp_path,
+        tools=[DynamicTool("run_external_agent", "Inspect", {}, lambda _: "ok")],
+        thread_config=config,
+    )
+    try:
+        if lifecycle == "resume":
+            await runtime.resume_thread("thread-1")
+        else:
+            await runtime.create_thread()
+        assert (await asyncio.wait_for(runtime.run_turn("report"), 1)).final_message == "done"
+        if lifecycle == "restart":
+            await runtime.close()
+            await runtime.resume_thread("thread-1")
+            assert (await asyncio.wait_for(runtime.run_turn("continue"), 1)).final_message == "done"
+    finally:
+        await runtime.close()
+
+    assert len(processes) == (2 if lifecycle == "restart" else 1)
+    assert all(process.process_config == config for process in processes)
 
 
 @pytest.mark.asyncio

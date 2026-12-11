@@ -195,14 +195,20 @@ async def test_forwarded_batch_downloads_and_parses_real_documents(tmp_path):
     workbook = Workbook()
     workbook.active.append(["批量 Excel 数据", 42])
     workbook.save(excel)
-    sources = {"om-pdf": pdf, "om-word": word, "om-excel": excel}
+    sources = {
+        ("om-pdf", "key-pdf"): pdf,
+        ("om-documents", "key-word"): word,
+        ("om-documents", "key-excel"): excel,
+    }
     items = [
         {"message_id": "om-forward", "msg_type": "merge_forward"},
         forwarded_item("om-text", "text", {"text": "读取这三份文件"}),
         forwarded_item("om-pdf", "file", {"file_key": "key-pdf", "file_name": "报告.pdf"}),
         forwarded_item("om-nested", "merge_forward", {}),
-        forwarded_item("om-word", "file", {"file_key": "key-word", "file_name": "需求.docx"}, "om-nested"),
-        forwarded_item("om-excel", "file", {"file_key": "key-excel", "file_name": "数据.xlsx"}),
+        forwarded_item("om-documents", "post", {"content": [[]], "files": [
+            {"file_key": "key-word", "file_name": "需求.docx", "is_folder": False},
+            {"file_key": "key-excel", "file_name": "数据.xlsx", "is_folder": False},
+        ]}, "om-nested"),
     ]
     requests = []
 
@@ -210,10 +216,10 @@ async def test_forwarded_batch_downloads_and_parses_real_documents(tmp_path):
         requests.append(request.url.path)
         if request.url.path == "/open-apis/im/v1/messages/om-forward":
             return httpx.Response(200, json={"code": 0, "data": {"items": items}})
-        source_id = request.url.path.split("/")[5]
-        assert request.url.path.endswith("/resources/key-" + source_id.removeprefix("om-"))
+        _, _, _, _, _, source_id, resource_path, key = request.url.path.split("/")
+        assert resource_path == "resources"
         assert request.url.params["type"] == "file"
-        return httpx.Response(200, content=sources[source_id].read_bytes())
+        return httpx.Response(200, content=sources[source_id, key].read_bytes())
 
     bridge = await resource_bridge(handler)
     workspace = tmp_path / "project"
@@ -221,7 +227,7 @@ async def test_forwarded_batch_downloads_and_parses_real_documents(tmp_path):
     try:
         text, attachments = await bridge.read_forwarded_message("om-forward")
         assert "读取这三份文件" in text
-        assert [item.message_id for item in attachments] == ["om-pdf", "om-word", "om-excel"]
+        assert [item.message_id for item in attachments] == ["om-pdf", "om-documents", "om-documents"]
         root_text = await _prepare_attachment_input(
             SimpleNamespace(bridge=bridge), SimpleNamespace(id="project-1", workspace_path=str(workspace)),
             SimpleNamespace(message_id="om-forward", attachments=attachments), text,

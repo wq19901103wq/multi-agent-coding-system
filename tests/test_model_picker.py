@@ -5,6 +5,8 @@ import pytest
 
 import mac_system.core.root_agent as root
 from mac_system.agents.root_runtime import CodexAppServerThread, AppServerProtocolError
+from mac_system.agents.ds_models import ds_model_catalog
+from mac_system.core.root_sessions import RootSessionStore
 from mac_system.feishu.handlers import handle_text_message, handle_card_action, _handle_command
 from mac_system.feishu.models import ButtonAction
 from tests.test_feishu import ctx, message
@@ -228,3 +230,36 @@ async def test_switch_while_busy_does_not_wait_for_execution_lock(root_context):
     async with lock:
         with pytest.raises(RuntimeError, match="仍在处理"):
             await asyncio.wait_for(engine.set_lead_model("proj-root", "different"), 0.2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider,label", [("claude_code", "Claude Code"), ("dsh", "DSH")])
+async def test_ds_picker_and_direct_command_use_current_assistant(ctx, provider, label):
+    project = await ctx.service.create_project("picker", "feature", "test", creator_open_id="ou-user", feishu_chat_id="oc-chat")
+    RootSessionStore(ctx.service.session).ensure(project.id, provider=provider)
+    ctx.service.settings.volcengine_api_key = "test-only-key"
+    ctx.orchestrator.list_root_models = AsyncMock(return_value=ds_model_catalog(ctx.service.settings))
+    await handle_text_message(ctx, message("/model"))
+    card = ctx.bridge.cards[-1][2]
+    assert label in str(card) and "火山方舟" in str(card)
+    options = choices(card)
+    assert [v["model"] for v in options] == ["deepseek-flash", "deepseek-pro", "volcengine-flash", "volcengine-pro", "default"]
+    assert all(v["provider"] == provider for v in options)
+    await handle_card_action(ctx, click(options[2]))
+    await handle_text_message(ctx, message("/model volcengine-pro"))
+    assert label in str(ctx.bridge.cards[-1][2])
+    await handle_card_action(ctx, click(options[-1]))
+    assert ctx.orchestrator.models_set == [(project.id, "volcengine-flash"), (project.id, "volcengine-pro"), (project.id, None)]
+
+
+@pytest.mark.asyncio
+async def test_ds_picker_rejects_other_provider_even_with_same_current_model(ctx):
+    project = await ctx.service.create_project("picker", "feature", "test", creator_open_id="ou-user", feishu_chat_id="oc-chat")
+    store = RootSessionStore(ctx.service.session)
+    store.ensure(project.id, provider="claude_code")
+    await handle_text_message(ctx, message("/model"))
+    value = choices(ctx.bridge.cards[-1][2])[0]
+    store.switch_provider(project.id, "dsh")
+    await handle_card_action(ctx, click(value))
+    assert not ctx.orchestrator.models_set
+    assert "执行助手已变化" in str(ctx.bridge.cards[-1][2])

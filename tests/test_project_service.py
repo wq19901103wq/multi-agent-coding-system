@@ -876,6 +876,62 @@ async def test_owner_choices_persist_visible_context_and_are_not_corrections(ser
 
 
 @pytest.mark.asyncio
+async def test_owner_choice_learning_tolerates_event_without_options(service):
+    """历史批量补录的 User choice recorded 事件可能缺 options 键，读取方不得崩溃。"""
+
+    project = await service.create_project(
+        "legacy-choice", "feature", "build", creator_open_id="ou-owner"
+    )
+    decision = service.create_project_decision(
+        project.id,
+        request_item_id="report:legacy-choice",
+        native_turn_id="turn-legacy-choice",
+        question="下一步怎么推进？",
+        options=[
+            {"label": "先查图片回复", "description": "定位漏答", "action": "execute"}
+        ],
+        decision="先查图片回复",
+        rationale="图片漏答最影响体验",
+        impact="不增加新功能",
+        reversible=True,
+        confidence="high",
+        answer_payload={},
+        context_refs=[],
+        actor_model="owner-model",
+        status="requires_user",
+        decision_type="advice",
+    )
+    service.update_project_decision(
+        decision.id,
+        status="resolved_by_user",
+        user_override="先查图片回复",
+        user_choice_actor="ou-owner",
+    )
+    event = service.session.exec(
+        select(EventLog).where(EventLog.message == "User choice recorded")
+    ).one()
+    legacy_meta = dict(event.meta)
+    legacy_meta.pop("options")
+    legacy_meta.pop("context")
+    legacy_meta["origin"] = "assistant_batch_resolution_legacy"
+    event.meta = legacy_meta
+    service.session.add(event)
+    service.session.commit()
+    service.session.expire_all()
+
+    project_choice = service.get_project_user_choice_history(
+        project.id, open_id="ou-owner"
+    )[0]
+    assert project_choice["options"] == [
+        {"label": "先查图片回复", "description": "定位漏答"}
+    ]
+    case = service.get_user_decision_cases("ou-owner", project_id=project.id)[0]
+    assert case["options"] == [
+        {"label": "先查图片回复", "description": "定位漏答"}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_owner_choice_learning_excludes_another_users_selection(service):
     project = await service.create_project(
         "shared-choice", "feature", "build", creator_open_id="ou-owner"

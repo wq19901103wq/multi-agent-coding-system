@@ -13,15 +13,27 @@ import json
 import logging
 import mimetypes
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mac_system.config import get_allowed_bind_roots
 from mac_system.core.notification_service import deliver_card
+from mac_system.core.agent_work_items import (
+    build_delegation_instruction,
+    claim_item,
+    confirm_item,
+    dismiss_item,
+)
+from mac_system.core.provider_status import status_lines
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
-from mac_system.core.root_agent import ProjectResetError, _DEFAULT_LEAD_MODEL
+from mac_system.core.root_agent import ProjectResetError, ProjectThreadChangedError
+from mac_system.agents.ds_models import (
+    DS_PROVIDERS, model_context_key, model_default, read_ds_selection, selection_to_choice,
+)
+from mac_system.core.workflow_links import build_mobile_workflow_url
 from mac_system.feishu.bridge import FeishuBridge, FeishuBridgeError
 from mac_system.feishu.card import (
     build_content_card,
@@ -37,7 +49,7 @@ from mac_system.feishu.menu import (
 )
 from mac_system.feishu.models import ButtonAction, TextMessage
 from mac_system.local_files import reader_command
-from mac_system.models import Approval, Project, ProjectDecision
+from mac_system.models import ASYNC_USER_INPUT_STAGE, Approval, Project, ProjectDecision
 from mac_system.utils.redaction import redact_text
 
 
@@ -63,6 +75,7 @@ _HISTORY_STATUS_LABELS = {
 }
 _DECISION_EXECUTION_LABELS = {
     "active": "未完成·推进中",
+    "waiting": "未完成·等待新情况",
     "blocked": "未完成·受阻",
     "needs_revision": "需要调整",
     "completed": "已完成",
@@ -209,8 +222,18 @@ async def _send_card(
     content: str,
     *,
     color: str = "blue",
+    link: tuple[str, str] | None = None,
 ) -> str:
     receive_id, receive_id_type = _recipient(ctx, open_id)
+    card = build_content_card(title, content, color=color)
+    if link:
+        label, url = link
+        card["body"]["elements"].append({
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": label},
+            "type": "primary",
+            "behaviors": [{"type": "open_url", "default_url": url}],
+        })
     try:
         message_id = await deliver_card(
             ctx.service,
@@ -219,7 +242,7 @@ async def _send_card(
             recipient_id=receive_id,
             recipient_type=receive_id_type,
             intent_type="report",
-            card=build_content_card(title, content, color=color),
+            card=card,
             bot_account_id=ctx.bot_account_id,
         )
     except Exception:
@@ -228,7 +251,20 @@ async def _send_card(
     return message_id or ""
 
 
+def _model_state(ctx: FeishuHandlerContext, project: Project) -> tuple[str, str]:
+    provider = RootSessionStore(
+        ctx.service.session, default_provider=ctx.service.settings.project_lead_provider,
+    ).ensure(project.id).provider
+    context = project.context or {}
+    if provider in DS_PROVIDERS:
+        current = selection_to_choice(read_ds_selection(context, provider))
+    else:
+        current = context.get(model_context_key(provider))
+    return provider, current or model_default(provider)
+
+
 async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: Project, page: int = 0) -> None:
+    provider, _ = _model_state(ctx, project)
     try:
         models = await ctx.orchestrator.list_root_models(project.id)
     except Exception as exc:
@@ -244,14 +280,24 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
         await _send_card(ctx, open_id, "暂无模型选项", "当前助手没有返回可选模型；请检查登录状态后重试 `/model`。", color="orange")
         return
     ctx.service.session.refresh(project)
-    current = (project.context or {}).get("lead_model") or _DEFAULT_LEAD_MODEL
+    current_provider, current = _model_state(ctx, project)
+    if current_provider != provider:
+        await _send_card(ctx, open_id, "模型选项已失效", "执行助手已变化，请重新发送 `/model`。", color="orange")
+        return
+    is_codex = provider == "codex"
+    assistant = {"codex": "Codex", "claude_code": "Claude Code", "dsh": "DSH"}.get(provider, provider)
+    default_model = model_default(provider)
+    # model_default() is None for Claude/DSH: "no explicit choice" means the
+    # assistant's own interface default (.env), not a model named "default".
+    current_label = current if current and current != "default" else "助手默认配置"
     catalog_names = {item["model"] for item in models}
     page = max(0, min(page, (len(models) - 1) // 10))
     card = build_content_card("选择当前项目模型", (
-        f"**项目**：{project.name or project.id}\n**当前默认模型**：`{current}`\n\n"
-        "点击下方模型即可切换。切换会在下一条消息开启新的 Codex 对话，"
+        f"**项目**：{project.name or project.id}\n**执行助手**：{assistant}\n**当前默认模型**：`{current_label}`\n\n"
+        f"点击下方模型即可切换。切换会在下一条消息开启新的 {assistant} 对话，"
         "不携带旧对话上下文；项目文件不变，Owner 模型不变。运行中不能切换。\n"
-        f"选项来自当前 Codex 模型目录（第 {page + 1}/{(len(models) - 1) // 10 + 1} 页）。"
+        + ("选项来自当前 Codex 模型目录" if is_codex else "DS 渠道使用各自账户和额度；接口是否可用以实际请求为准")
+        + f"（第 {page + 1}/{(len(models) - 1) // 10 + 1} 页）。"
     ))
     elements = card["body"]["elements"]
     if current not in catalog_names:
@@ -263,6 +309,7 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
                     "action": action, "project_id": project.id, "requester": open_id,
                     "option_key": extra.get("model") or f"page:{extra.get('page', 0)}",
                     "current_model": current, "chat_id": _chat_id(ctx, open_id),
+                    "provider": provider,
                     "chat_type": ctx.chat_type, **extra,
                 }}]}
 
@@ -276,8 +323,8 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
         if item.get("description"):
             elements.append({"tag": "markdown", "content": str(item["description"])[:500]})
         elements.append(button(label, "select_lead_model", model=model))
-    default_label = f"恢复 MAC 默认（{_DEFAULT_LEAD_MODEL}）"
-    if _DEFAULT_LEAD_MODEL not in catalog_names:
+    default_label = f"恢复 MAC 默认（{default_model}）" if is_codex else "恢复助手默认接口和模型"
+    if is_codex and default_model not in catalog_names:
         default_label += " · 本次目录未列出"
     elements.append(button(default_label, "select_lead_model", model="default"))
     if page:
@@ -542,6 +589,41 @@ async def _prepare_attachment_input(
     )
 
 
+# waiting_user 期间同一张问题卡的提示只发一次（30 分钟内不重复），避免连发消息刷屏。
+_WAITING_QUESTION_NOTICE: dict[str, float] = {}
+_WAITING_QUESTION_NOTICE_TTL_SECONDS = 1800
+
+
+async def _notify_message_queued_behind_question(
+    ctx: FeishuHandlerContext,
+    project: Project,
+    interaction,
+    *,
+    actor_open_id: str | None = None,
+) -> None:
+    now = time.time()
+    sent_at = _WAITING_QUESTION_NOTICE.get(interaction.id)
+    if sent_at is not None and now - sent_at < _WAITING_QUESTION_NOTICE_TTL_SECONDS:
+        return
+    _WAITING_QUESTION_NOTICE[interaction.id] = now
+    if len(_WAITING_QUESTION_NOTICE) > 1000:
+        stale_before = now - _WAITING_QUESTION_NOTICE_TTL_SECONDS
+        for key in [
+            key
+            for key, value in _WAITING_QUESTION_NOTICE.items()
+            if value < stale_before
+        ]:
+            _WAITING_QUESTION_NOTICE.pop(key, None)
+    await _send_card(
+        ctx,
+        actor_open_id or project.feishu_chat_id or ctx.chat_id or "",
+        "消息已收到，但有张问题卡待回答",
+        "你的消息已进入队列，会在问题答复后继续处理。要继续执行，请先处理项目"
+        f"「{project.name}」的问题卡：点击卡片上的选项，或引用那张卡片回复你的选择。",
+        color="orange",
+    )
+
+
 async def _deliver_to_root(
     ctx: FeishuHandlerContext,
     project: Project,
@@ -552,12 +634,25 @@ async def _deliver_to_root(
     request_origin: str = "human",
     parent_decision_id: str | None = None,
     reply_context: dict[str, Any] | None = None,
-) -> None:
+    expected_thread_id: str | None = None,
+) -> Literal["steered", "queued"] | None:
     if (project.context or {}).get("runtime_reset_required"):
         await _send_card(ctx, actor_open_id or ctx.chat_id or "",
                          "项目尚未恢复", "正在重置或上次清理未确认完成；请 /reset 成功后再发送任务。", color="orange")
-        return
+        return None
+    if project.execution_status == "waiting_user":
+        pending_interaction = ctx.service.get_pending_question_interaction(project.id)
+        if pending_interaction is not None:
+            await _notify_message_queued_behind_question(
+                ctx,
+                project,
+                pending_interaction,
+                actor_open_id=actor_open_id,
+            )
     try:
+        thread_binding = (
+            {"expected_thread_id": expected_thread_id} if expected_thread_id else {}
+        )
         if project.status == "paused":
             await ctx.service.resume_project(project.id, triggered_by="feishu")
         if project.execution_status in {"running", "owner_reviewing", "waiting_user"}:
@@ -567,8 +662,9 @@ async def _deliver_to_root(
                 actor_open_id=actor_open_id,
                 visible_request=visible_request,
                 reply_context=reply_context,
+                **thread_binding,
             ):
-                return
+                return "steered"
         ctx.orchestrator.schedule_root_agent(
             project.id,
             text,
@@ -577,10 +673,16 @@ async def _deliver_to_root(
             request_origin=request_origin,
             parent_decision_id=parent_decision_id,
             reply_context=reply_context,
+            **thread_binding,
         )
+        return "queued"
+    except ProjectThreadChangedError as exc:
+        await _send_card(ctx, actor_open_id or ctx.chat_id or "",
+                         "答复未发送", str(exc), color="orange")
     except ProjectResetError:
         await _send_card(ctx, actor_open_id or ctx.chat_id or "",
                          "消息未执行", "项目正在重置或清理尚未确认；请 /reset 成功后重新发送这条消息。", color="orange")
+    return None
 
 
 async def _acknowledge_message(
@@ -913,6 +1015,15 @@ async def handle_text_message(
         interaction = ctx.service.get_question_interaction(
             reply_projection.subject_id
         )
+        if (
+            interaction is not None
+            and interaction.stage == ASYNC_USER_INPUT_STAGE
+            and interaction.status != "pending"
+        ):
+            await _send_card(
+                ctx, msg.open_id, "问题已处理", "这张卡片已经提交或失效。", color="orange"
+            )
+            return
         if interaction is not None and interaction.status == "pending":
             pending_questions = [
                 question
@@ -1072,6 +1183,7 @@ async def _handle_command(
     text: str,
     *,
     expected_project_id: str | None = None,
+    expected_provider: str | None = None,
 ) -> None:
     _, _, argument = text.partition(" ")
     command = _canonical_command(text)
@@ -1175,11 +1287,14 @@ async def _handle_command(
         requested = argument.casefold()
         if not requested or requested in {"status", "list"}:
             current = RootSessionStore(ctx.service.session).ensure(project.id).provider
+            backend_lines = status_lines(ctx.service.session, ctx.service.settings)
             await _send_card(
                 ctx, open_id, "当前项目执行助手",
                 f"**项目**：{project.name or project.id}\n\n"
                 f"**当前**：{provider_names.get(current, current)}\n\n"
-                "发送 `/agent codex`、`/agent kimi` 、`/agent claude` 或 `/agent dsh` 切换后续消息。"
+                "**后端状态**（额度/限流自动记录，约 30 分钟自动过期，成功即恢复）：\n"
+                + "\n".join(backend_lines)
+                + "\n\n发送 `/agent codex`、`/agent kimi` 、`/agent claude` 或 `/agent dsh` 切换后续消息。"
                 "`/agents` 查看外部 Coding-Agent。",
             )
             return
@@ -1315,6 +1430,12 @@ async def _handle_command(
                 item.user_override or item.decision or item.question,
                 limit=500,
             )
+            if item.execution_status == "waiting":
+                wait_for = _compact_owner_text(
+                    (item.answer_payload or {}).get("wait_for"), limit=500
+                )
+                if wait_for:
+                    decision_text += f"（等待条件：{wait_for}）"
             direction_lines.append(
                 f"- [{_DECISION_EXECUTION_LABELS.get(item.execution_status, item.execution_status)}] {decision_text}"
             )
@@ -1487,14 +1608,19 @@ async def _handle_command(
         if expected_project_id is not None and project.id != expected_project_id:
             await _send_card(ctx, open_id, "模型选项已失效", "当前项目已变化，请重新发送 `/model`。", color="orange")
             return
-        default_model = _DEFAULT_LEAD_MODEL
+        provider, _ = _model_state(ctx, project)
+        if expected_provider is not None and provider != expected_provider:
+            await _send_card(ctx, open_id, "模型选项已失效", "执行助手已变化，请重新发送 `/model`。", color="orange")
+            return
+        default_model = model_default(provider)
+        assistant = {"codex": "Codex", "claude_code": "Claude Code", "dsh": "DSH"}.get(provider, provider)
         if not argument:
             await _show_model_picker(ctx, open_id, project)
             return
         requested = argument.strip()
         if requested.lower() in {"default", "reset"}:
-            requested_model: str | None = None
-            requested_label = default_model
+            requested_model = None
+            requested_label = default_model or "助手默认配置"
         else:
             requested_model = requested
             requested_label = requested
@@ -1509,12 +1635,12 @@ async def _handle_command(
                 return
         try:
             old_model, _new_model = await ctx.orchestrator.set_root_model(
-                project.id, requested_model
+                project.id, requested_model, expected_provider=provider
             )
         except RuntimeError as exc:
             await _send_card(ctx, open_id, "暂时无法切换模型", str(exc), color="orange")
             return
-        if (old_model or default_model) == requested_label:
+        if (old_model or default_model) == (requested_model or default_model):
             await _send_card(
                 ctx,
                 open_id,
@@ -1532,8 +1658,8 @@ async def _handle_command(
             "模型已切换",
             (
                 f"**项目**：{project.name or project.id}\n\n"
-                f"**模型**：`{old_model or default_model}` → `{requested_label}`\n\n"
-                "下一条消息会以新模型开启新的 Codex 对话（当前旧对话不保留）。"
+                f"**模型**：`{old_model or default_model or '助手默认配置'}` → `{requested_label}`\n\n"
+                f"下一条消息会以新模型开启新的 {assistant} 对话（当前旧对话不保留）。"
                 "Owner 审阅模型不受影响。"
             ),
             color="green",
@@ -1822,7 +1948,13 @@ async def _show_current(ctx: FeishuHandlerContext, open_id: str) -> None:
         lines.append(f"**外部 Provider 已报告费用**：${reported_cost:.4f}")
     else:
         lines.append("**费用**：当前没有 Provider 返回可核验费用")
-    await _send_card(ctx, open_id, "当前项目", "\n\n".join(lines))
+    workflow_url = None
+    if ctx.chat_type == "p2p" and ctx.service.user_can_access_project(open_id, project.id):
+        workflow_url = build_mobile_workflow_url(project.id, ctx.service.settings)
+    await _send_card(
+        ctx, open_id, "当前项目", "\n\n".join(lines),
+        link=("打开协作看板", workflow_url) if workflow_url else None,
+    )
 
 
 async def _show_agents(ctx: FeishuHandlerContext, open_id: str) -> None:
@@ -1976,11 +2108,14 @@ async def handle_card_action(
             await ctx.orchestrator.rotate_root_progress_for_timeline_event(project.id)
         ctx.service.session.expire_all()
         project = _active_project(ctx, action.open_id)
-        current = ((project.context or {}).get("lead_model") or _DEFAULT_LEAD_MODEL) if project else None
+        provider, current = _model_state(ctx, project) if project else (None, None)
         if (project is None or action.extras.get("project_id") != project.id
                 or action.extras.get("requester") != action.open_id
                 or action.extras.get("current_model") != current):
             await _send_card(ctx, action.open_id, "模型选项已失效", "项目或模型已变化，或这不是你的选项卡；请重新发送 `/model`。", color="orange")
+            return None
+        if action.extras.get("provider", "codex") != provider:
+            await _send_card(ctx, action.open_id, "模型选项已失效", "执行助手已变化，请重新发送 `/model`。", color="orange")
             return None
         if action.action == "list_lead_models":
             try:
@@ -1996,7 +2131,7 @@ async def handle_card_action(
             await _handle_command(ctx, TextMessage(open_id=action.open_id,
                                   message_id=action.message_id or "", text=f"/model {requested}",
                                   is_command=True, chat_id=ctx.chat_id, chat_type=ctx.chat_type), f"/model {requested}",
-                                  expected_project_id=project.id)
+                                  expected_project_id=project.id, expected_provider=provider)
         return None
     if action.action in {
         "select_question_option",
@@ -2007,6 +2142,8 @@ async def handle_card_action(
         "skip_remaining",
     }:
         return await _handle_question_action(ctx, action)
+    if action.action in {"work_item_confirm", "work_item_dismiss"}:
+        return await _handle_work_item_action(ctx, action)
     if action.action == "select_owner_option":
         decision_id = action.decision_id or action.approval_id
         decision = ctx.service.get_project_decision(decision_id)
@@ -2235,6 +2372,73 @@ async def handle_card_action(
     return None
 
 
+async def _handle_work_item_action(
+    ctx: FeishuHandlerContext, action: ButtonAction
+) -> dict[str, Any] | None:
+    """Confirm or dismiss a demand-discovery work proposal card."""
+
+    item_id = str(action.extras.get("item_id") or "").strip()
+    project_id = str(action.extras.get("project_id") or "").strip()
+    if not item_id or not project_id:
+        await _send_card(
+            ctx, action.open_id, "操作已失效", "卡片参数缺失，请使用最新卡片。",
+            color="orange",
+        )
+        return None
+    project = ctx.service.get_project(project_id)
+    if project is None:
+        await _send_card(
+            ctx, action.open_id, "项目不存在", "无法处理这项操作。", color="orange"
+        )
+        return None
+    if action.action == "work_item_dismiss":
+        item = dismiss_item(ctx.service.session, item_id)
+        if item is None:
+            await _send_card(
+                ctx, action.open_id, "已处理",
+                "这项提案已不在开放状态，无需重复操作。", color="orange",
+            )
+        else:
+            await _send_card(
+                ctx, action.open_id, "已忽略",
+                f"提案「{item.title}」已忽略，不再安排委派。", color="grey",
+            )
+        return None
+    confirmed = confirm_item(ctx.service.session, item_id)
+    if confirmed is None:
+        await _send_card(
+            ctx, action.open_id, "已处理",
+            "这项提案已被确认或已关闭，无需重复操作。", color="orange",
+        )
+        return None
+    claim_token = generate_id("claim")
+    claimed = claim_item(ctx.service.session, item_id, claim_token, executor="root")
+    if claimed is None:
+        await _send_card(
+            ctx, action.open_id, "已处理",
+            "提案已被其他执行体领取，无需重复操作。", color="orange",
+        )
+        return None
+    instruction = build_delegation_instruction(claimed, claim_token)
+    ctx.orchestrator.schedule_root_agent(
+        project_id,
+        instruction,
+        actor_open_id=action.open_id,
+        visible_request=f"[需求委派] {claimed.title}",
+        request_origin="owner_audit",
+    )
+    ctx.service.set_chat_user_context(
+        _chat_id(ctx, action.open_id), action.open_id, project.id
+    )
+    await _send_card(
+        ctx, action.open_id, "已确认派发",
+        f"提案「{claimed.title}」已进入委派队列，执行体将在回合中选用，"
+        "结果回到项目时间线。",
+        color="green",
+    )
+    return None
+
+
 async def _handle_menu_action(
     ctx: FeishuHandlerContext, action: ButtonAction
 ) -> None:
@@ -2416,6 +2620,20 @@ async def _handle_question_action(
     project = ctx.service.get_project(interaction.project_id)
     if project is None:
         return None
+    is_async_question = interaction.stage == ASYNC_USER_INPUT_STAGE
+    if is_async_question and (
+        project.status == "cancelled"
+        or project.bot_account_id != ctx.bot_account_id
+        or project.feishu_chat_id != _chat_id(ctx, action.open_id)
+        or not RootSessionStore(ctx.service.session).matches_codex_thread(
+            project.id, interaction.batch_key
+        )
+    ):
+        await _send_card(
+            ctx, action.open_id, "确认卡已失效",
+            "这张卡片只能在原项目和原 Codex 会话使用。", color="orange",
+        )
+        return None
     questions = ctx.service.get_questions_for_interaction(interaction.id)
     # SQLAlchemy expires ORM rows on commit.  Keep the exact card projection
     # payload before recording selections/answers so options cannot disappear
@@ -2539,7 +2757,7 @@ async def _handle_question_action(
         raise
 
     owner_assessment = None
-    if interaction.request_item_id:
+    if interaction.request_item_id and not is_async_question:
         owner_assessment = ctx.service.get_project_decision_by_request_item_id(
             project.id, f"assessment:{interaction.request_item_id}"
         )
@@ -2559,10 +2777,33 @@ async def _handle_question_action(
             )
 
     receipt_answers: dict[str, str] = {}
+    answer_lines: list[str] = []
     for question in questions:
         answer = ctx.service.get_question_answer(question.id)
         if answer is not None and not answer.skipped and answer.answer:
             receipt_answers[question.question_id] = str(answer.answer)
+            if is_async_question:
+                answer_lines.append(
+                    f"{question.question}\n答复：{answer.answer_label or answer.answer}"
+                )
+    receipt_note = None
+    if is_async_question:
+        try:
+            await ctx.orchestrator.rotate_root_progress_for_timeline_event(project.id)
+        except Exception:
+            logger.warning("Could not freeze progress before async question answer", exc_info=True)
+        delivered = await _deliver_to_root(
+            ctx,
+            project,
+            "我对你刚才提问的答复：\n\n" + "\n\n".join(answer_lines),
+            actor_open_id=action.open_id,
+            visible_request="\n".join(receipt_answers.values()),
+            expected_thread_id=interaction.batch_key,
+        )
+        receipt_note = {
+            "steered": "答案已提交给原会话",
+            "queued": "答案已记录，等待原会话接收",
+        }.get(delivered, "答案已记录，发送未成功")
     receipt = build_question_batch_card(
         interaction.id,
         interaction.id,
@@ -2574,6 +2815,7 @@ async def _handle_question_action(
         chat_id=project.feishu_chat_id,
         chat_type=project.feishu_chat_type,
         submitted_answers=receipt_answers,
+        resolution_note=receipt_note,
     )
     if action.message_id:
         receive_id, receive_id_type = _recipient(ctx, action.open_id)
@@ -2592,12 +2834,15 @@ async def _handle_question_action(
             subject_id=interaction.id,
             lifecycle_status="resolved_by_user",
             resolved_by=action.open_id,
-            resulting_state="running",
+            resulting_state=None if is_async_question else "running",
         )
         if receipt_message_id:
             interaction.card_message_id = receipt_message_id
             ctx.service.session.add(interaction)
             ctx.service.session.commit()
+
+    if is_async_question:
+        return receipt if not action.message_id else None
 
     from mac_system.core.root_agent import resolve_root_user_input
 

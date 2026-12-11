@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import urlparse
@@ -20,6 +21,7 @@ from mac_system.config import Settings
 from mac_system.core.project_service import ProjectService
 from mac_system.core.project_files import build_project_file_url
 from mac_system.models import EventLog, ProjectOwnerReview
+from mac_system.runtime_version import source_version
 
 
 class Orchestrator:
@@ -63,11 +65,37 @@ def api(tmp_path):
     session.close()
 
 
-def test_health(api):
+def test_health_reports_startup_version(api, monkeypatch):
     client, _, _ = api
+    expected = source_version()
+
+    def fail_if_recomputed():
+        pytest.fail("/health recomputed the running version from disk")
+
+    monkeypatch.setattr(api_main, "source_version", fail_if_recomputed)
     body = client.get("/health").json()
     assert body["status"] == "ok"
     assert isinstance(body["feishu_ws"], dict)
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", body["runtime_version"])
+    assert body["runtime_version"] == expected
+
+
+def test_source_version_covers_paths_and_contents(tmp_path):
+    for name in ("checkout", "installed"):
+        package = tmp_path / name
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "module.py").write_text("value = 1\n")
+    checkout = tmp_path / "checkout"
+    installed = tmp_path / "installed"
+    expected = source_version(checkout)
+    (installed / "module.pyc").write_bytes(b"cached bytecode")
+    assert source_version(installed) == expected
+    (installed / "module.py").write_text("value = 2\n")
+    assert source_version(installed) != expected
+    (installed / "module.py").write_text("value = 1\n")
+    (installed / "module.py").rename(installed / "renamed.py")
+    assert source_version(installed) != expected
 
 
 def test_signed_project_file_link_opens_without_control_api_token(api):
@@ -275,6 +303,133 @@ def test_project_status_is_execution_posture(api):
     assert status.json()["execution_status"] == "idle"
 
 
+def test_admin_agent_activity_projects_readonly_timeline(api):
+    from mac_system.models import (
+        ProjectHistoryRound,
+        Question,
+        QuestionAnswer,
+        QuestionInteraction,
+    )
+
+    client, service, _ = api
+    project_id = client.post(
+        "/projects",
+        json={"name": "activity-demo", "task_type": "feature", "description": "build"},
+    ).json()["id"]
+    service.session.add(
+        ProjectHistoryRound(
+            id="round-1",
+            project_id=project_id,
+            sequence=1,
+            request_origin="human",
+            report_title="结果",
+            report_content="完成",
+            report_status="completed",
+            source="root_agent",
+            started_at=datetime(2026, 12, 9, 1, 0, 0),
+        )
+    )
+    service.session.add(
+        ProjectOwnerReview(
+            id="review-1",
+            project_id=project_id,
+            request_item_id="report:1",
+            outcome="decide",
+            decision="继续",
+            rationale="依据",
+            impact="影响",
+            confidence="high",
+            status="completed",
+            created_at=datetime(2026, 12, 9, 1, 5, 0),
+        )
+    )
+    service.session.add(
+        QuestionInteraction(id="qi-1", project_id=project_id, batch_key="b", status="answered")
+    )
+    service.session.add(
+        Question(
+            id="q-1",
+            interaction_id="qi-1",
+            question_id="approval_decision",
+            question="是否允许执行？",
+            status="answered",
+        )
+    )
+    service.session.add(
+        QuestionAnswer(
+            id="qa-1",
+            question_id="q-1",
+            answer="允许本次",
+            answer_label="允许本次",
+            answer_source="project_owner",
+            responded_at=datetime(2026, 12, 9, 1, 2, 0),
+        )
+    )
+    service.session.commit()
+
+    response = client.get("/admin/agent-activity")
+
+    assert response.status_code == 200
+    page = response.text
+    assert "当前谁在处理" in page
+    assert "活动时间线" in page
+    assert "定时任务" in page
+    assert "执行轮 #1" in page
+    assert "轮次审阅" in page
+    assert "代答：是否允许执行？" in page
+    assert "completed · decide" in page
+    assert page.index("轮次审阅") < page.index("代答：") < page.index("执行轮 #1")
+
+
+def test_admin_agent_activity_scheduled_pool_only_status(api, monkeypatch, tmp_path):
+    import json as jsonlib
+
+    import mac_system.api.admin_routes as admin_routes
+
+    client, service, _ = api
+    state = tmp_path / "audit"
+    state.mkdir()
+    monkeypatch.setattr(admin_routes, "_DAILY_AUDIT_STATE", state)
+    (state / "last_run.json").write_text(
+        jsonlib.dumps(
+            {
+                "finished_at": "2026-12-09T18:23:22.990714+08:00",
+                "status": "pool_updated",
+                "open_ideas": 4,
+            }
+        )
+    )
+    response = client.get("/admin/agent-activity")
+    assert response.status_code == 200
+    page = response.text
+    assert "每日梳理（需求池）" in page
+    assert "pool_updated" in page
+
+
+def test_admin_agent_activity_scheduled_full_mode_status(api, monkeypatch, tmp_path):
+    import json as jsonlib
+
+    import mac_system.api.admin_routes as admin_routes
+
+    client, service, _ = api
+    state = tmp_path / "audit"
+    state.mkdir()
+    monkeypatch.setattr(admin_routes, "_DAILY_AUDIT_STATE", state)
+    (state / "last_run.json").write_text(
+        jsonlib.dumps(
+            {
+                "finished_at": "2026-12-09T09:15:01+08:00",
+                "status": "completed",
+                "requirements_pool": {"status": "no_pool_change"},
+            }
+        )
+    )
+    response = client.get("/admin/agent-activity")
+    assert response.status_code == 200
+    page = response.text
+    assert "no_pool_change" in page
+
+
 def test_admin_profile_exposes_recent_turn_timing(api):
     client, service, _ = api
     project_id = client.post(
@@ -418,3 +573,181 @@ def test_test_endpoints_are_disabled_by_default(api):
         json={"open_id": "ou", "text": "hello", "chat_id": "oc"},
     )
     assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_disconnected_recovery_drain_schedules_system_recovery_turn(
+    api, monkeypatch
+):
+    import asyncio
+
+    from mac_system.core.root_sessions import RootSessionStore
+    from mac_system.models import Project
+
+    _, service, _ = api
+    bind = service.session.get_bind()
+    service.session.add(
+        Project(
+            id="recovery-demo",
+            name="recovery",
+            task_type="feature",
+            description="stuck",
+            status="active",
+            execution_status="idle",
+            workspace_path="/tmp/recovery-demo",
+            context={"orchestration_mode": "root_agent"},
+        )
+    )
+    service.session.commit()
+    RootSessionStore(service.session).pend_queued_request(
+        "recovery-demo", "继续量子计算任务"
+    )
+    service.session.expire_all()
+
+    @contextmanager
+    def scope():
+        with Session(bind) as session:
+            yield session
+
+    iterations = 0
+
+    async def tick(_delay):
+        nonlocal iterations
+        iterations += 1
+        if iterations > 2:
+            raise asyncio.CancelledError
+
+    scheduled = []
+
+    class FakeOrchestrator:
+        def schedule_root_agent(
+            self, project_id, trigger, *, visible_request=None, request_origin=None
+        ):
+            scheduled.append(
+                {
+                    "project_id": project_id,
+                    "trigger": trigger,
+                    "visible_request": visible_request,
+                    "request_origin": request_origin,
+                }
+            )
+
+    monkeypatch.setattr(api_main.asyncio, "sleep", tick)
+    monkeypatch.setattr(api_main, "session_scope", scope)
+    monkeypatch.setattr(
+        api_main,
+        "get_agent_config",
+        lambda: {
+            "auto_recovery": {
+                "enabled": True,
+                "interval_seconds": 5,
+                "cooldown_seconds": 1800,
+                "max_per_scan": 3,
+                "failed_round_window_hours": 6,
+            }
+        },
+    )
+    monkeypatch.setattr(
+        api_main, "_build_orchestrator", lambda _session: FakeOrchestrator()
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await api_main._drain_disconnected_recovery()
+
+    assert len(scheduled) == 1
+    assert scheduled[0]["project_id"] == "recovery-demo"
+    assert scheduled[0]["request_origin"] == "system_recovery"
+    assert scheduled[0]["visible_request"] == "[自动恢复] 上次执行中断，正在自动续接"
+    assert "继续量子计算任务" in scheduled[0]["trigger"]
+
+
+def test_recovery_drain_respects_cooldown(api):
+    from mac_system.core import auto_recovery
+    from mac_system.core.root_sessions import RootSessionStore
+    from mac_system.models import Project
+
+    _, service, _ = api
+    project = Project(
+        id="cooldown-proj",
+        name="cooldown",
+        task_type="feature",
+        description="cooldown",
+        status="active",
+        execution_status="idle",
+        workspace_path="/tmp/cooldown-proj",
+        context={
+            "orchestration_mode": "root_agent",
+            "queued_user_request_ts": datetime.utcnow().isoformat(),
+        },
+    )
+    service.session.add(project)
+    service.session.commit()
+    RootSessionStore(service.session).ensure("cooldown-proj")
+    service.session.commit()
+    config = {"cooldown_seconds": 1800, "max_per_scan": 3, "failed_round_window_hours": 6}
+    session = service.session
+
+    project.context = {
+        **(project.context or {}),
+        auto_recovery.LAST_ATTEMPT_KEY: (
+            datetime.utcnow() - timedelta(seconds=100)
+        ).isoformat(),
+    }
+    session.add(project)
+    session.commit()
+    assert auto_recovery.list_disconnected_candidates(session, config) == []
+
+    project.context = {
+        **(project.context or {}),
+        auto_recovery.LAST_ATTEMPT_KEY: (
+            datetime.utcnow() - timedelta(hours=2)
+        ).isoformat(),
+    }
+    session.add(project)
+    session.commit()
+    assert [
+        p.id for p, _ in auto_recovery.list_disconnected_candidates(session, config)
+    ] == ["cooldown-proj"]
+
+
+def test_recovery_drain_skips_running_and_waiting_user(api):
+    from mac_system.core import auto_recovery
+    from mac_system.core.root_sessions import RootSessionStore
+    from mac_system.models import Project
+
+    _, service, _ = api
+    queued = {"queued_user_request_ts": datetime.utcnow().isoformat()}
+
+    def add(project_id, status, execution_status, row_status, turn_id, project_context):
+        service.session.add(
+            Project(
+                id=project_id,
+                name=project_id,
+                task_type="feature",
+                description=project_id,
+                status=status,
+                execution_status=execution_status,
+                workspace_path=f"/tmp/{project_id}",
+                context=project_context,
+            )
+        )
+        row = RootSessionStore(service.session).ensure(project_id)
+        row.status = row_status
+        row.active_turn_id = turn_id
+        service.session.add(row)
+
+    add("skip-running", "active", "idle", "running", "turn-1", queued)
+    add("skip-waiting", "active", "waiting_user", "idle", None, queued)
+    add("skip-reviewing", "active", "owner_reviewing", "idle", None, queued)
+    add("skip-paused", "paused", "idle", "idle", None, queued)
+    add("skip-failed-no-request", "active", "idle", "idle", None, {"orchestration_mode": "root_agent"})
+    add("qualified", "active", "idle", "idle", None, queued)
+    service.session.commit()
+    config = {"cooldown_seconds": 1800, "max_per_scan": 3, "failed_round_window_hours": 6}
+
+    ids = [
+        p.id
+        for p, _ in auto_recovery.list_disconnected_candidates(service.session, config)
+    ]
+
+    assert ids == ["qualified"]

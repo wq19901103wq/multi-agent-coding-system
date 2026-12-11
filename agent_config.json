@@ -140,5 +140,13 @@
     "max_instructions": 40,
     "max_per_scan": 5
   },
+  "auto_recovery": {
+    "enabled": true,
+    "interval_seconds": 60,
+    "cooldown_seconds": 1800,
+    "max_per_scan": 3,
+    "failed_round_window_hours": 6,
+    "description": "断连项目自动恢复：扫描 idle+失败/缺失汇报轮次/排队未执行请求的项目，自动调度 system_recovery 轮次把窗口带回来。2026-12-11 修复量子断连时新增，与已停用的需求发现层独立。"
+  },
   "agents": {}
 }

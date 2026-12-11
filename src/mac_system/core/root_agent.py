@@ -16,7 +16,7 @@ import re
 import threading
 from contextlib import asynccontextmanager
 from concurrent.futures import Future as ConcurrentFuture
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -40,15 +40,28 @@ from mac_system.agents.root_runtime import (
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
 from mac_system.agents.dsh_runtime import DshACPThread
+from mac_system.agents.ds_models import (
+    DS_PROVIDERS, alternate_channel, compose_ds_choice, ds_model_catalog, ds_model_runtime,
+    effective_channel, is_quota_failure, is_vision_failure, model_context_key, model_default,
+    parse_ds_choice, read_ds_selection, selection_to_choice, write_ds_selection,
+)
 from mac_system.agents.process_lifecycle import snapshot_host_execution, host_execution_has_exited
 from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import Settings, load_agent_config
 from mac_system.core.lock_manager import get_default_lock_manager
+from mac_system.core.provider_status import record_backend_status, unusable_backend
 from mac_system.core.notification_service import (
     deliver_card,
     is_retryable_delivery_error,
 )
+from mac_system.core.agent_work_items import settle_item
+from mac_system.core.demand_discovery import (
+    demand_discovery_config,
+    propose_failed_round,
+)
+from mac_system.core.demand_mining import propose_user_demand
 from mac_system.core.project_files import rewrite_project_file_links
+from mac_system.core.result_sanitize import sanitize_result_content
 from mac_system.core.wechat_notifications import queue_wechat_reminder
 from mac_system.core.project_owner import (
     ProjectOwner,
@@ -63,6 +76,7 @@ from mac_system.core.root_progress import (
     _ProgressState as _ProgressState,
     _agent_detail_lines as _agent_detail_lines,
     _agent_status_overview as _agent_status_overview,
+    _collaboration_summary,
     _complete_progress_big_step as _complete_progress_big_step,
     _continuation_retry_summary,
     _duration_label as _duration_label,
@@ -93,7 +107,9 @@ from mac_system.feishu.card import (
     build_question_batch_card,
 )
 from mac_system.models import (
+    ASYNC_USER_INPUT_STAGE,
     AgentSession,
+    AgentWorkItem,
     Approval,
     EventLog,
     NotificationOutbox,
@@ -112,7 +128,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _ROOT_PROFILE_VERSION = "codex-native-root-v2"
-_DEFAULT_LEAD_MODEL = "gpt-6.1-sol"
+_DEFAULT_LEAD_MODEL = model_default("codex")
 _PROGRESS_HEARTBEAT_SECONDS = 60
 _PROGRESS_DELIVERY_BACKOFF_SECONDS = (15, 30, 60, 120)
 _NATIVE_INTERACTION_CARD_RETRY_SECONDS = 15
@@ -239,6 +255,10 @@ class ProjectResetError(ProjectLeadRuntimeError):
     """Input was not accepted because explicit reset superseded it."""
 
 
+class ProjectThreadChangedError(ProjectLeadRuntimeError):
+    """An answer can only be delivered to the Codex thread that asked."""
+
+
 @asynccontextmanager
 async def _project_work(project_id: str, epoch: int | None = None):
     """Track host work so explicit reset can cancel even lock waiters."""
@@ -290,7 +310,7 @@ def _native_approval_spec(
     provider_name = str(params.get("provider") or "Codex")
     question_id = "approval_decision"
     if method == "item/commandExecution/requestApproval":
-        command = str(params.get("command") or "未提供命令")
+        command = redact_text(str(params.get("command") or "未提供命令"))
         cwd = str(params.get("cwd") or "")
         reason = str(params.get("reason") or f"{provider_name} 请求在当前沙箱外执行此命令")
         details = [reason, f"目录：{cwd}" if cwd else ""]
@@ -384,7 +404,13 @@ def _native_approval_spec(
                     add_candidate(
                         f"允许规则：{summary}"[:100],
                         decision,
-                        f"仅后续匹配 Codex 原生规则 `{summary}` 的命令不再重复询问",
+                        "持久保存 Codex 命令前缀规则，完整范围见审批详情",
+                    )
+                    rule_label = candidates[-1][0]
+                    prefix = json.dumps(redact_secrets(amendment), ensure_ascii=False)
+                    details.append(
+                        f"「{rule_label}」会保存跨会话规则。后续命令只要匹配以下参数前缀，"
+                        f"即使带有更多参数也可适用。\n```json\n{prefix}\n```"
                     )
                 continue
             network_policy = decision.get("applyNetworkPolicyAmendment")
@@ -738,6 +764,35 @@ def build_restart_recovery_trigger(
     return trigger
 
 
+def _persist_queued_request(
+    bind: Any,
+    project_id: str,
+    user_request: str,
+    request_origin: str,
+) -> None:
+    """Persist a queued human request so a restart cannot drop it.
+
+    The scheduled turn runs as an in-memory asyncio task; only reaching
+    ``begin_turn`` writes ``last_user_request`` durably. Internal requests
+    (demand mining etc.) must not overwrite the last real user request, so
+    they are skipped here.
+    """
+
+    if request_origin == "owner_audit" or not str(user_request or "").strip():
+        return
+    try:
+        with Session(bind) as session:
+            RootSessionStore(session).pend_queued_request(
+                project_id, user_request
+            )
+    except Exception:
+        logger.warning(
+            "Failed to persist queued request for %s; continuing in-memory",
+            project_id,
+            exc_info=True,
+        )
+
+
 def schedule_root_turn(
     bind: Any,
     runtime: AgentRuntime,
@@ -750,6 +805,7 @@ def schedule_root_turn(
     request_origin: str = "human",
     parent_decision_id: str | None = None,
     reply_context: dict[str, Any] | None = None,
+    expected_thread_id: str | None = None,
 ) -> None:
     """Submit a root turn to the application loop and return immediately."""
 
@@ -758,6 +814,7 @@ def schedule_root_turn(
         if project_id in _PROJECT_RESETTING:
             raise ProjectResetError("项目正在重置，请完成后重新发送。")
         scheduled_epoch = _PROJECT_RESET_EPOCH.get(project_id, 0)
+    _persist_queued_request(bind, project_id, trigger, request_origin)
 
     async def execute_inner() -> None:
         bridge = None
@@ -783,6 +840,7 @@ def schedule_root_turn(
                     request_origin=request_origin,
                     parent_decision_id=parent_decision_id,
                     reply_context=reply_context,
+                    expected_thread_id=expected_thread_id,
                 )
         finally:
             if bridge is not None:
@@ -792,7 +850,7 @@ def schedule_root_turn(
         try:
             async with _project_work(project_id, scheduled_epoch):
                 await execute_inner()
-        except ProjectResetError:
+        except (ProjectResetError, ProjectThreadChangedError) as exc:
             if request_origin == "human":
                 with Session(bind) as session:
                     service = ProjectService(session)
@@ -804,7 +862,10 @@ def schedule_root_turn(
                         intent_type="interaction", project_id=project_id,
                         bot_account_id=project.bot_account_id,
                         payload={"card": build_content_card(
-                            "消息未执行", "这条排队消息已被 /reset 取消；如仍需执行，请在重置成功后重新发送。", color="orange"
+                            "消息未执行",
+                            str(exc) if isinstance(exc, ProjectThreadChangedError) else
+                            "这条排队消息已被 /reset 取消；如仍需执行，请在重置成功后重新发送。",
+                            color="orange",
                         )},
                     )
 
@@ -1034,7 +1095,9 @@ def _provider_selection_guidance(
     return "\n".join(lines)
 
 
-def _codex_role_overrides(agent_config: dict[str, Any]) -> dict[str, Any]:
+def _codex_role_overrides(
+    agent_config: dict[str, Any], config_directory: Path,
+) -> dict[str, Any]:
     """Translate operator config to Codex's official ``agents.<role>`` layer."""
 
     configured = agent_config.get("codex_agent_roles")
@@ -1052,6 +1115,12 @@ def _codex_role_overrides(agent_config: dict[str, Any]) -> dict[str, Any]:
             for field in official_fields
             if raw_role.get(field) is not None
         }
+        config_file = role.get("config_file")
+        if isinstance(config_file, str) and config_file:
+            path = Path(config_file).expanduser()
+            if not path.is_absolute():
+                path = config_directory / path
+            role["config_file"] = str(path.resolve())
         if role:
             overrides[f"agents.{role_name}"] = role
     return overrides
@@ -1155,6 +1224,31 @@ def _native_child_summary(item: dict[str, Any]) -> str | None:
     )
 
 
+def _upsert_native_child(
+    state: _ProgressState,
+    thread_id: str,
+    *,
+    model: str | None = None,
+    status: str | None = None,
+) -> _AgentExecution:
+    key = f"native:{thread_id}"
+    existing = state.agent_executions.get(key)
+    state.native_child_models[thread_id] = model or state.native_child_models.get(thread_id)
+    if existing is None:
+        number = sum(row.kind == "native" for row in state.agent_executions.values()) + 1
+        display = f"Codex 子 Agent {number}"
+    else:
+        display = existing.display
+    return _upsert_agent_execution(
+        state,
+        key,
+        display=display,
+        kind="native",
+        status=status,
+        model=model,
+    )
+
+
 def _durable_native_event(event: AgentEvent) -> AgentEvent | None:
     """Keep Codex execution untouched while storing only stable UI boundaries."""
 
@@ -1201,6 +1295,26 @@ def _durable_native_event(event: AgentEvent) -> AgentEvent | None:
             )
             if key in item
         }
+        if (
+            event.kind == "item/completed"
+            and item_type == "agentMessage"
+            and item.get("delivery") == "async"
+            and isinstance(item.get("questions"), list)
+        ):
+            compact_item["delivery"] = "async"
+            compact_item["questions"] = [
+                {
+                    "title": question["title"],
+                    "options": [
+                        option for option in (question.get("options") or [])
+                        if isinstance(option, str) and option.strip()
+                    ] if isinstance(question.get("options"), list) else [],
+                }
+                for question in item["questions"]
+                if isinstance(question, dict)
+                and isinstance(question.get("title"), str)
+                and question["title"].strip()
+            ]
         if item_type == "collabAgentToolCall":
             raw_states = item.get("agentsStates")
             if isinstance(raw_states, dict):
@@ -1256,6 +1370,17 @@ def _native_activity_card(
             return None
         return text[:1_200], "blue", "running"
 
+    if item_type == "subAgentActivity":
+        if event_kind != "item/completed":
+            return None
+        label = {
+            "started": "已启动子 Agent",
+            "interacted": "Agent 之间已交换进展",
+            "completed": "子 Agent 已返回",
+            "interrupted": "子 Agent 已中断",
+        }.get(item.get("kind"))
+        return (label, "blue", "running") if label else None
+
     if item_type == "reasoning":
         # Private reasoning lifecycle is protocol noise, not a useful user
         # step. Public commentary remains the source for meaningful progress.
@@ -1300,14 +1425,9 @@ def _native_activity_card(
             f"资料查找未完成，{provider} 正在分析",
         ),
         "collabAgentToolCall": (
-            "子 Agent 正在处理",
-            f"子 Agent 已返回，{provider} 继续处理",
-            f"子 Agent 未完成任务，{provider} 正在分析",
-        ),
-        "subAgentActivity": (
-            "子 Agent 正在处理",
-            f"子 Agent 已返回，{provider} 继续处理",
-            f"子 Agent 未完成任务，{provider} 正在分析",
+            "正在协调子 Agent",
+            "已收到子 Agent 协作状态",
+            "子 Agent 协作操作未完成",
         ),
         "contextCompaction": (
             "正在整理较长会话的上下文",
@@ -1372,9 +1492,6 @@ def _native_activity_detail(item: dict[str, Any]) -> str:
         # ``run_external_agent``), not useful mobile UI copy. The provider,
         # model and selection reason are already projected as a real step.
         return "工具：外部 Coding-Agent"
-    if item_type in {"collabAgentToolCall", "subAgentActivity"}:
-        tool = str(item.get("tool") or item.get("kind") or "").strip()
-        return f"子 Agent 操作：{tool}" if tool else "子 Agent 正在执行任务"
     if item_type == "imageView":
         path = str(item.get("path") or "").strip()
         return f"图片：{Path(path).name}" if path else "工具：图片查看"
@@ -1523,6 +1640,7 @@ class RootAgentEngine:
         request_origin: str = "human",
         parent_decision_id: str | None = None,
         reply_context: dict[str, Any] | None = None,
+        expected_thread_id: str | None = None,
     ) -> TurnResult:
         project = self.service.require_project(project_id)
         if project.bot_account_id != self.service.bot_account_id:
@@ -1535,13 +1653,17 @@ class RootAgentEngine:
         )
         lock = await get_default_lock_manager().acquire(project_id)
         async with lock:
+            self.session.expire_all()
+            if expected_thread_id and not self.store.matches_codex_thread(
+                project_id, expected_thread_id
+            ):
+                raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
             run_started = monotonic()
             request_scheduled_at = scheduled_monotonic or run_started
             self._turn_timings[project_id] = _TurnTiming(
                 scheduled=request_scheduled_at,
                 run_started=run_started,
             )
-            self.session.expire_all()
             project = self.service.require_project(project_id)
             root: ProjectLeadRuntime | None = None
             heartbeat: asyncio.Task[None] | None = None
@@ -1608,7 +1730,9 @@ class RootAgentEngine:
                     self._progress_heartbeat(project_id),
                     name=f"mac-progress-{project_id}",
                 )
-                root, result = await self._run_with_failover(project, trigger, progress_state)
+                root, result = await self._run_with_failover(
+                    project, trigger, progress_state, expected_thread_id=expected_thread_id
+                )
                 native_turn_completed = True
                 timing = self._turn_timings[project_id]
                 timing.mark_once("turn_completed")
@@ -1742,6 +1866,7 @@ class RootAgentEngine:
         actor_open_id: str | None = None,
         visible_request: str | None = None,
         reply_context: dict[str, Any] | None = None,
+        expected_thread_id: str | None = None,
     ) -> bool:
         if project_id in _PROJECT_RESETTING or (
             self.service.require_project(project_id).context or {}
@@ -1769,6 +1894,18 @@ class RootAgentEngine:
             return False
 
         async def apply_steer() -> None:
+            if expected_thread_id:
+                with Session(self.bind) as session:
+                    if not RootSessionStore(session).matches_codex_thread(
+                        project_id, expected_thread_id
+                    ):
+                        raise ProjectThreadChangedError(
+                            "原 Codex 会话已切换，这条卡片答复未发送。"
+                        )
+                if handle.provider != "codex" or handle.runtime.thread_id != expected_thread_id:
+                    raise ProjectThreadChangedError(
+                        "原 Codex 会话已切换，这条卡片答复未发送。"
+                    )
             await handle.runtime.steer(active_turn_id, text)
             if handle.engine is not None:
                 handle.engine._record_steered_message(
@@ -1788,6 +1925,8 @@ class RootAgentEngine:
                 await asyncio.wrap_future(pending)
             else:
                 return False
+        except ProjectThreadChangedError:
+            raise
         except ProjectLeadRuntimeError:
             # Durable state can briefly lag the native turn boundary. Preserve
             # the user's message by letting the caller enqueue it as the next
@@ -2130,8 +2269,11 @@ class RootAgentEngine:
 
     async def list_lead_models(self, project_id: str) -> list[dict[str, Any]]:
         project = self.service.require_project(project_id)
-        if self.store.ensure(project_id).provider != "codex":
-            raise RuntimeError("当前 /model 模型选择仅支持 Codex；不会替你切换执行助手。")
+        provider = self.store.ensure(project_id).provider
+        if provider in DS_PROVIDERS:
+            return ds_model_catalog(self.settings)
+        if provider != "codex":
+            raise RuntimeError("当前 /model 仅支持 Codex、Claude Code 和 DSH；不会替你切换执行助手。")
         # A separate catalog connection cannot disturb the active project
         # thread, and does not start a model turn or spend inference tokens.
         catalog = CodexAppServerThread(
@@ -2144,7 +2286,7 @@ class RootAgentEngine:
             await catalog.close()
 
     async def set_lead_model(
-        self, project_id: str, model: str | None
+        self, project_id: str, model: str | None, *, expected_provider: str | None = None
     ) -> tuple[str | None, str | None]:
         """Persist a per-project default model (``/model`` project control).
 
@@ -2164,16 +2306,37 @@ class RootAgentEngine:
             self.session.expire_all()
             project = self.service.require_project(project_id)
             durable = self.store.ensure(project_id)
-            if durable.provider != "codex":
+            provider = durable.provider
+            if expected_provider is not None and provider != expected_provider:
+                raise RuntimeError("执行助手已变化，请重新发送 `/model`。")
+            if provider not in {"codex", *DS_PROVIDERS}:
                 raise RuntimeError(
-                    "当前项目的执行助手不是 Codex，`/model` 仅对 Codex 生效；"
-                    "切回 Codex 后再切换模型。"
+                    "当前 `/model` 仅对 Codex、Claude Code 和 DSH 生效。"
                 )
             if durable.status != "idle" or durable.active_turn_id is not None:
                 raise RuntimeError("当前项目仍在处理消息，请等本轮结束后再切换模型。")
 
-            old_model = (project.context or {}).get("lead_model") or None
-            if (model or _DEFAULT_LEAD_MODEL) == (old_model or _DEFAULT_LEAD_MODEL):
+            if provider in DS_PROVIDERS:
+                # DS assistants persist (channel, size), not a wire choice string;
+                # the combined "{channel}-{size}" id only exists on the Feishu boundary.
+                old_channel, old_size = read_ds_selection(project.context, provider)
+                old_model = selection_to_choice((old_channel, old_size))
+                if model:
+                    parsed = parse_ds_choice(model)
+                    if parsed is None:
+                        raise RuntimeError("未知 DS 模型选项，请发送 `/model` 选择渠道和型号。")
+                    ds_model_runtime(self.settings, provider, model)
+                    new_selection: tuple[str | None, str | None] = parsed
+                else:
+                    new_selection = (None, None)
+                unchanged = new_selection == (old_channel, old_size)
+            else:
+                context_key = model_context_key(provider)
+                old_model = (project.context or {}).get(context_key) or None
+                unchanged = (model or model_default(provider)) == (
+                    old_model or model_default(provider))
+                new_selection = None
+            if unchanged:
                 # Already the effective choice: keep the current conversation
                 # and native thread intact instead of detaching them.
                 return old_model, model
@@ -2185,10 +2348,14 @@ class RootAgentEngine:
 
             self.store.clear_native_thread(project_id)
             next_context = dict(project.context or {})
-            if model is None:
-                next_context.pop("lead_model", None)
+            if provider in DS_PROVIDERS:
+                assert new_selection is not None
+                next_context = write_ds_selection(
+                    next_context, provider, *new_selection)
+            elif model is None:
+                next_context.pop(model_context_key(provider), None)
             else:
-                next_context["lead_model"] = model
+                next_context[model_context_key(provider)] = model
             project.context = {
                 **next_context,
                 "root_thread_reset_pending": True,
@@ -2202,6 +2369,7 @@ class RootAgentEngine:
                 {
                     "old_model": old_model,
                     "new_model": model,
+                    "provider": provider,
                     "old_thread_id": old_thread_id,
                     "new_thread_id": None,
                     "replacement_pending": True,
@@ -2210,21 +2378,29 @@ class RootAgentEngine:
             self.session.commit()
             return old_model, model
 
-    async def _run_with_failover(self, project, trigger, progress_state):
+    async def _run_with_failover(
+        self, project, trigger, progress_state, *, expected_thread_id: str | None = None
+    ):
         """Host-visible, one-way takeover after native recovery is exhausted.
 
         Only runtime failures cross this boundary. Delivery/Owner/DB errors
         after a successful turn can never cause a second execution.
         """
+        if not expected_thread_id:
+            await self._maybe_restore_quota_failover(project)
+        pinned_provider = (project.context or {}).get("execution_provider")
         durable = self.store.ensure(project.id)
-        handoff = durable.provider_handoff or {}
+        handoff = {} if expected_thread_id else (durable.provider_handoff or {})
         if handoff.get("to_provider") != durable.provider:
             handoff = {}
         if handoff.get("status") == "pending":
             await self._publish_handoff(project, handoff)
             trigger = handoff["public_context"] + "\n\n当前续接请求：\n" + trigger
 
+        channel_retried = False
+
         async def execute(text):
+            nonlocal channel_retried
             provider = self.store.ensure(project.id).provider
             provider_name = "Kimi" if provider == "kimi_code" else "Codex"
             if progress_state.root_provider_name != provider_name:
@@ -2237,7 +2413,13 @@ class RootAgentEngine:
                 progress_state.root_provider_name = provider_name
                 progress_state.executor = f"{provider_name} Root"
                 _start_progress_big_step(progress_state, "故障后接续任务", executor=progress_state.executor)
-            root = await self._root_thread(project)
+            root = await self._root_thread(
+                project, expected_thread_id=expected_thread_id
+            )
+            if expected_thread_id and (
+                provider != "codex" or root.thread_id != expected_thread_id
+            ):
+                raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
             timing = self._turn_timings[project.id]
             timing.thread_ready = monotonic()
             timing.root_thread_id = root.thread_id
@@ -2246,25 +2428,109 @@ class RootAgentEngine:
             active_model = getattr(root, "active_model", None)
             progress_state.root_model = active_model
             progress_state.model = active_model
-            return root, await root.run_turn(text)
+            if not channel_retried:
+                # Proactive: a fresh quota mark from an earlier failure means
+                # this backend will fail again; switch before wasting a turn.
+                provider_now = self.store.ensure(project.id).provider
+                observed = self._backend_observation(project, provider_now)
+                stale = unusable_backend(self.session, *observed)
+                if stale is not None:
+                    if provider_now in DS_PROVIDERS:
+                        quota_switch = await self._auto_switch_ds_channel(
+                            project, stale.detail or "该渠道近期额度受限")
+                        switch_label = "当前渠道欠费，已切换渠道重试"
+                    elif provider_now == "kimi_code":
+                        quota_switch = await self._auto_switch_kimi_provider(
+                            project, stale.detail or "Kimi 近期额度受限")
+                        switch_label = "Kimi 额度受限，已切换助手重试"
+                    else:
+                        quota_switch = False
+                    if quota_switch:
+                        channel_retried = True
+                        self._update_progress(project.id, label=switch_label, detail="")
+                        return await execute(text)
+            runtime_error: ProjectLeadRuntimeError | None = None
+            try:
+                result = await root.run_turn(text)
+            except ProjectLeadRuntimeError as exc:
+                runtime_error, result = exc, None
+            quota_detail = str(runtime_error) if runtime_error is not None else (
+                (_turn_failure_detail(result) or "") if result is not None and result.status == "failed" else "")
+            quota_switch = False
+            switch_label = ""
+            if not channel_retried and quota_detail and is_quota_failure(quota_detail):
+                provider_now = self.store.ensure(project.id).provider
+                record_backend_status(
+                    self.session, *self._backend_observation(project, provider_now),
+                    "quota_exhausted", quota_detail)
+                if provider_now in DS_PROVIDERS:
+                    quota_switch = await self._auto_switch_ds_channel(project, quota_detail)
+                    switch_label = "当前渠道欠费，已切换渠道重试"
+                elif provider_now == "kimi_code":
+                    quota_switch = await self._auto_switch_kimi_provider(project, quota_detail)
+                    switch_label = "Kimi 额度受限，已切换助手重试"
+            if quota_switch:
+                # A quota failure happens before any model output, so retrying
+                # the same prompt on the new channel cannot double-apply work.
+                channel_retried = True
+                self._update_progress(project.id, label=switch_label, detail="")
+                return await execute(text)
+            if not channel_retried and quota_detail and is_vision_failure(quota_detail):
+                # A text-only model rejected image input. Switching billing
+                # channel cannot help (the model still cannot see), so move
+                # the project to a vision-capable execution provider.
+                vision_switch = await self._auto_switch_vision_provider(project, quota_detail)
+                if vision_switch:
+                    channel_retried = True
+                    self._update_progress(
+                        project.id,
+                        label="当前模型不支持图片，已切换视觉助手重试",
+                        detail="",
+                    )
+                    return await execute(text)
+            if runtime_error is not None:
+                raise runtime_error
+            if result.status == "completed":
+                observed = self._backend_observation(
+                    project, self.store.ensure(project.id).provider)
+                if unusable_backend(self.session, *observed) is not None:
+                    record_backend_status(self.session, *observed, "ok")
+            return root, result
 
         reason = None
+        quota_override = False
         try:
             root, result = await execute(trigger)
         except (ProjectLeadRuntimeError, OSError) as exc:
-            if not self._can_failover(project.id):
+            if expected_thread_id:
                 raise
-            reason = str(exc)
+            failure_detail = str(exc)
+            quota_override = is_quota_failure(failure_detail)
+            if not self._can_failover(project.id, quota_override=quota_override):
+                raise
+            reason = failure_detail
         else:
             # Retain the adapter's bounded native retries and its successful
             # result. Interrupted/declined turns and normal task failures stay
             # with their provider; only structured infrastructure errors move.
-            if result.status == "failed" and self._can_failover(project.id) and _turn_error_code(result) in {
-                "serverOverloaded", "responseStreamDisconnected", "responseStreamConnectionFailed",
-                "httpConnectionFailed", "unauthorized", "usageLimitExceeded", "internalServerError",
-                "responseTooManyFailedAttempts",
-            }:
-                reason = _turn_failure_detail(result) or "Codex provider unavailable"
+            if not expected_thread_id and result.status == "failed":
+                error_code = _turn_error_code(result)
+                failure_detail = _turn_failure_detail(result) or ""
+                quota_override = (
+                    error_code == "usageLimitExceeded"
+                    or is_quota_failure(failure_detail))
+                if (self._can_failover(project.id, quota_override=quota_override)
+                        and error_code in {
+                            "serverOverloaded", "responseStreamDisconnected",
+                            "responseStreamConnectionFailed", "httpConnectionFailed",
+                            "unauthorized", "usageLimitExceeded", "internalServerError",
+                            "responseTooManyFailedAttempts",
+                        }):
+                    reason = failure_detail or "Codex provider unavailable"
+                else:
+                    if handoff.get("status") == "pending":
+                        self.store.finish_provider_handoff(project.id, result.status)
+                    return root, result
             else:
                 if handoff.get("status") == "pending":
                     self.store.finish_provider_handoff(project.id, result.status)
@@ -2277,10 +2543,16 @@ class RootAgentEngine:
             handle = _ROOT_THREADS.get(project.id)
         if handle is not None:
             await self._release_root(project.id, handle.runtime)
+        handoff_reason = redact_text(reason or "Codex provider unavailable")
+        if quota_override:
+            handoff_reason += "\n该失败为额度/配额耗尽；配额恢复后会自动切回原助手，无需手动操作。"
         durable = self.store.prepare_provider_handoff(
             project.id, provider="kimi_code", thread_id=str(uuid4()),
-            reason=redact_text(reason or "Codex unavailable")[:1200], public_context=public,
+            reason=handoff_reason[:1200], public_context=public,
         )
+        if quota_override:
+            await self._persist_quota_failover(
+                project, pinned_provider or "codex", reason or "")
         await self._flush_progress_snapshots(project.id)
         await self._publish_handoff(project, durable.provider_handoff)
         self._update_progress(project.id, label="Codex 故障，Kimi 正在接续任务", detail="")
@@ -2288,16 +2560,140 @@ class RootAgentEngine:
         self.store.finish_provider_handoff(project.id, result.status)
         return root, result
 
-    def _can_failover(self, project_id):
+    def _can_failover(self, project_id, *, quota_override: bool = False):
         row = self.store.ensure(project_id)
         project = self.session.get(Project, project_id)
         execution_provider = (project.context or {}).get("execution_provider") if project else None
+        # An explicit provider pin normally disables failover; quota/usage
+        # exhaustion overrides it because the user chose temporary takeover
+        # with alert and automatic revert on recovery.
         return (self.settings.project_lead_failover_provider == "kimi_code"
-                and not execution_provider
+                and (not execution_provider or quota_override)
                 and row.provider == "codex"
                 and self.store.can_prepare_provider_handoff(
                     project_id, provider="kimi_code"
                 ))
+
+    async def _persist_quota_failover(
+        self, project, original_provider: str, quota_detail: str
+    ) -> None:
+        """Record a temporary quota takeover so a later turn can revert it.
+
+        The durable session has already moved to Kimi; the project context
+        needs the execution pin synced (``_root_thread`` raises on mismatch)
+        plus a marker carrying the original provider for the revert.
+        """
+
+        context = {
+            **(project.context or {}),
+            "execution_provider": "kimi_code",
+            "project_lead_provider": "kimi_code",
+            "quota_failover": {
+                "original_provider": original_provider,
+                "switched_at": _now().isoformat(),
+                "quota_detail": redact_text(quota_detail or "")[:300],
+            },
+        }
+        project.context = context
+        project.updated_at = _now()
+        self.session.add(project)
+        await self.service.log_event(
+            project.id,
+            "WARNING",
+            "Temporary quota failover to Kimi; reverts when quota recovers",
+            {
+                "from_provider": "codex",
+                "to_provider": "kimi_code",
+                "original_provider": original_provider,
+                "quota_detail": redact_text(quota_detail or "")[:300],
+            },
+        )
+        self.session.commit()
+
+    async def _maybe_restore_quota_failover(self, project) -> None:
+        """Revert a temporary quota takeover once the original backend recovers.
+
+        Runs at the start of every turn while a takeover marker exists. The
+        quota mark (30-minute TTL) must have expired for this to fire; the
+        original provider then resumes with a fresh thread, and the user gets
+        a notification card.
+        """
+
+        marker = (project.context or {}).get("quota_failover")
+        original = marker.get("original_provider") if isinstance(marker, dict) else None
+        if not original or original == "kimi_code":
+            return
+        if unusable_backend(self.session, original, None) is not None:
+            return
+        durable = self.store.ensure(project.id)
+        if durable.provider == original:
+            # An explicit user switch already restored the provider; only the
+            # stale marker needs removal.
+            context = {**(project.context or {})}
+            context.pop("quota_failover", None)
+            project.context = context
+            project.updated_at = _now()
+            self.session.add(project)
+            self.session.commit()
+            return
+        if durable.provider != "kimi_code":
+            # The user moved elsewhere explicitly; drop the stale marker.
+            context = {**(project.context or {})}
+            context.pop("quota_failover", None)
+            project.context = context
+            project.updated_at = _now()
+            self.session.add(project)
+            self.session.commit()
+            return
+        with _ROOT_THREADS_GUARD:
+            handle = _ROOT_THREADS.get(project.id)
+        if handle is not None:
+            await self._release_root(project.id, handle.runtime)
+        previous = durable.provider
+        durable.provider = original
+        durable.native_thread_id = None
+        durable.provider_handoff = None
+        durable.restart_recovery_pending = False
+        durable.last_error = None
+        durable.updated_at = _now()
+        context = {**(project.context or {})}
+        context.pop("quota_failover", None)
+        context["execution_provider"] = original
+        context["project_lead_provider"] = original
+        project.context = context
+        project.updated_at = _now()
+        self.session.add(durable)
+        self.session.add(project)
+        await self.service.log_event(
+            project.id,
+            "INFO",
+            "Temporary quota failover reverted after quota recovery",
+            {"from_provider": previous, "to_provider": original},
+        )
+        self.session.commit()
+        await self._publish_quota_restore(project, original)
+
+    async def _publish_quota_restore(self, project, original_provider: str) -> None:
+        """User-visible card confirming the automatic revert to the original."""
+
+        if self.feishu_bridge is None or not project.feishu_chat_id:
+            return
+        label = {"codex": "Codex", "kimi_code": "Kimi",
+                 "claude_code": "Claude Code", "dsh": "DSH"}.get(
+            original_provider, original_provider)
+        key = f"quota-restore:{project.id}:{datetime.now().astimezone().date().isoformat()}"
+        await deliver_card(
+            self.service, self.feishu_bridge, dedupe_key=key,
+            recipient_id=project.feishu_chat_id, recipient_type="chat_id",
+            intent_type="report",
+            card=build_content_card(
+                f"[{self._project_display_name(project)}] 配额已恢复，已自动切回原助手",
+                f"原助手 {label} 的配额已恢复，本项目已自动切回 `{original_provider}`，"
+                "可继续直接使用。\n临时接管期间由 Kimi 完成的工作与记录均已保留。",
+                color="green",
+            ), project_id=project.id, projection_key=key, subject_type="root_agent",
+            subject_id=project.id, lifecycle_status="published", resulting_state="running",
+        )
 
     def _handoff_public_context(self, project, trigger):
         # Only the current project's public management history, never native
@@ -2331,6 +2727,288 @@ class RootAgentEngine:
             subject_id=project.id, lifecycle_status="running", resulting_state="running",
         )
 
+    def _backend_observation(self, project, provider: str) -> tuple[str, str | None]:
+        """Provider + effective DS channel identifying the backend in use."""
+
+        if provider in DS_PROVIDERS:
+            channel, _ = read_ds_selection(project.context, provider)
+            if channel is None:
+                channel = effective_channel(self.settings, provider, None)
+            return provider, channel
+        return provider, None
+
+    async def _auto_switch_ds_channel(self, project, quota_detail: str) -> bool:
+        """Move a Claude/DSH project to another configured billing channel.
+
+        Runs inside the project turn lock after a quota/billing failure, which
+        occurs before any model output. Persists the new channel like ``/model``
+        (fresh native thread) and notifies the user; never silently changes
+        billing. Returns False when no alternate channel is usable.
+        """
+
+        provider = self.store.ensure(project.id).provider
+        if provider not in DS_PROVIDERS:
+            return False
+        self.session.expire_all()
+        project = self.service.require_project(project.id)
+        old_channel, old_size = read_ds_selection(project.context, provider)
+        old_choice = selection_to_choice((old_channel, old_size))
+        channel, rejected = None, set()
+        while True:
+            candidate = alternate_channel(self.settings, provider, old_choice, exclude=rejected)
+            if candidate is None:
+                break
+            if unusable_backend(self.session, provider, candidate) is not None:
+                rejected.add(candidate)
+                continue
+            channel = candidate
+            break
+        new_choice = None
+        if channel is not None:
+            try:
+                new_choice = compose_ds_choice(channel, "flash")
+                ds_model_runtime(self.settings, provider, new_choice)
+            except RuntimeError:
+                new_choice = None
+        if new_choice is None:
+            await self._publish_ds_quota_alert(project, provider, quota_detail, None)
+            return False
+        with _ROOT_THREADS_GUARD:
+            handle = _ROOT_THREADS.get(project.id)
+        if handle is not None:
+            await self._release_root(project.id, handle.runtime)
+        self.store.clear_native_thread(project.id)
+        new_channel, new_size = parse_ds_choice(new_choice) or (None, None)
+        project.context = {
+            **write_ds_selection(project.context, provider, new_channel, new_size),
+            "root_thread_reset_pending": True,
+        }
+        project.updated_at = _now()
+        self.session.add(project)
+        await self.service.log_event(
+            project.id,
+            "WARNING",
+            "DS channel auto-switched after quota exhaustion",
+            {
+                "provider": provider,
+                "previous_choice": old_choice,
+                "new_choice": new_choice,
+                "quota_detail": redact_text(quota_detail)[:300],
+                "old_thread_reset": True,
+            },
+        )
+        self.session.commit()
+        await self._publish_ds_quota_alert(project, provider, quota_detail, new_choice)
+        return True
+
+    async def _auto_switch_kimi_provider(self, project, quota_detail: str) -> bool:
+        """Move a Kimi project to a DS assistant with a usable billing channel.
+
+        Runs inside the project turn lock after a quota/concurrency failure,
+        which occurs before any model output. Persists the switch like an
+        explicit ``/agent`` choice (the project stays on the new assistant)
+        and notifies the user; never silently changes assistants.
+        """
+
+        if self.store.ensure(project.id).provider != "kimi_code":
+            return False
+        self.session.expire_all()
+        project = self.service.require_project(project.id)
+        target = target_channel = None
+        for candidate in ("claude_code", "dsh"):
+            if candidate not in self.lead_runtime_registry.available_providers():
+                continue
+            current = effective_channel(self.settings, candidate, None)
+            channels = ([current] if current else []) + [
+                channel for channel in ("volcengine", "deepseek") if channel != current]
+            for channel in channels:
+                if unusable_backend(self.session, candidate, channel) is not None:
+                    continue
+                try:
+                    ds_model_runtime(self.settings, candidate, compose_ds_choice(channel, "flash"))
+                    target, target_channel = candidate, channel
+                    break
+                except RuntimeError:
+                    continue
+            if target is not None:
+                break
+        if target is None:
+            await self._publish_kimi_quota_alert(project, quota_detail, None)
+            return False
+        with _ROOT_THREADS_GUARD:
+            handle = _ROOT_THREADS.get(project.id)
+        if handle is not None:
+            await self._release_root(project.id, handle.runtime)
+        durable = self.store.ensure(project.id)
+        previous = durable.provider
+        durable.provider = target
+        durable.native_thread_id = None
+        durable.provider_handoff = None
+        durable.restart_recovery_pending = False
+        durable.last_error = None
+        durable.updated_at = _now()
+        context = dict(project.context or {})
+        if target_channel != effective_channel(self.settings, target, None):
+            context = write_ds_selection(context, target, target_channel, "flash")
+        project.context = {
+            **context,
+            "execution_provider": target,
+            "project_lead_provider": target,
+        }
+        project.updated_at = _now()
+        self.session.add(durable)
+        self.session.add(project)
+        await self.service.log_event(
+            project.id,
+            "WARNING",
+            "Lead provider auto-switched after Kimi quota exhaustion",
+            {
+                "from_provider": previous,
+                "to_provider": target,
+                "channel": target_channel,
+                "quota_detail": redact_text(quota_detail)[:300],
+            },
+        )
+        self.session.commit()
+        await self._publish_kimi_quota_alert(project, quota_detail, target)
+        return True
+
+    async def _auto_switch_vision_provider(self, project, vision_detail: str) -> bool:
+        """Move a text-only-model project to the vision-capable Codex assistant.
+
+        Runs inside the project turn lock after a vision-capability failure,
+        which occurs before any model output, so retrying the same prompt on
+        the new provider cannot double-apply work. Unlike quota failovers the
+        switch is permanent: text-only models cannot gain vision later, so
+        there is no automatic revert. The user may switch back via ``/agent``.
+        """
+
+        if self.store.ensure(project.id).provider not in DS_PROVIDERS:
+            return False
+        if "codex" not in self.lead_runtime_registry.available_providers():
+            await self._publish_vision_alert(project, vision_detail, None)
+            return False
+        self.session.expire_all()
+        project = self.service.require_project(project.id)
+        with _ROOT_THREADS_GUARD:
+            handle = _ROOT_THREADS.get(project.id)
+        if handle is not None:
+            await self._release_root(project.id, handle.runtime)
+        durable = self.store.ensure(project.id)
+        previous = durable.provider
+        durable.provider = "codex"
+        durable.native_thread_id = None
+        durable.provider_handoff = None
+        durable.restart_recovery_pending = False
+        durable.last_error = None
+        durable.updated_at = _now()
+        project.context = {
+            **(project.context or {}),
+            "execution_provider": "codex",
+            "project_lead_provider": "codex",
+        }
+        project.updated_at = _now()
+        self.session.add(durable)
+        self.session.add(project)
+        await self.service.log_event(
+            project.id,
+            "WARNING",
+            "Lead provider auto-switched after vision-capability failure",
+            {
+                "from_provider": previous,
+                "to_provider": "codex",
+                "vision_detail": redact_text(vision_detail)[:300],
+            },
+        )
+        self.session.commit()
+        await self._publish_vision_alert(project, vision_detail, "codex")
+        return True
+
+    async def _publish_vision_alert(self, project, vision_detail, new_provider):
+        """User-visible card for a vision-capability failure and any auto switch."""
+
+        if self.feishu_bridge is None or not project.feishu_chat_id:
+            return
+        key = f"vision-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
+        if new_provider is not None:
+            title = f"[{self._project_display_name(project)}] 当前模型不支持图片，已切换 Codex"
+            body = (
+                f"当前模型返回图片输入不支持（{_compact_text(redact_text(vision_detail), limit=300)}），"
+                f"它只能处理文本。已自动切换到 `{new_provider}`（支持图片），本轮正在新助手上重试，无需操作。"
+                "\n本项目之后继续使用 Codex，不会自动切回；如需换回原助手，发送 `/agent` 切换。"
+            )
+        else:
+            title = f"[{self._project_display_name(project)}] 当前模型不支持图片告警"
+            body = (
+                f"当前模型返回图片输入不支持（{_compact_text(redact_text(vision_detail), limit=300)}），"
+                "且没有已注册的视觉执行体可用。"
+                "\n请稍后重试，或在该项目发送 `/agent` 手动切换到支持图片的助手。"
+            )
+        await deliver_card(
+            self.service, self.feishu_bridge, dedupe_key=key,
+            recipient_id=project.feishu_chat_id, recipient_type="chat_id", intent_type="report",
+            card=build_content_card(title, body, color="orange"),
+            project_id=project.id, projection_key=key, subject_type="root_agent",
+            subject_id=project.id, lifecycle_status="published", resulting_state="running",
+        )
+
+    async def _publish_kimi_quota_alert(self, project, quota_detail, new_provider):
+        """User-visible card for a Kimi quota failure and any automatic switch."""
+
+        if self.feishu_bridge is None or not project.feishu_chat_id:
+            return
+        key = f"kimi-quota-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
+        if new_provider is not None:
+            title = f"[{self._project_display_name(project)}] Kimi 额度受限，已自动切换助手"
+            body = (
+                f"Kimi 返回额度/并发错误（{_compact_text(redact_text(quota_detail), limit=300)}）。"
+                f"已自动切换到 `{new_provider}`（deepseek-v4-flash），本轮正在新助手上重试，无需操作。"
+                "\n本项目之后继续使用新助手，不会自动切回；如需换回 Kimi，发送 `/agent kimi`。"
+            )
+        else:
+            title = f"[{self._project_display_name(project)}] Kimi 额度受限告警"
+            body = (
+                f"Kimi 返回额度/并发错误（{_compact_text(redact_text(quota_detail), limit=300)}），"
+                "且没有其他已配置可用渠道的助手。"
+                "\n请稍后重试，或在该项目发送 `/agent claude` / `/agent dsh` 手动切换。"
+            )
+        await deliver_card(
+            self.service, self.feishu_bridge, dedupe_key=key,
+            recipient_id=project.feishu_chat_id, recipient_type="chat_id", intent_type="report",
+            card=build_content_card(title, body, color="orange"),
+            project_id=project.id, projection_key=key, subject_type="root_agent",
+            subject_id=project.id, lifecycle_status="published", resulting_state="running",
+        )
+
+    async def _publish_ds_quota_alert(self, project, provider, quota_detail, new_choice):
+        """User-visible billing alert; also the record of an automatic switch."""
+
+        if self.feishu_bridge is None or not project.feishu_chat_id:
+            return
+        assistant = {"claude_code": "Claude Code", "dsh": "DSH"}.get(provider, provider)
+        key = f"ds-quota-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
+        if new_choice is not None:
+            title = f"[{self._project_display_name(project)}] {assistant} 渠道欠费，已自动切换"
+            body = (
+                f"当前渠道返回欠费错误（{_compact_text(redact_text(quota_detail), limit=300)}）。"
+                f"已自动切换到 `{new_choice}`，本轮正在新渠道重试，无需操作。"
+                "\n两个渠道都欠费时会停在本渠道并报错；充值后发送 `/model` 可切回原渠道。"
+            )
+        else:
+            title = f"[{self._project_display_name(project)}] {assistant} 渠道欠费告警"
+            body = (
+                f"当前渠道返回欠费错误（{_compact_text(redact_text(quota_detail), limit=300)}），"
+                "且没有其他已配置的可用渠道。"
+                "\n请充值后重试，或配置另一个渠道的 API Key 后发送 `/model` 切换。"
+            )
+        await deliver_card(
+            self.service, self.feishu_bridge, dedupe_key=key,
+            recipient_id=project.feishu_chat_id, recipient_type="chat_id", intent_type="report",
+            card=build_content_card(title, body, color="orange"),
+            project_id=project.id, projection_key=key, subject_type="root_agent",
+            subject_id=project.id, lifecycle_status="published", resulting_state="running",
+        )
+
     def _create_kimi_lead_runtime(self, context):
         return KimiWireThread(
             kimi_bin=self.settings.kimi_bin, cwd=context.cwd, tools=list(context.tools),
@@ -2345,23 +3023,32 @@ class RootAgentEngine:
             value = getattr(self.settings, field)
             if value:
                 env[key] = value
+        model = None
+        if context.lead_model:
+            model, env = ds_model_runtime(self.settings, "dsh", context.lead_model)
         return DshACPThread(
             dsh_bin=self.settings.dsh_bin, dsh_home=self.settings.dsh_home,
-            cwd=context.cwd, tools=list(context.tools), env=env,
+            cwd=context.cwd, tools=list(context.tools), env=env, model=model,
             event_handler=context.event_handler, server_request_handler=context.server_request_handler,
             silence_timeout_seconds=self.settings.project_lead_silence_timeout_seconds,
         )
 
     def _create_claude_lead_runtime(self, context):
+        model = self.settings.claude_model or None
+        env = claude_runtime_env(self.settings)
+        if context.lead_model:
+            model, overrides = ds_model_runtime(self.settings, "claude_code", context.lead_model)
+            env.update(overrides)
         return ClaudeCodeThread(
             claude_bin=self.settings.claude_bin, cwd=context.cwd, tools=list(context.tools),
             event_handler=context.event_handler, server_request_handler=context.server_request_handler,
-            model=self.settings.claude_model or None,
-            env=claude_runtime_env(self.settings),
+            model=model, env=env,
             silence_timeout_seconds=self.settings.project_lead_silence_timeout_seconds,
         )
 
-    async def _root_thread(self, project: Project) -> ProjectLeadRuntime:
+    async def _root_thread(
+        self, project: Project, *, expected_thread_id: str | None = None
+    ) -> ProjectLeadRuntime:
         current_loop = asyncio.get_running_loop()
         extension_tools = self._extension_tools(project)
         root_profile = _root_profile_key(extension_tools)
@@ -2381,7 +3068,11 @@ class RootAgentEngine:
             server_request_handler=lambda method, params: self._on_server_request(
                 project.id, method, params
             ),
-            lead_model=(project.context or {}).get("lead_model") if provider == "codex" else None,
+            lead_model=(
+                selection_to_choice(read_ds_selection(project.context, provider))
+                if provider in DS_PROVIDERS
+                else (project.context or {}).get(model_context_key(provider))
+            ),
         )
         with _ROOT_THREADS_GUARD:
             handle = _ROOT_THREADS.get(project.id)
@@ -2416,8 +3107,37 @@ class RootAgentEngine:
             if durable.native_thread_id:
                 # Resume the provider-owned conversation by its opaque id.
                 # Provider-specific tool contracts remain inside the adapter.
-                await root.resume_thread(durable.native_thread_id)
-            else:
+                try:
+                    await root.resume_thread(durable.native_thread_id)
+                except (ProjectLeadRuntimeError, OSError) as exc:
+                    text = str(exc)
+                    writer_locked = (
+                        "already has an active writer" in text
+                        or "stopped responding" in text
+                    )
+                    if writer_locked and not expected_thread_id:
+                        # Killing an app-server while its turn is live leaves
+                        # the persisted Codex thread with an active writer; a
+                        # later resume cannot attach and restart recovery
+                        # repeatedly fails. Rotate to a fresh thread instead
+                        # of failing the whole turn again. The thread id is
+                        # cleared so the create_thread branch below runs.
+                        await self._release_root(project.id, root)
+                        with _ROOT_THREADS_GUARD:
+                            _ROOT_THREADS[project.id] = _RootHandle(
+                                root, current_loop, provider, self
+                            )
+                        self.store.clear_native_thread(project.id)
+                        project.context = {
+                            **(project.context or {}),
+                            "root_thread_reset_pending": True,
+                        }
+                        project.updated_at = _now()
+                        self.session.add(project)
+                        self.session.commit()
+                    else:
+                        raise
+            if root.thread_id is None:
                 reset_pending = bool(
                     (project.context or {}).get("root_thread_reset_pending")
                 )
@@ -2447,6 +3167,9 @@ class RootAgentEngine:
     ) -> ProjectLeadRuntime:
         """Compose the default Project Lead from the Codex-native adapter."""
 
+        role_overrides = _codex_role_overrides(
+            self._agent_config, self.settings.agent_config_path.parent,
+        )
         return CodexAppServerThread(
             codex_bin=self.settings.codex_bin,
             silence_timeout_seconds=self.settings.project_lead_silence_timeout_seconds,
@@ -2493,10 +3216,16 @@ class RootAgentEngine:
                     "stream_max_retries": 10,
                 },
                 "model_auto_compact_token_limit": 80_000,
-                "features.multi_agent_v2": True,
+                # Codex hides the agent_type parameter and role descriptions by
+                # default. Expose them when the operator registers roles.
+                "features.multi_agent_v2": (
+                    {"enabled": True, "hide_spawn_agent_metadata": False}
+                    if role_overrides else True
+                ),
                 "features.default_mode_request_user_input": True,
                 "sandbox_workspace_write.network_access": True,
-                **_codex_role_overrides(self._agent_config),
+                **role_overrides,
+                **self.settings.chrome_mcp_config(context.cwd),
             },
             codex_home=None,
         )
@@ -2653,6 +3382,114 @@ class RootAgentEngine:
                     project, arguments, context
                 ),
             ),
+            DynamicTool(
+                name="list_open_work_items",
+                description=(
+                    "List the open work-item proposals (proposed, confirmed, "
+                    "assigned, running) recorded on the shared agent ledger for "
+                    "this project. Every agent sees every row; use it before "
+                    "picking up or settling delegated work."
+                ),
+                input_schema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 50,
+                            "default": 20,
+                        },
+                    },
+                },
+                handler=lambda arguments, context: self._list_open_work_items(
+                    project, arguments, context
+                ),
+            ),
+            DynamicTool(
+                name="settle_work_item",
+                description=(
+                    "Record the final outcome of a delegated work-item ledger "
+                    "row: status completed or failed, with the outcome, the "
+                    "executor that ran it, and the claim_token from the "
+                    "delegation instruction. Settlement writes back into the "
+                    "shared ledger so every agent sees the result."
+                ),
+                input_schema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["item_id", "status", "claim_token"],
+                    "properties": {
+                        "item_id": {"type": "string"},
+                        "status": {"type": "string", "enum": ["completed", "failed"]},
+                        "outcome": {"type": "string"},
+                        "executor": {"type": "string"},
+                        "claim_token": {"type": "string"},
+                    },
+                },
+                handler=lambda arguments, context: self._settle_work_item(
+                    project, arguments, context
+                ),
+            ),
+            DynamicTool(
+                name="propose_demand",
+                description=(
+                    "Propose one abstract, general demand distilled from your "
+                    "conversation with the project owner: dissatisfaction, "
+                    "repeated requests, implied needs, or workflow improvements "
+                    "worth pursuing. Persists a proposal card the owner can "
+                    "confirm or ignore; nothing is auto-started. Call once per "
+                    "demand, with concrete evidence quoted from the conversation."
+                ),
+                input_schema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["title", "description", "evidence"],
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "minLength": 4,
+                            "maxLength": 200,
+                            "description": (
+                                "One-sentence demand title (deduplication key)."
+                            ),
+                        },
+                        "description": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1000,
+                            "description": "Expected system behavior this demand asks for.",
+                        },
+                        "evidence": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2000,
+                            "description": (
+                                "Quoted conversation原文 or concrete observation "
+                                "that supports this demand."
+                            ),
+                        },
+                        "category": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "description": "Optional free-form category label.",
+                        },
+                        "role_suggestion": {
+                            "type": "string",
+                            "maxLength": 40,
+                            "description": "Optional suggested role to receive the work.",
+                        },
+                        "priority": {
+                            "type": "string",
+                            "enum": ["low", "normal", "high"],
+                            "default": "normal",
+                        },
+                    },
+                },
+                handler=lambda arguments, context: self._propose_demand(
+                    project, arguments, context
+                ),
+            ),
         ]
 
     def _read_project_contract(
@@ -2705,6 +3542,10 @@ class RootAgentEngine:
                     "decision": item.decision,
                     "acceptance_criteria": list(item.acceptance_criteria),
                     "execution_status": item.execution_status,
+                    **(
+                        {"wait_for": (item.answer_payload or {}).get("wait_for", "")}
+                        if item.execution_status == "waiting" else {}
+                    ),
                     "updated_at": item.updated_at.isoformat(timespec="seconds"),
                 }
                 for item in commitments
@@ -2741,6 +3582,120 @@ class RootAgentEngine:
             ),
             "selection_guidance": _provider_selection_guidance(profiles, metrics),
         }
+
+    def _list_open_work_items(
+        self,
+        project: Project,
+        arguments: dict[str, Any],
+        context: ToolContext,
+    ) -> dict[str, Any]:
+        """Shared ledger rows other agents can see and settle (mutual visibility)."""
+        del context
+        limit = max(1, min(int(arguments.get("limit") or 20), 50))
+        open_statuses = ["proposed", "confirmed", "assigned", "running"]
+        with Session(self.bind) as session:
+            rows = session.exec(
+                select(AgentWorkItem)
+                .where(
+                    AgentWorkItem.project_id == project.id,
+                    AgentWorkItem.status.in_(open_statuses),
+                )
+                .order_by(AgentWorkItem.created_at)
+                .limit(limit)
+            ).all()
+        return {
+            "work_items": [
+                {
+                    "id": row.id,
+                    "kind": row.kind,
+                    "title": row.title,
+                    "status": row.status,
+                    "role_suggestion": row.role_suggestion or None,
+                    "executor_suggestion": row.executor_suggestion or None,
+                    "priority": row.priority or "normal",
+                    "proposed_by": row.proposed_by or "root",
+                    "created_at": (
+                        row.created_at.isoformat() if row.created_at else None
+                    ),
+                }
+                for row in rows
+            ]
+        }
+
+    def _settle_work_item(
+        self,
+        project: Project,
+        arguments: dict[str, Any],
+        context: ToolContext,
+    ) -> dict[str, Any]:
+        """Write the delegated outcome back to the shared ledger."""
+        del project, context
+        item_id = str(arguments["item_id"]).strip()
+        status = str(arguments["status"])
+        claim_token = str(arguments.get("claim_token") or "")
+        outcome = " ".join(str(arguments.get("outcome") or "").split())[:2000]
+        executor = str(arguments.get("executor") or "")[:64]
+        with Session(self.bind) as session:
+            item = settle_item(
+                session,
+                item_id,
+                claim_token,
+                status=status,
+                outcome_json=json.dumps(
+                    {
+                        "outcome": outcome,
+                        "executor": executor,
+                        "settled_at": datetime.utcnow().isoformat(),
+                    },
+                    ensure_ascii=False,
+                ),
+                executor=executor,
+            )
+        if item is None:
+            return {
+                "ok": False,
+                "reason": "item is not open, or the claim token does not match",
+            }
+        return {"ok": True, "item_id": item.id, "status": item.status}
+
+    def _propose_demand(
+        self,
+        project: Project,
+        arguments: dict[str, Any],
+        context: ToolContext,
+    ) -> dict[str, Any]:
+        """Persist one LLM-distilled demand with a manually-confirmed card."""
+        del context
+        if project is None:
+            return {"ok": False, "reason": "unknown project"}
+        with Session(self.bind) as session:
+            item = propose_user_demand(
+                ProjectService(session),
+                project_id=project.id,
+                title=str(arguments.get("title") or ""),
+                description=str(arguments.get("description") or ""),
+                evidence=str(arguments.get("evidence") or ""),
+                category=str(arguments.get("category") or ""),
+                role_suggestion=str(arguments.get("role_suggestion") or ""),
+                priority=str(arguments.get("priority") or "normal"),
+            )
+            if item is None:
+                return {
+                    "ok": False,
+                    "reason": (
+                        "duplicate or invalid proposal (same title was already "
+                        "proposed, or a required field was empty)"
+                    ),
+                }
+            # Read fields before the session closes; commit expired the row.
+            return {
+                "ok": True,
+                "item_id": item.id,
+                "title": item.title,
+                "priority": item.priority,
+                "status": item.status,
+                "confirm_via": "proposal card / work_item_confirm",
+            }
 
     def _available_external_providers(self, project: Project) -> set[str]:
         providers = set(self.runtime.available_providers())
@@ -3172,11 +4127,55 @@ class RootAgentEngine:
                 prune_redundant_native_event_snapshots(
                     profile_session, project_id=project_id
                 )
+            self._maybe_warn_context_size(project_id, timing)
         except Exception:
             logger.warning(
                 "Failed to persist Root turn timing for %s",
                 project_id,
                 exc_info=True,
+            )
+
+    def _maybe_warn_context_size(self, project_id: str, timing: Any) -> None:
+        """Nudge once per day when the thread context grows past the threshold.
+
+        Large contexts make every later turn slower; the hint points at the
+        built-in `/new` escape hatch without changing execution behavior.
+        """
+
+        try:
+            tokens = timing.context_input_tokens
+            threshold = self.settings.context_size_warning_tokens
+            if not isinstance(tokens, int) or threshold <= 0 or tokens < threshold:
+                return
+            project = self.service.get_project(project_id)
+            if project is None or not project.feishu_chat_id:
+                return
+            day = datetime.now().strftime("%Y-%m-%d")
+            key = f"context-hint-{project_id}-{day}"
+            self.service.enqueue_notification(
+                dedupe_key=key,
+                project_id=project_id,
+                recipient_id=project.feishu_chat_id,
+                recipient_type="chat_id",
+                intent_type="progress",
+                payload={
+                    "card": build_content_card(
+                        "提示：当前会话上下文已偏大",
+                        f"本对话约 **{tokens // 1000}K** tokens，继续累积每轮会明显变慢。"
+                        "简单任务建议发 `/new` 开新会话（项目目录不变；"
+                        "需要延续的先让我把交接要点写进 README）。",
+                        color="orange",
+                    ),
+                    "projection_key": key,
+                    "subject_type": "context_hint",
+                    "subject_id": key,
+                    "lifecycle_status": "published",
+                },
+            )
+            self.service.session.commit()
+        except Exception:
+            logger.warning(
+                "Failed to enqueue context size hint for %s", project_id, exc_info=True
             )
 
     def _latest_token_totals(
@@ -3536,7 +4535,7 @@ class RootAgentEngine:
                 context_input = last.get("inputTokens")
                 if isinstance(context_input, int):
                     timing.context_input_tokens = context_input
-        if state is not None and timing is not None and not is_root_event:
+        if state is not None and timing is not None and timing.root_thread_id and not is_root_event:
             child_thread_id = str(durable.thread_id or "").strip()
             if child_thread_id and durable.kind == "thread/tokenUsage/updated":
                 if child_thread_id not in state.native_child_baselines:
@@ -3552,73 +4551,45 @@ class RootAgentEngine:
                         for key, value in total.items()
                         if isinstance(value, int)
                     }
-                    state.native_child_models.setdefault(child_thread_id, None)
-                    execution_key = f"native:{child_thread_id}"
-                    existing = state.agent_executions.get(execution_key)
-                    if existing is None:
-                        native_count = sum(
-                            execution.kind == "native"
-                            for execution in state.agent_executions.values()
-                        )
-                        _upsert_agent_execution(
-                            state,
-                            execution_key,
-                            display=f"Codex 子 Agent {native_count + 1}",
-                            kind="native",
-                            status="running",
-                            activity="Codex 子 Agent 正在执行任务",
-                        )
-        if state is not None and durable.kind in {"item/started", "item/completed"}:
+                    _upsert_native_child(state, child_thread_id)
+        if (
+            state is not None
+            and timing is not None
+            and timing.root_thread_id
+            and durable.kind in {"item/started", "item/completed"}
+        ):
             item = durable.payload.get("item")
             if isinstance(item, dict):
                 item_type = str(item.get("type") or "")
                 model = str(item.get("model") or "").strip() or None
-                child_ids: list[str] = []
+                child_statuses: dict[str, str | None] = {}
                 if item_type == "collabAgentToolCall":
                     receivers = item.get("receiverThreadIds")
                     if isinstance(receivers, list):
-                        child_ids.extend(str(value) for value in receivers if value)
+                        child_statuses.update((str(value), None) for value in receivers if value)
                     states = item.get("agentsStates")
                     if isinstance(states, dict):
-                        child_ids.extend(str(value) for value in states)
-                elif item_type == "subAgentActivity":
+                        child_statuses.update(
+                            (str(child_id), str(value["status"]))
+                            for child_id, value in states.items()
+                            if isinstance(value, dict) and value.get("status")
+                        )
+                elif item_type == "subAgentActivity" and durable.kind == "item/completed":
                     child_id = str(item.get("agentThreadId") or "").strip()
-                    if child_id:
-                        child_ids.append(child_id)
-                for child_id in child_ids:
-                    state.native_child_models[child_id] = (
-                        model or state.native_child_models.get(child_id)
-                    )
-                    execution_key = f"native:{child_id}"
-                    existing = state.agent_executions.get(execution_key)
-                    if existing is not None:
-                        display = existing.display
-                    else:
-                        native_count = sum(
-                            execution.kind == "native"
-                            for execution in state.agent_executions.values()
-                        )
-                        display = f"Codex 子 Agent {native_count + 1}"
-                    raw_status = None
-                    states = item.get("agentsStates")
-                    if isinstance(states, dict):
-                        child_state = states.get(child_id)
-                        raw_status = (
-                            child_state.get("status")
-                            if isinstance(child_state, dict)
-                            else child_state
-                        )
-                    if item_type == "subAgentActivity":
-                        raw_status = item.get("kind") or raw_status
-                    _upsert_agent_execution(
-                        state,
-                        execution_key,
-                        display=display,
-                        kind="native",
-                        status=str(raw_status or "running"),
-                        model=model,
-                        activity="Codex 子 Agent 正在执行任务",
-                    )
+                    kind = item.get("kind")
+                    if child_id and kind in {"started", "completed", "interrupted"}:
+                        child_statuses[child_id] = kind
+                for child_id, status in child_statuses.items():
+                    if child_id in {timing.root_thread_id, durable.thread_id}:
+                        continue
+                    existing = state.agent_executions.get(f"native:{child_id}")
+                    # Parent snapshots lack child turn correlation. Once a child
+                    # lifecycle is visible, only that lifecycle changes its status.
+                    if existing and (existing.native_turn_id or existing.status != "running"):
+                        status = None
+                    if status == "shutdown":
+                        status = "interrupted"
+                    _upsert_native_child(state, child_id, model=model, status=status)
         # Native event projection is observability, not part of Codex's
         # execution transaction. A locked/broken projection database must not
         # abort the provider turn or poison its owning Session.
@@ -3639,6 +4610,15 @@ class RootAgentEngine:
                     event_store.set_turn(
                         project_id, turn_id=durable.turn_id, status="running"
                     )
+                if (
+                    durable.kind == "item/completed"
+                    and durable.thread_id
+                    and native.provider == "codex"
+                    and durable.thread_id == native.native_thread_id
+                ):
+                    await self._publish_async_question(
+                        ProjectService(event_session), project_id, durable
+                    )
         except Exception:
             logger.warning(
                 "Dropped native Codex event projection for %s (%s)",
@@ -3649,8 +4629,97 @@ class RootAgentEngine:
         self._update_progress(project_id)
         await self._project_native_activity(project_id, durable)
 
+    async def _publish_async_question(
+        self, service: ProjectService, project_id: str, event: AgentEvent
+    ) -> None:
+        item = event.payload.get("item")
+        if (
+            self.feishu_bridge is None
+            or not isinstance(item, dict)
+            or item.get("delivery") != "async"
+            or not item.get("id")
+            or not item.get("questions")
+        ):
+            return
+        project = service.require_project(project_id)
+        if not project.feishu_chat_id or project.status == "cancelled":
+            return
+        request_key = f"async:{event.thread_id}:{item['id']}"
+        if service.get_question_interaction_by_request_item_id(project_id, request_key):
+            return
+        questions = [
+            {
+                "question_id": str(index),
+                "question": question["title"],
+                "options": [
+                    {"key": option, "label": option} for option in question["options"]
+                ],
+                "allow_free_text": True,
+            }
+            for index, question in enumerate(item["questions"], start=1)
+        ]
+        await self._rotate_progress_for_timeline_event(project_id)
+        service.session.expire_all()
+        if (
+            project.status == "cancelled"
+            or not project.feishu_chat_id
+            or not RootSessionStore(service.session).matches_codex_thread(project_id, event.thread_id)
+            or service.get_question_interaction_by_request_item_id(project_id, request_key)
+        ):
+            return
+        interaction = await service.create_question_interaction(
+            project_id,
+            None,
+            1,
+            "ACTIVE",
+            "root_agent",
+            ASYNC_USER_INPUT_STAGE,
+            event.thread_id,
+            questions,
+            request_item_id=request_key,
+            commit=False,
+        )
+        interaction_id = interaction.id
+        message_id = await deliver_card(
+            service,
+            self.feishu_bridge,
+            dedupe_key=f"root-async-question:{project_id}:{request_key}",
+            recipient_id=project.feishu_chat_id,
+            recipient_type="chat_id",
+            intent_type="question",
+            card=build_question_batch_card(
+                interaction_id,
+                interaction_id,
+                questions,
+                "Codex",
+                ASYNC_USER_INPUT_STAGE,
+                project_name=self._project_display_name(project),
+                chat_id=project.feishu_chat_id,
+                chat_type=project.feishu_chat_type,
+            ),
+            project_id=project_id,
+            projection_key=f"question:{interaction_id}",
+            subject_type="question_interaction",
+            subject_id=interaction_id,
+        )
+        if message_id:
+            interaction.card_message_id = message_id
+            service.session.add(interaction)
+            service.session.commit()
+
     async def _project_native_activity(self, project_id: str, event: AgentEvent) -> None:
         state = self._progress.get(project_id)
+        timing = self._turn_timings.get(project_id)
+        if (
+            state is not None
+            and timing is not None
+            and timing.root_thread_id
+            and event.thread_id
+            and event.thread_id != timing.root_thread_id
+        ):
+            self._project_native_child_activity(project_id, state, event.thread_id, event)
+            return
+
         provider = state.root_provider_name if state else "Codex"
         item = event.payload.get("item")
         if event.kind in {"item/started", "item/completed"} and isinstance(item, dict):
@@ -3701,49 +4770,6 @@ class RootAgentEngine:
                     state.continuation_retry_due_monotonic = monotonic() + max(
                         0, (deadline - datetime.now().astimezone()).total_seconds()
                     )
-            timing = self._turn_timings.get(project_id)
-            event_from_child_thread = bool(
-                timing is not None
-                and timing.root_thread_id
-                and event.thread_id
-                and event.thread_id != timing.root_thread_id
-            )
-            if event_from_child_thread and event.thread_id:
-                execution_key = f"native:{event.thread_id}"
-                existing = state.agent_executions.get(execution_key)
-                if existing is None:
-                    native_count = sum(
-                        execution.kind == "native"
-                        for execution in state.agent_executions.values()
-                    )
-                    display = f"Codex 子 Agent {native_count + 1}"
-                else:
-                    display = existing.display
-                child_status = "running"
-                if event.kind == "error":
-                    child_status = "failed"
-                elif event.kind == "item/completed" and isinstance(item, dict):
-                    if str(item.get("status") or "") in {"failed", "declined"}:
-                        child_status = "failed"
-                _upsert_agent_execution(
-                    state,
-                    execution_key,
-                    display=display,
-                    kind="native",
-                    status=child_status,
-                    model=(
-                        state.native_child_models.get(str(event.thread_id))
-                        or state.root_model
-                    ),
-                    activity=narrative or label,
-                    detail=detail or None,
-                )
-            native_executor = (
-                "Codex 子 Agent"
-                if event_from_child_thread
-                or item_type in {"collabAgentToolCall", "subAgentActivity"}
-                else f"{provider} Root"
-            )
             observed_model = None
             if isinstance(item, dict):
                 observed_model = str(item.get("model") or "").strip() or None
@@ -3766,7 +4792,7 @@ class RootAgentEngine:
                         model=observed_model,
                     )
                 if state.external_agent_id is None:
-                    state.executor = native_executor
+                    state.executor = f"{provider} Root"
                     state.model = observed_model
                     state.selection_reason = None
                 status = "running" if event.kind == "item/started" else "completed"
@@ -3796,6 +4822,56 @@ class RootAgentEngine:
             project_id,
             event_identity=f"{event_identity}:{event.kind}",
         )
+
+    def _project_native_child_activity(
+        self, project_id: str, state: _ProgressState, thread_id: str, event: AgentEvent
+    ) -> None:
+        existing = state.agent_executions.get(f"native:{thread_id}")
+        if event.kind == "turn/started" and event.turn_id:
+            if existing and existing.native_turn_id == event.turn_id:
+                return
+            execution = _upsert_native_child(state, thread_id, status="running")
+            execution.native_turn_id = event.turn_id
+            execution.activity = execution.public_update = None
+        elif event.kind == "turn/completed":
+            turn = event.payload.get("turn")
+            status = turn.get("status") if isinstance(turn, dict) else None
+            if status not in {"completed", "failed", "interrupted"}:
+                return
+            if existing and existing.native_turn_id not in {None, event.turn_id}:
+                return
+            execution = _upsert_native_child(state, thread_id, status=status)
+            execution.native_turn_id = event.turn_id
+            execution.activity = None
+        elif event.kind in {"item/started", "item/completed"}:
+            item = event.payload.get("item")
+            if not isinstance(item, dict):
+                return
+            if existing and (
+                existing.status != "running"
+                or (existing.native_turn_id and existing.native_turn_id != event.turn_id)
+            ):
+                return
+            item_type = item.get("type")
+            if item_type == "agentMessage":
+                if event.kind != "item/completed" or item.get("phase") != "commentary":
+                    return
+                public_update = _progress_text(str(item.get("text") or ""), 120)
+                if not public_update:
+                    return
+                execution = _upsert_native_child(state, thread_id)
+                execution.public_update = public_update
+            elif item_type not in {"plan", "reasoning"}:
+                activity = _native_activity_card(event.kind, item, state.root_provider_name)
+                if activity is None:
+                    return
+                execution = _upsert_native_child(state, thread_id)
+                execution.activity = activity[0]
+            else:
+                return
+        else:
+            return
+        self._queue_progress_snapshot(project_id, event_identity=f"child:{thread_id}:{event.kind}")
 
     async def _publish_turn_status(
         self,
@@ -4510,6 +5586,8 @@ class RootAgentEngine:
                 if current_review is not None:
                     await self._sync_report_owner_review_card(project, current_review)
                 return
+        if result.wait_for and result.continue_execution:
+            result = replace(result, continue_execution=False)
         review_context_refs = list(
             dict.fromkeys([source_id, *result.context_refs])
         )
@@ -4594,10 +5672,11 @@ class RootAgentEngine:
             if parent_decision_id
             else None
         )
+        human_request = user_request if request_origin == "human" else ""
         human_context = _owner_human_context(
             authority_round,
             parent_decision,
-            fallback_text=(user_request if request_origin == "human" else ""),
+            fallback_text=human_request,
         )
         if not human_context:
             human_context = latest_project_human_context(
@@ -4728,10 +5807,27 @@ class RootAgentEngine:
             )
             return
 
+        if result.outcome != "decide" or not result.decision:
+            await self._sync_report_owner_review_card(project, review)
+            return
+
+        trigger = ""
+        if result.continue_execution:
+            latest_instruction = _owner_human_context(
+                authority_round, None, fallback_text=human_request
+            )[:1]
+            rendered_instruction = _render_owner_human_context(latest_instruction)
+            trigger = (
+                (f"{rendered_instruction}\n\n" if rendered_instruction else "")
+                + f"[AI Project Owner 自动续推]\n当前决定：{result.decision}\n"
+                "以最新用户指令为准，仅在已有授权范围内执行当前决定。"
+                "如需用户确认，使用 request_user_input。"
+            )
+
         if (
             parent_decision is not None
-            and result.outcome == "decide"
             and result.continue_execution
+            and not result.followup_ref
         ):
             parent_decision = self.service.update_project_decision(
                 parent_decision.id,
@@ -4742,22 +5838,6 @@ class RootAgentEngine:
             )
             await self._sync_report_owner_review_card(
                 project, review, parent_decision=parent_decision
-            )
-            rendered_human_context = _render_owner_human_context(human_context)
-            trigger = (
-                (
-                    "[最近真人原始上下文；这是主线，优先于 Root 汇报和 Owner 转述]\n"
-                    + rendered_human_context
-                    + "\n\n"
-                    if rendered_human_context
-                    else ""
-                )
-                + "[AI Project Owner 已根据最新真人主线审阅本轮结果。下面的当前决定是本轮唯一的"
-                "执行方向；旧 Owner 决定只用于历史关联，不是新的用户权威，也不得重复注入为当前任务。"
-                "如需要新的用户偏好、授权或外部事实，使用 request_user_input。]\n"
-                f"当前决定：{result.decision}\n"
-                "范围边界：只完成这个当前决定，不因本轮汇报里的局部障碍、相邻发现或旧决定扩大目标、"
-                "范围、风险或另造流程。"
             )
             schedule_root_turn(
                 self.bind,
@@ -4785,11 +5865,22 @@ class RootAgentEngine:
                 )
             return
 
-        if result.outcome != "decide" or not result.decision:
-            await self._sync_report_owner_review_card(project, review)
-            return
+        waiting_decision = None
+        if result.followup_ref:
+            waiting_decision = self.service.get_project_decision(result.followup_ref)
+            if (
+                waiting_decision is None
+                or waiting_decision.project_id != project.id
+                or waiting_decision.decision_type != "governance"
+                or waiting_decision.status not in {"applied", "adjusted"}
+                or waiting_decision.execution_status != "waiting"
+            ):
+                await self._sync_report_owner_review_card(
+                    project, review, conclusion="等待事项已变更"
+                )
+                return
 
-        if parent_decision is not None:
+        if parent_decision is not None and not result.wait_for:
             parent_decision = self.service.update_project_decision(
                 parent_decision.id,
                 status=parent_decision.status,
@@ -4797,16 +5888,18 @@ class RootAgentEngine:
                 result_ref=source_id,
             )
 
-        previous_active = self.service.get_active_project_decision(project.id)
-        if previous_active is not None:
-            previous_active = self.service.update_project_decision(
-                previous_active.id,
-                status=previous_active.status,
-                execution_status="superseded",
-                result_ref=source_id,
-            )
+        if not result.wait_for and (waiting_decision is None or result.continue_execution):
+            previous_active = self.service.get_active_project_decision(project.id)
+            if previous_active is not None:
+                self.service.update_project_decision(
+                    previous_active.id,
+                    status=previous_active.status,
+                    execution_status="superseded",
+                    result_ref=source_id,
+                )
 
         report_card = dict((review.input_payload or {}).get("report_card") or {})
+        previous_commitment = waiting_decision or parent_decision
         decision = self.service.create_project_decision(
             project.id,
             request_item_id=source_id,
@@ -4827,6 +5920,8 @@ class RootAgentEngine:
                 ),
                 "continue_execution": result.continue_execution,
                 "human_context": human_context,
+                **({"wait_for": result.wait_for} if result.wait_for else {}),
+                **({"followup_ref": waiting_decision.id} if waiting_decision else {}),
             },
             context_refs=review_context_refs,
             authority_refs=list(result.authority_refs),
@@ -4835,14 +5930,38 @@ class RootAgentEngine:
             actor_duration_seconds=result.duration_seconds,
             status="pending_delivery",
             decision_type="governance",
-            execution_status=("active" if result.continue_execution else "completed"),
+            execution_status=(
+                "waiting" if result.wait_for
+                else "active" if result.continue_execution
+                else "completed"
+            ),
             execution_rounds=(1 if result.continue_execution else 0),
             acceptance_criteria=(
-                list(parent_decision.acceptance_criteria)
-                if parent_decision is not None
+                list(previous_commitment.acceptance_criteria)
+                if previous_commitment is not None
                 else []
             ),
         )
+        # Publish the replacement commitment and close the previous one together.
+        if result.wait_for and parent_decision is not None and parent_decision is not waiting_decision:
+            parent_decision = self.service.update_project_decision(
+                parent_decision.id,
+                status=parent_decision.status,
+                execution_status="superseded",
+                result_ref=source_id,
+                commit=False,
+            )
+        if waiting_decision is not None:
+            self.service.update_project_decision(
+                waiting_decision.id,
+                status=waiting_decision.status,
+                execution_status=(
+                    "superseded" if result.wait_for or result.continue_execution
+                    else "completed"
+                ),
+                result_ref=source_id,
+                commit=False,
+            )
         message_id = str(report_card.get("message_id") or "").strip()
         decision = self.service.update_project_decision(
             decision.id,
@@ -4854,22 +5973,6 @@ class RootAgentEngine:
         )
 
         if result.continue_execution:
-            rendered_human_context = _render_owner_human_context(human_context)
-            trigger = (
-                (
-                    "[最近真人原始上下文；这是主线，优先于 Root 汇报和 Owner 转述]\n"
-                    + rendered_human_context
-                    + "\n\n"
-                    if rendered_human_context
-                    else ""
-                )
-                + "[AI Project Owner 已根据最新真人主线审阅本轮结果。下面的当前决定是本轮唯一的"
-                "执行方向；本轮汇报只作为证据，不能据此扩展相邻工作。"
-                "如需要新的用户偏好、授权或外部事实，使用 request_user_input。]\n"
-                f"当前决定：{result.decision}\n"
-                "范围边界：只完成这个当前决定，不因局部障碍、相邻发现或旧 Owner 判断扩大目标、"
-                "范围、风险或另造流程。"
-            )
             schedule_root_turn(
                 self.bind,
                 self.runtime,
@@ -4979,12 +6082,23 @@ class RootAgentEngine:
             lifecycle = "superseded"
             details = []
         else:
+            if decision is None:
+                decision = projection_service.get_project_decision_by_request_item_id(
+                    project.id, str(review.request_item_id or "")
+                )
+            wait_for = (
+                (decision.answer_payload or {}).get("wait_for")
+                if decision is not None and decision.execution_status == "waiting"
+                else None
+            )
             outcome_text = conclusion or {
                 "no_action": "无需新决定",
                 "advise": "有一项建议",
                 "require_user": "需要你决定",
                 "decide": "已决定",
             }.get(str(review.outcome or ""), "审阅完成")
+            if wait_for:
+                outcome_text = "等待新情况"
             visible_status = (
                 f"Project Owner · 已审阅 · {outcome_text}{duration_text}"
             )
@@ -4994,6 +6108,8 @@ class RootAgentEngine:
                 review_rows.append(f"判断依据：{review.rationale}")
             if review.impact:
                 review_rows.append(f"结果影响：{review.impact}")
+            if wait_for:
+                review_rows.append(f"等待条件：{wait_for}")
             if review.authority_refs:
                 review_rows.append(
                     "依据来源：" + "；".join(str(item) for item in review.authority_refs)
@@ -5042,10 +6158,6 @@ class RootAgentEngine:
                 details.append(("Owner 判断依据", review_rows, False))
             details.append(("Agent 与用量详情", agent_rows, False))
 
-        if decision is None and review.status == "completed":
-            decision = projection_service.get_project_decision_by_request_item_id(
-                project.id, str(review.request_item_id or "")
-            )
         owner_review = None
         if review.status == "completed" and review.outcome == "decide":
             owner_review = {
@@ -5822,9 +6934,15 @@ class RootAgentEngine:
         if result.status != "completed":
             return
         raw_content = result.final_message or ""
+        content = sanitize_result_content(raw_content)
         content = rewrite_project_file_links(
-            raw_content, project, self.settings
+            content, project, self.settings
         )
+        state = self._progress.get(project.id)
+        if state is not None and content.strip():
+            collaboration = _collaboration_summary(state, final=True)
+            if collaboration:
+                content = f"{content.rstrip()}\n\n{collaboration}"
         if self.feishu_bridge is None or not project.feishu_chat_id:
             self.service.enqueue_notification(
                 dedupe_key=f"root-result:{result.turn_id}",
@@ -5998,7 +7116,7 @@ class RootAgentEngine:
         # Close the durable round before attempting delivery. An exception is
         # still a reportable failure when Feishu is unavailable; an empty turn
         # id preserves any native id already attached to the history round.
-        delivery_service.record_project_history_report(
+        history = delivery_service.record_project_history_report(
             project.id,
             native_turn_id=native_turn_id or "",
             title=f"[{self._project_display_name(project)}] 本轮未完成",
@@ -6009,6 +7127,19 @@ class RootAgentEngine:
             request_origin=request_origin,
             parent_decision_id=parent_decision_id,
         )
+        try:
+            if (self._agent_config.get("demand_discovery") or {}).get(
+                "enabled", True
+            ):
+                propose_failed_round(
+                    delivery_service,
+                    project_id=project.id,
+                    history=history,
+                    error_text=visible_error or "",
+                    enabled=demand_discovery_config(self._agent_config)["enabled"],
+                )
+        except Exception:
+            logger.warning("Demand discovery failed to propose work item", exc_info=True)
         if self.feishu_bridge is None or not project.feishu_chat_id:
             return
         try:

@@ -33,7 +33,7 @@ _BLOCKED_NAMES = {
 _BLOCKED_SUFFIXES = {".key", ".pem", ".p12", ".pfx"}
 
 
-def _link_secret(settings: Settings) -> str | None:
+def project_link_secret(settings: Settings) -> str | None:
     return (
         settings.mac_file_link_secret
         or settings.control_api_token
@@ -92,7 +92,7 @@ def verify_project_file_signature(
     signature: str,
     settings: Settings,
 ) -> bool:
-    secret = _link_secret(settings)
+    secret = project_link_secret(settings)
     if not secret or not signature:
         return False
     expected = project_file_signature(project_id, relative_path, secret)
@@ -107,7 +107,7 @@ def build_project_file_url(
     """Build a signed mobile-accessible URL for one existing project file."""
 
     base_url = _public_base_url(settings)
-    secret = _link_secret(settings)
+    secret = project_link_secret(settings)
     resolved = resolve_project_file(project, requested_path)
     if base_url is None or secret is None or resolved is None:
         return None

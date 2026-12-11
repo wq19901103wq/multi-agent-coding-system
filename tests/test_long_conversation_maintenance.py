@@ -1,16 +1,21 @@
+from datetime import datetime, timedelta
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import MetaData, Table
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from mac_system.core.project_service import ProjectService
+from mac_system.core.notification_service import pending_maintenance_audits, reconcile_maintenance_audit
+from mac_system.core.project_service import NOTIFICATION_RETRY_MAX_AGE_SECONDS, ProjectService
 from mac_system.feishu.card import build_content_card
 from mac_system.models import (
     AgentSession,
+    DeploymentAcceptance,
     NotificationOutbox,
     Project,
     ProjectHistoryRound,
@@ -28,6 +33,9 @@ spec.loader.exec_module(maintenance)
 
 @pytest.fixture
 def maintenance_context(tmp_path):
+    package = tmp_path / "src" / "mac_system"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
     bind = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
     SQLModel.metadata.create_all(bind)
     with Session(bind) as session:
@@ -55,6 +63,33 @@ def test_defer_snapshot_precedes_database_change(maintenance_context, monkeypatc
     with Session(bind) as session:
         assert session.get(ProjectOwnerState, "implicit") is None
         assert session.get(ProjectOwnerState, "enabled").enabled
+
+
+@pytest.mark.parametrize("status", ["pending", "running", "completed"])
+def test_project_deferral_waits_for_its_owner_only(maintenance_context, status):
+    bind, root = maintenance_context
+    with Session(bind) as session:
+        for project_id, review_status in [("implicit", status), ("enabled", "running")]:
+            session.add(ProjectOwnerReview(
+                id=project_id, project_id=project_id, request_item_id=f"report:{project_id}",
+                outcome="pending", status=review_status,
+            ))
+        session.commit()
+    path = root / "snapshot.json"
+    snapshot = maintenance.defer_owners(bind, path, project_id="implicit")
+    with Session(bind) as session:
+        assert session.get(ProjectOwnerState, "enabled").enabled
+        assert session.get(ProjectOwnerState, "enabled").version == 8
+        if status == "completed":
+            assert snapshot["owners"] == {"implicit": None}
+            assert not snapshot["review_ids"]
+            assert not session.get(ProjectOwnerState, "implicit").enabled
+        else:
+            assert snapshot is None
+            assert not path.exists()
+            assert session.get(ProjectOwnerState, "implicit") is None
+    if snapshot is not None:
+        assert maintenance.restore_owners(bind, snapshot) == {"implicit"}
 
 
 def test_restore_preserves_owner_settings_threads_and_reviews(maintenance_context):
@@ -139,10 +174,11 @@ def test_restore_respects_human_switch_during_maintenance(maintenance_context, e
     with Session(bind) as session:
         ProjectService(session).set_project_owner_enabled("implicit", enabled)
         original = session.get(ProjectOwnerState, "implicit").model_dump(mode="json")
-    restored = maintenance.restore_owners(bind, snapshot)
+    restored, disabled = maintenance.recover_owners(bind, snapshot)
     with Session(bind) as session:
         assert session.get(ProjectOwnerState, "implicit").model_dump(mode="json") == original
     assert ("implicit" in restored) == enabled
+    assert disabled == ([] if enabled else ["implicit"])
 
 
 def add_report(bind, page, total, *, status="sent"):
@@ -189,6 +225,21 @@ def test_report_recovery_keeps_all_pages_and_origin_without_resending(maintenanc
         assert review.input_payload["report_card"]["projection_key"] == "report-2"
         assert session.get(ProjectHistoryRound, "round").report_status == "completed"
         assert len(session.exec(select(NotificationOutbox)).all()) == 2
+
+
+@pytest.mark.parametrize("readiness_field", ["started_at", "readiness_started_at"])
+def test_readiness_time_does_not_replace_owner_pause_or_review_cutoff(maintenance_context, readiness_field):
+    bind, root = maintenance_context
+    add_report(bind, 1, 1)
+    with Session(bind) as session:
+        prior_report = session.get(NotificationOutbox, "notice-1").created_at
+    snapshot = maintenance.defer_owners(bind, root / "snapshot.json")
+    snapshot[readiness_field] = (prior_report - timedelta(days=1)).isoformat()
+
+    assert maintenance.recover_owners(bind, snapshot) == (["enabled", "implicit"], [])
+    with Session(bind) as session:
+        assert session.exec(select(ProjectOwnerReview)).all() == []
+        assert ProjectService(session).is_project_owner_enabled("implicit")
 
 
 @pytest.mark.parametrize("missing_page", [True, False])
@@ -245,6 +296,31 @@ def test_drain_checks_every_execution_and_delivery_kind(maintenance_context, kin
     assert any(maintenance.drain_blockers(bind).values())
     with pytest.raises(TimeoutError):
         maintenance.wait_for_drain(bind, timeout=0)
+
+
+def test_drain_skips_only_pending_progress_past_outbox_retry_window(maintenance_context):
+    bind, _ = maintenance_context
+    now = datetime.utcnow()
+    expired = now - timedelta(seconds=NOTIFICATION_RETRY_MAX_AGE_SECONDS + 60)
+    recent = now - timedelta(seconds=60)
+    with Session(bind) as session:
+        for notice_id, intent_type, status, updated_at in (
+            ("expired-progress", "progress", "pending", expired),
+            ("recent-progress", "progress", "pending", recent),
+            ("sending-progress", "progress", "sending", expired),
+            ("expired-report", "report", "pending", expired),
+        ):
+            session.add(NotificationOutbox(
+                id=notice_id, project_id="implicit", recipient_id="chat", dedupe_key=notice_id,
+                intent_type=intent_type, status=status, created_at=updated_at, updated_at=updated_at,
+            ))
+        session.commit()
+
+    assert set(maintenance.drain_blockers(bind)["sending"]) == {
+        "recent-progress", "sending-progress", "expired-report",
+    }
+    with Session(bind) as session:
+        assert session.get(NotificationOutbox, "expired-progress").status == "pending"
 
 
 @pytest.mark.parametrize("failure", ["timeout", "restart", "new_work", None])
@@ -356,6 +432,38 @@ def test_report_updates_count_real_messages_and_recover_latest_content(maintenan
             "最终第一部分" if total == 1 else "最终第一部分\n\n第 2 部分"
         )
         assert len(session.exec(select(NotificationOutbox)).all()) == total + 1
+
+
+@pytest.mark.parametrize("replacement_message", [None, "another-message", "message-1"])
+def test_maintenance_drains_superseded_owner_status_refresh(maintenance_context, replacement_message):
+    bind, root = maintenance_context
+    snapshot = maintenance.defer_owners(bind, root / "snapshot.json")
+    snapshot["active_turns"] = {"implicit": "turn"}
+    add_report(bind, 1, 1)
+    with Session(bind) as session:
+        original = session.get(NotificationOutbox, "notice-1")
+        values = original.model_dump(exclude={
+            "id", "dedupe_key", "created_at", "updated_at", "payload",
+            "status", "provider_message_id",
+        })
+        session.add(NotificationOutbox(
+            **values, id="review-start", status="terminal_failed",
+            dedupe_key="project-owner-source-status:review:pending:pending:",
+            payload={**original.payload, "update_message_id": "message-1",
+                     "lifecycle_status": "owner_reviewing"},
+        ))
+        if replacement_message:
+            session.add(NotificationOutbox(
+                **values, id="review-complete", status="sent",
+                provider_message_id=replacement_message,
+                dedupe_key="project-owner-source-status:review:completed:decide:",
+                payload={**original.payload, "update_message_id": replacement_message},
+            ))
+        session.commit()
+    blockers = maintenance.drain_blockers(bind, snapshot)
+    expected = replacement_message != "message-1"
+    assert bool(blockers["undelivered"]) == expected
+    assert bool(blockers["active_turn_reports"]) == expected
 
 
 @pytest.mark.parametrize("invalid", ["pending_update", "changed_page", "changed_total"])
@@ -577,19 +685,39 @@ def process_observer(monkeypatch):
                        "observers": [{"pid": 10, "created_at": 10.0}]}
 
 
-def test_observer_captures_new_execution_without_counting_infrastructure(process_observer):
+def test_observer_tree_processes_are_service_owned_and_never_block(process_observer):
+    # The whole service process tree is torn down by the service's own
+    # graceful shutdown, so even user-looking jobs under it (batch_wiki.py)
+    # must not block the drain; only recorded identities outside the tree do.
     processes, witness = process_observer
-    processes[10].descendants = list(processes.values())[1:5]
+    processes[10].descendants = list(processes.values())[1:]
     initial = maintenance.refresh_execution_witness(witness)
     assert initial["processes"] == []
     assert initial["groups"] == []
     processes[10].descendants.extend([processes[60], processes[61]])
     refreshed = maintenance.refresh_execution_witness(initial)
-    assert refreshed["processes"] == [{"pid": 60, "created_at": 60.0},
-                                       {"pid": 61, "created_at": 61.0}]
-    assert refreshed["groups"] == [60]
+    assert refreshed["processes"] == []
+    assert refreshed["groups"] == []
     assert not refreshed["unverifiable"]
     assert set(refreshed) == {"processes", "groups", "observers", "unverifiable"}
+
+
+def test_recorded_service_tree_child_does_not_self_lock(process_observer, maintenance_context):
+    # A lead runtime recorded while inside the service tree (e.g. the Kimi
+    # CLI, which persists across turns) is retired on refresh instead of
+    # blocking the passive restart forever.
+    processes, witness = process_observer
+    witness["processes"] = [{"pid": 61, "created_at": 61.0}]
+    processes[10].descendants = [processes[61]]
+    refreshed = maintenance.refresh_execution_witness(witness)
+    assert refreshed["processes"] == []
+    assert refreshed["groups"] == []
+    assert not refreshed["unverifiable"]
+    bind, root = maintenance_context
+    assert not maintenance.drain_blockers(bind, {
+        "started_at": maintenance.datetime.utcnow().isoformat(),
+        "background_execution": refreshed,
+    })["background_execution"]
 
 
 @pytest.mark.parametrize("condition", ["observer_reused", "observer_gone", "denied", "os_denied"])
@@ -618,8 +746,12 @@ def test_uncertain_process_identity_blocks_maintenance(process_observer, mainten
 def test_exited_execution_identities_and_groups_are_retired(process_observer, maintenance_context,
                                                           condition):
     processes, witness = process_observer
-    witness = maintenance.refresh_execution_witness(witness)
+    # Detached executions recorded outside the service tree keep blocking...
+    witness["processes"] = [{"pid": 60, "created_at": 60.0},
+                            {"pid": 61, "created_at": 61.0}]
     processes[10].descendants = []
+    witness = maintenance.refresh_execution_witness(witness)
+    assert [{"pid": 60, "created_at": 60.0}, {"pid": 61, "created_at": 61.0}] == witness["processes"]
     del processes[61]
     if condition == "gone":
         del processes[60]
@@ -643,8 +775,12 @@ def test_exited_execution_identities_and_groups_are_retired(process_observer, ma
 
 def test_orphan_background_child_still_blocks_after_parent_exit(process_observer):
     processes, witness = process_observer
-    witness = maintenance.refresh_execution_witness(witness)
+    # A detached execution recorded outside the service tree still blocks,
+    # even after the observer tree no longer contains it.
+    witness["processes"] = [{"pid": 60, "created_at": 60.0},
+                            {"pid": 61, "created_at": 61.0}]
     processes[10].descendants = []
+    witness = maintenance.refresh_execution_witness(witness)
     del processes[60]
     refreshed = maintenance.refresh_execution_witness(witness)
     assert refreshed["processes"] == [{"pid": 61, "created_at": 61.0}]
@@ -664,8 +800,9 @@ def test_live_group_without_known_processes_remains_a_blocker(process_observer):
 @pytest.mark.parametrize("denied", ["execution", "group"])
 def test_unverifiable_execution_witness_is_preserved(process_observer, monkeypatch, denied):
     processes, witness = process_observer
-    witness = maintenance.refresh_execution_witness(witness)
+    witness["processes"] = [{"pid": 60, "created_at": 60.0}]
     processes[10].descendants = []
+    witness = maintenance.refresh_execution_witness(witness)
     if denied == "execution":
         lookup = maintenance.psutil.Process
 
@@ -735,27 +872,24 @@ def test_short_maintenance_refreshes_witness_on_every_check(maintenance_context,
     assert json.loads((root / "snapshot.json").read_text()) == snapshot
 
 
-def test_acceptance_waits_for_real_delivery_and_is_idempotent(maintenance_context, monkeypatch):
-    bind, root = maintenance_context
-    notice_id = maintenance.notify(bind, "implicit", "resume", "restored", "继续真实验收")
-    waits = []
-
-    def deliver(seconds):
-        with Session(bind) as session:
-            assert session.exec(select(ProjectOwnerReview)).all() == []
-            notice = session.get(NotificationOutbox, notice_id)
-            notice.status = "sent"
-            if waits:
-                notice.provider_message_id = "om-real-delivery"
-            session.add(notice)
-            session.commit()
-        waits.append(seconds)
-
-    monkeypatch.setattr(maintenance.time, "sleep", deliver)
-    review_id = maintenance.dispatch_acceptance(bind, "implicit", notice_id, "resume")
-    assert maintenance.dispatch_acceptance(bind, "implicit", notice_id, "resume") == review_id
-    assert waits == [5, 5]
+def test_maintenance_owner_audit_waits_for_receipt_and_recovers_after_delivery(maintenance_context):
+    bind, _ = maintenance_context
+    notice_id = maintenance.notify(bind, "implicit", "resume", "restored", "继续真实验收",
+                                   owner_audit=True)
     with Session(bind) as session:
+        service = ProjectService(session)
+        assert pending_maintenance_audits(service) == []
+        service.finish_notification(notice_id)
+        assert pending_maintenance_audits(service) == []
+        service.finish_notification(notice_id, provider_message_id="om-real-delivery")
+
+    # A new session simulates recovery after only the delivery receipt was committed.
+    with Session(bind) as session:
+        service = ProjectService(session)
+        notice, = pending_maintenance_audits(service)
+        review_id = reconcile_maintenance_audit(service, notice).id
+        assert pending_maintenance_audits(service) == []
+        assert reconcile_maintenance_audit(service, notice).id == review_id
         review = session.exec(select(ProjectOwnerReview)).one()
         assert review.request_item_id == "maintenance:resume:acceptance"
         assert review.request_origin == "owner_audit"
@@ -767,17 +901,16 @@ def test_acceptance_waits_for_real_delivery_and_is_idempotent(maintenance_contex
 
 
 @pytest.mark.parametrize("missing", [True, False])
-def test_failed_report_never_dispatches_acceptance(maintenance_context, missing):
-    bind, root = maintenance_context
-    notice_id = "missing"
+def test_undelivered_maintenance_report_never_queues_owner_audit(maintenance_context, missing):
+    bind, _ = maintenance_context
     if not missing:
-        notice_id = maintenance.notify(bind, "implicit", "failed", "restored", "未完成")
+        notice_id = maintenance.notify(bind, "implicit", "failed", "restored", "未完成",
+                                       owner_audit=True)
         with Session(bind) as session:
             session.get(NotificationOutbox, notice_id).status = "terminal_failed"
             session.commit()
-    with pytest.raises(RuntimeError, match="not delivered"):
-        maintenance.dispatch_acceptance(bind, "implicit", notice_id, "failed")
     with Session(bind) as session:
+        assert pending_maintenance_audits(ProjectService(session)) == []
         assert session.exec(select(ProjectOwnerReview)).all() == []
 
 
@@ -800,7 +933,6 @@ def test_wait_ready_rechecks_before_single_restart_and_restores_owners(maintenan
     monkeypatch.setattr(maintenance, "refresh_execution_witness", lambda witness: {"generation": 2})
     monkeypatch.setattr(maintenance, "drain_blockers", lambda bind, snapshot: {})
     monkeypatch.setattr(maintenance.subprocess, "run", restart)
-    monkeypatch.setattr(maintenance, "dispatch_acceptance", lambda *args: "acceptance-review")
     with pytest.raises(subprocess.CalledProcessError):
         maintenance.run(bind, root, "single-resume", 300, "implicit", {}, wait_ready=True)
     assert len(calls) == 1
@@ -809,13 +941,67 @@ def test_wait_ready_rechecks_before_single_restart_and_restores_owners(maintenan
     status = json.loads((state_dir / "status.json").read_text())
     assert status["stage"] == "not_completed"
     assert status["restart_attempted"]
-    assert status["acceptance_dispatch"] == "queued"
     with Session(bind) as session:
+        assert session.exec(select(DeploymentAcceptance)).all() == []
+        notice = session.get(NotificationOutbox, status["notice_id"])
+        assert notice.payload["subject_type"] == "maintenance_report"
+        assert notice.status == "pending"
         assert session.get(ProjectOwnerState, "enabled").enabled
         assert session.get(ProjectOwnerState, "implicit") is None
     with pytest.raises(FileExistsError):
         maintenance.run(bind, root, "single-resume", 300, "implicit", {}, wait_ready=True)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("blocked", [None, "new_delivery", "changed_process"])
+def test_keepalive_signals_only_the_drained_service(maintenance_context, monkeypatch, blocked):
+    bind, root = maintenance_context
+    marker = root / "uvicorn.pid"
+    marker.write_text("123\n")
+    identity = {"pid": 123, "created_at": 10.0}
+    witness = {"observers": [identity], "processes": [], "groups": []}
+    snapshot = {"background_execution": witness, "started_at": "2099-01-01T00:00:00"}
+    calls = []
+
+    class ServiceProcess:
+        def __init__(self, pid=None):
+            assert pid in {None, 123}
+
+        def parents(self):
+            return []
+
+        def uids(self):
+            return (501, 501, 501)
+
+        def create_time(self):
+            return 11.0 if blocked == "changed_process" else 10.0
+
+        def send_signal(self, signum):
+            calls.append(signum)
+
+    monkeypatch.setattr(maintenance.psutil, "Process", ServiceProcess)
+    monkeypatch.setattr(maintenance.os, "getuid", lambda: 501)
+    monkeypatch.setattr(maintenance.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(maintenance, "keepalive_job_pid", lambda root: 123)
+    monkeypatch.setattr(maintenance, "listener_matches", lambda pid: pid == 123)
+    monkeypatch.setattr(maintenance, "refresh_execution_witness", lambda witness: witness)
+    monkeypatch.setattr(maintenance, "wait_for_keepalive", lambda root, pid: 456)
+    operation = root / ".mac/restart_operations/deploy"
+    if blocked:
+        if blocked == "new_delivery":
+            maintenance.notify(bind, "implicit", "other", "waiting", "工作仍在进行")
+        with pytest.raises(RuntimeError, match="changed while waiting|New work"):
+            maintenance.restart_with_keepalive(bind, root, "deploy", snapshot)
+        assert calls == []
+        assert marker.read_text() == "123\n"
+    else:
+        maintenance.restart_with_keepalive(bind, root, "deploy", snapshot)
+        assert calls == [maintenance.signal.SIGTERM]
+        assert marker.read_text() == "456\n"
+        assert json.loads((operation / "status.json").read_text())["new_pid"] == 456
+    with pytest.raises(FileExistsError):
+        maintenance.restart_with_keepalive(bind, root, "deploy", snapshot)
+    assert not (operation.parent / ".active-lock").exists()
 
 
 @pytest.fixture
@@ -855,7 +1041,16 @@ def test_passive_resume_preserves_readiness_and_restarts_only_once(stopped_passi
     monkeypatch.setattr(maintenance, "drain_blockers", blockers)
     monkeypatch.setattr(maintenance, "wait_for_drain", lambda *args, **kwargs: None)
     monkeypatch.setattr(maintenance.subprocess, "run", lambda *args, **kwargs: calls.append(args[0]))
-    monkeypatch.setattr(maintenance, "dispatch_acceptance", lambda *args: "acceptance-review")
+    (root / "uvicorn.pid").write_text("321\n")
+    version = maintenance.source_version(root / "src" / "mac_system")
+    monkeypatch.setattr(maintenance, "read_runtime_version", lambda pid, started_at: version)
+
+    def process(pid):
+        if pid != 321:
+            raise maintenance.psutil.NoSuchProcess(pid)
+        return type("Process", (), {"create_time": lambda self: 100.0})()
+
+    monkeypatch.setattr(maintenance.psutil, "Process", process)
     maintenance.run(bind, root, "original-operation", 300, "implicit", witness,
                     wait_ready=True, resume_passive=True)
     assert clock[0] == 30
@@ -863,8 +1058,15 @@ def test_passive_resume_preserves_readiness_and_restarts_only_once(stopped_passi
     assert calls[0] == ["bash", "scripts/restart_server_once.sh", "original-operation"]
     assert json.loads((state_dir / "readiness.json").read_text()) == readiness
     assert json.loads((state_dir / "passive_resumes.json").read_text())[0]["previous_status"] == status
-    assert json.loads((state_dir / "status.json").read_text())["stage"] == "restarted_pending_acceptance"
+    status = json.loads((state_dir / "status.json").read_text())
+    assert status["stage"] == "restarted_pending_acceptance"
+    assert status["acceptance_handoff"] == "published"
     with Session(bind) as session:
+        acceptance = session.get(DeploymentAcceptance, ("implicit", "original-operation"))
+        assert acceptance.deployment["server_pid"] == 321
+        assert acceptance.deployment["server_started_at"] == 100.0
+        assert acceptance.deployment["runtime_version"] == version
+        assert session.get(NotificationOutbox, status["notice_id"]).status == "pending"
         assert session.get(RootAgentSession, "root").native_thread_id == "original-long-thread"
         assert session.get(ProjectOwnerState, "enabled").enabled
         assert session.get(ProjectOwnerState, "implicit") is None
@@ -872,6 +1074,122 @@ def test_passive_resume_preserves_readiness_and_restarts_only_once(stopped_passi
         maintenance.run(bind, root, "original-operation", 300, "implicit", witness,
                         wait_ready=True, resume_passive=True)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["database", "notification"])
+def test_acceptance_handoff_can_be_replayed_without_restarting(maintenance_context, monkeypatch, failure):
+    bind, root = maintenance_context
+    restarts = []
+    notify = maintenance.notify
+    publish = maintenance.publish_deployment
+
+    def notify_or_fail(*args, **kwargs):
+        if failure == "notification" and args[3] == "restored":
+            raise OSError("outbox unavailable")
+        return notify(*args, **kwargs)
+
+    def publish_or_fail(*args):
+        with Session(bind) as session:
+            assert ProjectService(session).is_project_owner_enabled("implicit")
+        if failure == "database":
+            raise OSError("database write unavailable")
+        publish(*args)
+
+    monkeypatch.setattr(maintenance, "wait_for_drain", lambda *args, **kwargs: None)
+    monkeypatch.setattr(maintenance, "drain_blockers", lambda *args: {})
+    monkeypatch.setattr(maintenance, "notify", notify_or_fail)
+    monkeypatch.setattr(maintenance, "publish_deployment", publish_or_fail)
+    monkeypatch.setattr(maintenance.subprocess, "run", lambda command, **kwargs: restarts.append(command))
+    version = maintenance.source_version(root / "src" / "mac_system")
+    monkeypatch.setattr(maintenance, "read_runtime_version", lambda pid, started_at: version)
+    monkeypatch.setattr(maintenance.psutil, "Process", lambda pid: type(
+        "Process", (), {"create_time": lambda self: 123.0}
+    )())
+    (root / "uvicorn.pid").write_text("42\n")
+    with pytest.raises(OSError, match="unavailable"):
+        maintenance.run(bind, root, "deploy", 300, "implicit", acceptance_ui=("collaboration_progress",))
+
+    status = json.loads((root / ".mac/long_conversation_maintenance/deploy/status.json").read_text())
+    assert status["stage"] == "restarted_pending_acceptance"
+    assert status["runtime_version_check"] == {"expected": version, "observed": version, "status": "matched"}
+    assert status["acceptance_handoff"] == ("pending" if failure == "database" else "published")
+    with Session(bind) as session:
+        row = session.get(DeploymentAcceptance, ("implicit", "deploy"))
+        assert (row is None) == (failure == "database")
+        assert session.get(ProjectOwnerState, "implicit") is None
+    monkeypatch.setattr(maintenance, "publish_deployment", publish)
+    maintenance.publish_acceptance(bind, "deploy", status)
+    with Session(bind) as session:
+        row = session.get(DeploymentAcceptance, ("implicit", "deploy"))
+        assert row.deployment["required_ui"] == ["collaboration_progress"]
+        assert row.deployment["runtime_version"] == version
+    assert status["acceptance_handoff"] == "published"
+    assert restarts == [["bash", "scripts/restart_server_once.sh", "deploy"]]
+
+
+def test_disabled_owner_blocks_success_notice_and_handoff(maintenance_context, monkeypatch):
+    bind, root = maintenance_context
+    (root / "uvicorn.pid").write_text("42\n")
+
+    def restart(*args, **kwargs):
+        with Session(bind) as session:
+            ProjectService(session).set_project_owner_enabled("implicit", False)
+
+    monkeypatch.setattr(maintenance, "wait_for_drain", lambda *args, **kwargs: None)
+    monkeypatch.setattr(maintenance, "drain_blockers", lambda *args: {})
+    monkeypatch.setattr(maintenance.subprocess, "run", restart)
+    monkeypatch.setattr(maintenance.psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 123.0))
+    version = maintenance.source_version(root / "src" / "mac_system")
+    monkeypatch.setattr(maintenance, "read_runtime_version", lambda pid, started_at: version)
+    with pytest.raises(RuntimeError, match="Owner recovery is incomplete"):
+        maintenance.run(bind, root, "deploy", 300, "implicit")
+
+    status = json.loads((root / ".mac/long_conversation_maintenance/deploy/status.json").read_text())
+    assert status["stage"] == "not_completed"
+    assert status["restarted"]
+    assert status["owner_recovery"] == "incomplete"
+    assert status["owners_disabled"] == ["implicit"]
+    assert "acceptance_handoff" not in status
+    with Session(bind) as session:
+        assert session.exec(select(DeploymentAcceptance)).all() == []
+        notices = session.exec(select(NotificationOutbox)).all()
+        assert {row.dedupe_key for row in notices} == {
+            "maintenance:deploy:waiting", "maintenance:deploy:owner-recovery-incomplete",
+        }
+        assert not ProjectService(session).is_project_owner_enabled("implicit")
+
+
+@pytest.mark.parametrize("observed", [None, "sha256:" + "b" * 64])
+def test_maintenance_with_wrong_running_version_does_not_publish_handoff(
+    maintenance_context, monkeypatch, observed
+):
+    bind, root = maintenance_context
+    (root / "uvicorn.pid").write_text("42\n")
+    restarts = []
+    monkeypatch.setattr(maintenance, "wait_for_drain", lambda *args, **kwargs: None)
+    monkeypatch.setattr(maintenance, "drain_blockers", lambda *args: {})
+    monkeypatch.setattr(maintenance.subprocess, "run", lambda command, **kwargs: restarts.append(command))
+    monkeypatch.setattr(maintenance, "listener_matches", lambda pid: pid == 42)
+    monkeypatch.setattr(maintenance.psutil, "Process", lambda pid: type(
+        "Process", (), {"create_time": lambda self: 123.0}
+    )())
+    health = {"status": "ok"}
+    if observed:
+        health["runtime_version"] = observed
+    monkeypatch.setattr(maintenance, "build_opener", lambda *_: SimpleNamespace(
+        open=lambda url, timeout: BytesIO(json.dumps(health).encode()),
+    ))
+    with pytest.raises(RuntimeError, match="expected runtime version"):
+        maintenance.run(bind, root, "wrong-version", 300, "implicit")
+    status = json.loads((root / ".mac/long_conversation_maintenance/wrong-version/status.json").read_text())
+    assert status["stage"] == "not_completed"
+    assert status["restarted"]
+    assert status["runtime_version_check"]["observed"] == observed
+    assert status["runtime_version_check"]["status"] == ("mismatch" if observed else "observed_missing")
+    with Session(bind) as session:
+        assert session.get(DeploymentAcceptance, ("implicit", "wrong-version")) is None
+        assert session.get(ProjectOwnerState, "enabled").enabled
+    assert restarts == [["bash", "scripts/restart_server_once.sh", "wrong-version"]]
 
 
 @pytest.mark.parametrize("condition", [
@@ -946,7 +1264,7 @@ def test_passive_interruption_does_not_defer_or_dispatch(maintenance_context, mo
 
     monkeypatch.setattr(maintenance, "wait_for_readiness", interrupted)
     monkeypatch.setattr(maintenance, "defer_owners", unexpected)
-    monkeypatch.setattr(maintenance, "dispatch_acceptance", unexpected)
+    monkeypatch.setattr(maintenance, "publish_acceptance", unexpected)
     with pytest.raises(SystemExit):
         maintenance.run(bind, root, "passive-interrupted", 300, "implicit", {}, wait_ready=True)
     with Session(bind) as session:

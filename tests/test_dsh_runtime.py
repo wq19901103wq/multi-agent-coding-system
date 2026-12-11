@@ -139,6 +139,26 @@ async def test_launch_isolates_workspace_dotenv_and_preserves_session_cwd(runtim
     assert not launch_dir.exists() and runtime._launch_dir is None
 
 
+async def test_selected_channel_uses_secret_free_native_overlay_on_resume(runtime):
+    runtime.model = 'deepseek-v4-pro'
+    runtime.env = {'DEEPSEEK_BASE_URL': 'https://ark.example/api/coding', 'DEEPSEEK_API_KEY': 'test-only-secret'}
+    for _ in range(2):
+        await runtime.resume_thread(runtime.thread_id)
+        args, kwargs = runtime.launches[-1]
+        assert args[:4] == ('/native/dsh', '--profile', 'acp', '--patch')
+        patch = Path(args[4])
+        assert patch.parent == Path(kwargs['cwd'])
+        entries = {row['id']: row['config'] for row in json.loads(patch.read_text())}
+        assert entries['acp'] == {'provider': 'deepseek-official', 'model': 'deepseek-v4-pro'}
+        assert entries['llm-deepseek']['baseURL'] == 'https://ark.example/api/coding'
+        assert entries['llm-deepseek']['apiKeyEnv'] == 'DEEPSEEK_API_KEY'
+        assert 'test-only-secret' not in patch.read_text()
+        assert kwargs['env']['DEEPSEEK_API_KEY'] == 'test-only-secret'
+        assert runtime._process.writes[-1]['method'] == 'session/resume'
+    await runtime.close()
+    assert not patch.exists()
+
+
 @pytest.mark.parametrize('binary', ['tools/dsh', './dsh', 'dsh'])
 async def test_launch_preserves_relative_executable_resolution(runtime, binary):
     runtime.dsh_bin = binary

@@ -88,3 +88,31 @@ def test_default_codex_bin_skips_unusable_bundle(monkeypatch, tmp_path, invalid_
     monkeypatch.delenv("CODEX_BIN", raising=False)
 
     assert Settings(_env_file=None).codex_bin == usable
+
+
+def test_chrome_mcp_is_disabled_by_default():
+    settings = Settings(_env_file=None, CODEX_CHROME_WORKSPACES=[])
+    assert settings.chrome_mcp_config(Path("/project")) == {}
+
+
+@pytest.mark.parametrize("workspace", ["/project/other", "/project/allowed/child", "/project", "relative"])
+def test_chrome_mcp_does_not_grant_other_workspaces(workspace):
+    settings = Settings(_env_file=None, CODEX_CHROME_WORKSPACES=[Path(workspace)])
+    assert settings.chrome_mcp_config(Path("/project/allowed")) == {}
+
+
+def test_chrome_mcp_resolves_exact_workspace_and_environment_json(monkeypatch, tmp_path):
+    import json
+
+    project = tmp_path / "project"
+    project.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(project, target_is_directory=True)
+    monkeypatch.setenv("CODEX_CHROME_WORKSPACES", json.dumps([str(link)]))
+    settings = Settings(_env_file=None, CODEX_CHROME_NPX_BIN="/node/bin/npx")
+    server = settings.chrome_mcp_config(project)["mcp_servers.mac_chrome"]
+    assert server["command"] == "/node/bin/npx"
+    assert server["args"] == [
+        "--yes", "chrome-devtools-mcp@1.13.0", "--autoConnect",
+        "--no-usage-statistics", "--no-performance-crux",
+    ]

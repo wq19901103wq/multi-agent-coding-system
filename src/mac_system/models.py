@@ -51,6 +51,7 @@ class Project(SQLModel, table=True):
     bot_account_id: str = SQLField(default="default", index=True)
     feishu_chat_id: Optional[str] = None
     feishu_chat_type: str = "p2p"
+    demand_mined_at: Optional[datetime] = None
     created_at: datetime = SQLField(default_factory=datetime.utcnow)
     updated_at: datetime = SQLField(default_factory=datetime.utcnow)
 
@@ -182,6 +183,9 @@ class AgentSession(SQLModel, table=True):
     worktree_path: Optional[str] = None
     created_at: datetime = SQLField(default_factory=datetime.utcnow)
     updated_at: datetime = SQLField(default_factory=datetime.utcnow)
+
+
+ASYNC_USER_INPUT_STAGE = "async_user_input"
 
 
 class QuestionInteraction(SQLModel, table=True):
@@ -499,6 +503,66 @@ class EventLog(SQLModel, table=True):
     message: str
     meta: dict = SQLField(default_factory=dict, sa_column=Column(JSON))
     created_at: datetime = SQLField(default_factory=datetime.utcnow)
+
+
+class DeploymentAcceptance(SQLModel, table=True):
+    """One verified deployment handed off to the independent acceptance job."""
+
+    __tablename__ = "deployment_acceptance"
+
+    project_id: str = SQLField(foreign_key="projects.id", primary_key=True)
+    operation_id: str = SQLField(primary_key=True)
+    deployment: dict = SQLField(sa_column=Column(JSON, nullable=False))
+    observations: dict = SQLField(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    result: dict = SQLField(default_factory=dict, sa_column=Column(JSON, nullable=False))
+
+
+class AgentWorkItem(SQLModel, table=True):
+    """Shared ledger row: agents see, claim, and settle delegated work.
+
+    Status flow: proposed -> confirmed -> assigned -> running
+    -> completed / failed / dismissed. Claims serialize through
+    ``claim_token`` so no two executors run the same item.
+    """
+
+    __tablename__ = "agent_work_items"
+
+    id: str = SQLField(primary_key=True)
+    project_id: Optional[str] = SQLField(default=None, foreign_key="projects.id", index=True)
+    kind: str = SQLField(default="generic", index=True)
+    title: str
+    description: str = SQLField(default="")
+    signal_json: str = SQLField(default="")
+    dedupe_key: str = SQLField(unique=True, index=True)
+    status: str = SQLField(default="proposed", index=True)
+    role_suggestion: str = SQLField(default="")
+    executor_suggestion: str = SQLField(default="")
+    priority: str = SQLField(default="normal")
+    proposed_by: str = SQLField(default="root")
+    auto_triggered: bool = SQLField(default=False, index=True)
+    confirmed_at: Optional[datetime] = None
+    assigned_executor: str = SQLField(default="")
+    claim_token: str = SQLField(default="")
+    outcome_json: str = SQLField(default="")
+    created_at: datetime = SQLField(default_factory=datetime.utcnow)
+    updated_at: datetime = SQLField(default_factory=datetime.utcnow)
+    completed_at: Optional[datetime] = None
+
+
+class BackendStatus(SQLModel, table=True):
+    """Last-known usability of one execution backend (provider x DS channel).
+
+    Written when a turn fails with a quota/concurrency error and cleared by the
+    next successful turn on the same backend. Drives automatic switching and
+    the `/agent` status card; never hides a backend permanently (TTL).
+    """
+
+    __tablename__ = "backend_status"
+
+    id: str = SQLField(primary_key=True)  # e.g. "kimi_code", "claude_code:volcengine"
+    status: str = "ok"  # "ok" | "quota_exhausted"
+    detail: str = ""
+    updated_at: datetime = SQLField(default_factory=datetime.utcnow)
 
 
 class NotificationOutbox(SQLModel, table=True):

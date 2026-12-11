@@ -451,6 +451,45 @@ def _progress_rows(rows: list[str]) -> list[dict[str, Any]]:
     ]
 
 
+def _is_table_separator(line: str) -> bool:
+    stripped = line.strip().strip("|")
+    cells = [cell for cell in stripped.split("|") if cell.strip()]
+    return bool(cells) and all(
+        set(cell.strip()) <= set("-: \t") for cell in cells
+    )
+
+
+def _footer_markdown_blocks(lines: list[str]) -> list[str]:
+    """Merge consecutive pipe-table lines into one markdown block.
+
+    Feishu renders a pipe table only when the whole table stays inside a
+    single markdown element; per-line split destroys it. Other lines stay
+    separate notation rows.
+    """
+
+    blocks: list[str] = []
+    pending: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            pending.append(stripped)
+            continue
+        if pending:
+            if any(_is_table_separator(row) for row in pending):
+                blocks.append("\n".join(pending))
+            else:
+                blocks.extend(pending)
+            pending = []
+        if stripped:
+            blocks.append(stripped)
+    if pending:
+        if any(_is_table_separator(row) for row in pending):
+            blocks.append("\n".join(pending))
+        else:
+            blocks.extend(pending)
+    return blocks
+
+
 def _append_secondary_sections(
     elements: list[dict[str, Any]],
     *,
@@ -464,11 +503,10 @@ def _append_secondary_sections(
         elements.extend(
             {
                 "tag": "markdown",
-                "content": format_card_markdown(line),
+                "content": format_card_markdown(block),
                 "text_size": "notation",
             }
-            for line in footer
-            if line.strip()
+            for block in _footer_markdown_blocks(footer)
         )
     for panel_title, rows, expanded in details:
         if panel_title.strip() and any(row.strip() for row in rows):
@@ -897,6 +935,22 @@ def build_question_batch_card(
         elif selected:
             text += f"\n已选：{selected}"
         elements.extend([{"tag": "hr"}, {"tag": "markdown", "content": text}])
+
+        option_hints = [
+            f"- **{option.get('label') or option.get('key') or ''}**："
+            f"{option.get('description', '').strip()}"
+            for option in options
+            if str(option.get("description") or "").strip()
+        ]
+        if option_hints:
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "content": format_card_markdown(
+                        "选项说明：\n" + "\n".join(option_hints)
+                    ),
+                }
+            )
 
         for option in options if not owner_reviewing else []:
             label = str(option.get("label") or option.get("key") or "")

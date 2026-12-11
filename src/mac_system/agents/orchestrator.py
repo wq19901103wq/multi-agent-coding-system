@@ -81,6 +81,7 @@ class AgentOrchestrator:
         request_origin: str = "human",
         parent_decision_id: str | None = None,
         reply_context: dict[str, Any] | None = None,
+        expected_thread_id: str | None = None,
     ) -> None:
         schedule_root_turn(
             self.project_service.session.get_bind(),
@@ -93,6 +94,7 @@ class AgentOrchestrator:
             request_origin=request_origin,
             parent_decision_id=parent_decision_id,
             reply_context=reply_context,
+            expected_thread_id=expected_thread_id,
         )
 
     def provider_catalog(self) -> list[dict[str, Any]]:
@@ -145,6 +147,7 @@ class AgentOrchestrator:
         actor_open_id: str | None = None,
         visible_request: str | None = None,
         reply_context: dict[str, Any] | None = None,
+        expected_thread_id: str | None = None,
     ) -> bool:
         return await self._engine().steer(
             project_id,
@@ -152,6 +155,7 @@ class AgentOrchestrator:
             actor_open_id=actor_open_id,
             visible_request=visible_request,
             reply_context=reply_context,
+            expected_thread_id=expected_thread_id,
         )
 
     async def rotate_root_progress_for_timeline_event(
@@ -172,11 +176,13 @@ class AgentOrchestrator:
         return await self._engine().list_lead_models(project_id)
 
     async def set_root_model(
-        self, project_id: str, model: str | None
+        self, project_id: str, model: str | None, *, expected_provider: str | None = None
     ) -> tuple[str | None, str | None]:
         """Apply the explicit project-level ``/model`` control."""
 
-        return await self._engine().set_lead_model(project_id, model)
+        return await self._engine().set_lead_model(
+            project_id, model, expected_provider=expected_provider
+        )
 
     async def set_root_provider(
         self, project_id: str, provider: str

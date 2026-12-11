@@ -70,8 +70,19 @@ class Settings(BaseSettings):
     dsh_home: Path | None = Field(default=None, alias="DSH_HOME")
     deepseek_api_key: str | None = Field(default=None, alias="DEEPSEEK_API_KEY")
     deepseek_base_url: str | None = Field(default=None, alias="DEEPSEEK_BASE_URL")
+    volcengine_api_key: str | None = Field(default=None, alias="VOLCENGINE_API_KEY")
+    volcengine_base_url: str = Field(
+        default="https://ark.cn-beijing.volces.com/api/coding", alias="VOLCENGINE_BASE_URL"
+    )
     kimi_bin: Path = Field(default=Path("kimi"), alias="KIMI_BIN")
     codex_bin: Path = Field(default_factory=default_codex_bin, alias="CODEX_BIN")
+    # Opt-in browser access for exact project workspaces, never inherited by Owner.
+    codex_chrome_workspaces: list[Path] = Field(
+        default_factory=list, alias="CODEX_CHROME_WORKSPACES"
+    )
+    codex_chrome_npx_bin: Path = Field(
+        default=Path("npx"), alias="CODEX_CHROME_NPX_BIN"
+    )
     pi_bin: Path = Field(default=Path("pi"), alias="PI_BIN")
     zcode_bin: Path = Field(
         default=Path("/Applications/ZCode.app/Contents/MacOS/ZCode"),
@@ -141,8 +152,17 @@ class Settings(BaseSettings):
     project_owner_provider: str = Field(
         default="codex", alias="PROJECT_OWNER_PROVIDER"
     )
+    project_owner_compact_context_project_id: str = Field(
+        default="", alias="PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID"
+    )
     project_owner_wakeup_seconds: int = Field(
         default=15, alias="PROJECT_OWNER_WAKEUP_SECONDS"
+    )
+    context_size_warning_tokens: int = Field(
+        default=60000, ge=0, alias="CONTEXT_SIZE_WARNING_TOKENS"
+    )
+    question_reminder_after_minutes: int = Field(
+        default=30, ge=0, alias="QUESTION_REMINDER_AFTER_MINUTES"
     )
 
     # Admin panel
@@ -158,6 +178,30 @@ class Settings(BaseSettings):
     # bind to. Empty by default - /bind (no-args) falls back to asking the
     # user to type an absolute path explicitly.
     mac_allowed_bind_roots: str = Field(default="", alias="MAC_ALLOWED_BIND_ROOTS")
+
+
+    def chrome_mcp_config(self, cwd: Path) -> dict[str, Any]:
+        """Use Codex's native MCP support only in explicitly enabled projects.
+
+        Chrome retains the connection approval and the existing login profile.
+        Resolving exact paths does not grant access to sibling/child projects.
+        """
+        workspace = cwd.resolve()
+        if not any(
+            path.is_absolute() and path.resolve() == workspace
+            for path in self.codex_chrome_workspaces
+        ):
+            return {}
+        return {
+            "mcp_servers.mac_chrome": {
+                "command": str(self.codex_chrome_npx_bin),
+                "args": [
+                    "--yes", "chrome-devtools-mcp@1.13.0", "--autoConnect",
+                    "--no-usage-statistics", "--no-performance-crux",
+                ],
+                "startup_timeout_sec": 60,
+            }
+        }
 
 
 @lru_cache

@@ -11,6 +11,7 @@ from sqlmodel import Session, select
 from mac_system.agents.root_runtime import AgentEvent, ToolContext
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.models import (
+    ASYNC_USER_INPUT_STAGE,
     AgentSession,
     Approval,
     RootAgentSession,
@@ -38,6 +39,15 @@ class RootSessionStore:
     def __init__(self, session: Session, *, default_provider: str = "codex"):
         self.session = session
         self.default_provider = default_provider.strip() or "codex"
+
+    def matches_codex_thread(self, project_id: str, thread_id: str) -> bool:
+        return self.session.exec(
+            select(RootAgentSession.id).where(
+                RootAgentSession.project_id == project_id,
+                RootAgentSession.provider == "codex",
+                RootAgentSession.native_thread_id == thread_id,
+            )
+        ).first() is not None
 
     def ensure(
         self, project_id: str, provider: str | None = None
@@ -112,11 +122,13 @@ class RootSessionStore:
         project = self.session.get(Project, project_id)
         if project is None:
             raise ValueError(f"Project not found: {project_id}")
-        project.context = {
+        context = {
             **(project.context or {}),
             "execution_provider": provider,
             "project_lead_provider": provider,
         }
+        context.pop("quota_failover", None)
+        project.context = context
         project.updated_at = _now()
         self.session.add(row)
         self.session.add(project)
@@ -286,11 +298,20 @@ class RootSessionStore:
                 native_thread_id=row.native_thread_id,
             )
             row.active_history_round_id = active_history.id
-        row.last_user_request = user_request.strip() or row.last_user_request
+        if (
+            row.last_user_request and request_origin != "owner_audit"
+        ) or not row.last_user_request:
+            row.last_user_request = user_request.strip() or row.last_user_request
         row.last_request_origin = request_origin
         row.last_parent_decision_id = parent_decision_id
         row.restart_recovery_pending = False
+        project_row = self.session.get(Project, project_id)
+        self.consume_queued_request(project_row)
+        if project_row is not None:
+            project_row.updated_at = _now()
         self.session.add(row)
+        if project_row is not None:
+            self.session.add(project_row)
         self.session.commit()
         return self.set_turn(project_id, turn_id=None, status="running")
 
@@ -360,14 +381,55 @@ class RootSessionStore:
             row.last_parent_decision_id,
         )
 
+    def pend_queued_request(self, project_id: str, user_request: str) -> bool:
+        """Persist a scheduled-but-not-yet-run human request for recovery.
+
+        ``schedule_root_turn`` runs tasks as in-memory asyncio coroutines;
+        traffic scheduled this way that never reaches ``begin_turn`` (task
+        cancelled, process restart) would otherwise vanish silently.  This
+        records the request plus a timestamp so a later recovery scan can
+        pick the project back up.  Only a queued (idle, no active turn)
+        session is stamped; running turns are steered natively instead.
+        """
+
+        row = self.ensure(project_id)
+        if row.status != "idle" or row.active_turn_id is not None:
+            return False
+        row.last_user_request = str(user_request or "").strip() or row.last_user_request
+        row.last_request_origin = "human"
+        project = self.session.get(Project, project_id)
+        if project is None:
+            raise ValueError(f"Project not found: {project_id}")
+        project.context = {
+            **(project.context or {}),
+            "queued_user_request_ts": datetime.utcnow().isoformat(),
+        }
+        project.updated_at = _now()
+        self.session.add(row)
+        self.session.add(project)
+        self.session.commit()
+        return True
+
+    @staticmethod
+    def consume_queued_request(project: Project) -> None:
+        """Clear the queued-request stamp once a turn actually began."""
+        if project is None or not (project.context or {}).get("queued_user_request_ts"):
+            return
+        project.context = {
+            **(project.context or {}),
+            "queued_user_request_ts": None,
+        }
+
     def mark_shutdown_interrupted_for_recovery(
         self, project_id: str, history_round_id: str
     ) -> bool:
         """Remember a gracefully interrupted turn after its terminal event.
 
-        Shutdown first asks the native runtime to interrupt. That can make the
-        Root session idle and close its history round before startup recovery
-        scans it, so the ordinary running-row test is no longer sufficient.
+        Shutdown first asks the native runtime to interrupt. That can either
+        close the history round (``interrupted``) before startup recovery
+        scans it, or leave the round open and the Root session idle when the
+        host task is cancelled between the interrupt and the terminal write;
+        both states need one safe continuation after restart.
         """
 
         row = self.ensure(project_id)
@@ -379,19 +441,28 @@ class RootSessionStore:
             .order_by(ProjectHistoryRound.sequence.desc())
             .limit(1)
         ).first()
-        if not (
-            project is not None
-            and project.status == "active"
-            and row.status == "idle"
-            and row.active_history_round_id is None
-            and history is not None
-            and history.project_id == project_id
-            and history.report_status == "interrupted"
-            and latest_history is not None
-            and latest_history.id == history_round_id
-            and row.native_thread_id
-            and str(row.last_user_request or "").strip()
+        if (
+            project is None
+            or project.status != "active"
+            or history is None
+            or history.project_id != project_id
+            or latest_history is None
+            or latest_history.id != history_round_id
+            or not row.native_thread_id
+            or not str(row.last_user_request or "").strip()
         ):
+            return False
+        gracefully_closed = (
+            row.status == "idle"
+            and row.active_history_round_id is None
+            and history.report_status == "interrupted"
+        )
+        round_still_open = (
+            row.active_history_round_id == history_round_id
+            and history.report_status == "pending"
+            and row.status in {"running", "idle"}
+        )
+        if not (gracefully_closed or round_still_open):
             return False
         row.restart_recovery_pending = True
         row.updated_at = _now()
@@ -696,7 +767,20 @@ def recover_interrupted_native_turns(session: Session) -> list[str]:
     )
     for interaction in orphaned_interactions:
         root = root_by_project.get(interaction.project_id)
-        if root is not None and root.status == "waiting_user":
+        if interaction.stage == ASYNC_USER_INPUT_STAGE:
+            if (
+                root is not None
+                and root.provider == "codex"
+                and root.native_thread_id == interaction.batch_key
+            ):
+                if interaction.status == "resolving":
+                    # The reservation was committed before the atomic answer write.
+                    interaction.status = "pending"
+                    interaction.resolution_source = None
+                    session.add(interaction)
+                    changed_projects.add(interaction.project_id)
+                continue
+        elif root is not None and root.status == "waiting_user":
             continue
         interaction.status = "expired"
         interaction.resolution_source = "native_turn_interrupted"

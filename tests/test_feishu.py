@@ -23,7 +23,13 @@ from mac_system.feishu.handlers import (
 from mac_system.feishu.models import ButtonAction, MessageAttachment, TextMessage
 from mac_system.feishu.accounts import FeishuBotAccount
 from mac_system.feishu.ws_client import FeishuWebSocketClient, _run_account_process
-from mac_system.models import Approval, Project, ProjectDecision, QuestionInteraction
+from mac_system.models import (
+    ASYNC_USER_INPUT_STAGE,
+    Approval,
+    Project,
+    ProjectDecision,
+    QuestionInteraction,
+)
 
 
 class RecordingBridge:
@@ -244,6 +250,7 @@ class Orchestrator:
         self.reply_contexts = []
         self.steer_visible_requests = []
         self.steer_reply_contexts = []
+        self.thread_bindings = []
         self.steer_result = True
         self.timeline_rotations = []
         self.models_set = []
@@ -259,6 +266,7 @@ class Orchestrator:
         request_origin="human",
         parent_decision_id=None,
         reply_context=None,
+        expected_thread_id=None,
     ):
         self.scheduled.append((project_id, text))
         self.actor_open_ids.append(actor_open_id)
@@ -266,6 +274,7 @@ class Orchestrator:
         self.request_origins.append(request_origin)
         self.parent_decision_ids.append(parent_decision_id)
         self.reply_contexts.append(reply_context)
+        self.thread_bindings.append(expected_thread_id)
 
     async def steer_root_agent(
         self,
@@ -275,11 +284,13 @@ class Orchestrator:
         actor_open_id=None,
         visible_request=None,
         reply_context=None,
+        expected_thread_id=None,
     ):
         self.steered.append((project_id, text))
         self.actor_open_ids.append(actor_open_id)
         self.steer_visible_requests.append(visible_request)
         self.steer_reply_contexts.append(reply_context)
+        self.thread_bindings.append(expected_thread_id)
         return self.steer_result
 
     async def rotate_root_progress_for_timeline_event(self, project_id):
@@ -302,7 +313,7 @@ class Orchestrator:
         return [{"model": "gpt-6.1-sol", "displayName": "Sol", "description": "Catalog description"},
                 {"model": "gpt-6-astra", "displayName": "Astra"}]
 
-    async def set_root_model(self, project_id, model):
+    async def set_root_model(self, project_id, model, *, expected_provider=None):
         self.models_set.append((project_id, model))
         return None, model
 
@@ -626,6 +637,50 @@ def test_progress_card_keeps_runtime_metadata_in_notation_footer():
     assert footer[-1]["content"].startswith("最近活动：")
     assert elements.index(footer[-1]) < elements.index(panels[-1])
     assert "执行步骤" in elements[0]["content"]
+
+
+def test_footer_pipe_table_is_merged_into_single_markdown_block():
+    card = build_progress_card(
+        "[项目] 项目进展",
+        "",
+        footer=[
+            "| 维度 | 结果 |",
+            "| --- | --- |",
+            "| 表格 | 正常 |",
+            "执行：Codex · 模型：gpt-test",
+        ],
+    )
+
+    elements = card["body"]["elements"]
+    footer = [node for node in elements if node.get("text_size") == "notation"]
+    table_block = next(
+        node for node in footer if "维度" in node["content"]
+    )
+    assert "\n" in table_block["content"]
+    assert "| --- | --- |" in table_block["content"]
+    assert "| 表格 | 正常 |" in table_block["content"]
+    non_table_rows = [
+        node for node in footer if "执行：Codex" in node["content"]
+    ]
+    assert len(non_table_rows) == 1
+    assert "\n" not in non_table_rows[0]["content"]
+
+
+def test_footer_rows_without_separator_stay_split():
+    card = build_progress_card(
+        "[项目] 项目进展",
+        "",
+        footer=[
+            "第一行说明",
+            "第二行说明",
+        ],
+    )
+
+    elements = card["body"]["elements"]
+    footer = [node for node in elements if node.get("text_size") == "notation"]
+    assert len(footer) == 2
+    assert "\n" not in footer[0]["content"]
+    assert "\n" not in footer[1]["content"]
 
 
 def test_project_advice_card_reuses_decision_card_disclosure_hierarchy():
@@ -1098,6 +1153,39 @@ async def test_attachment_reply_keeps_native_question_pending(ctx, attachment_do
 
 
 @pytest.mark.asyncio
+async def test_plain_message_while_question_pending_gets_notice_card(ctx):
+    from mac_system.feishu import handlers as feishu_handlers
+
+    project = await ctx.service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    interaction = await ctx.service.create_question_interaction(
+        project.id, None, 1, "ACTIVE", "root_agent", "conversation", "single-question",
+        [{"question_id": "style", "kind": "decision", "question": "风格？", "allow_free_text": True, "options": []}],
+        request_item_id="request-style-text",
+    )
+    ctx.service.set_execution_status(project.id, "waiting_user")
+    feishu_handlers._WAITING_QUESTION_NOTICE.clear()
+
+    await handle_text_message(ctx, message("继续"))
+
+    assert ctx.orchestrator.steered == [(project.id, "继续")]
+    assert ctx.orchestrator.scheduled == []
+    rendered = str(ctx.bridge.cards[-1][2])
+    assert "问题卡" in rendered
+    assert "引用那张卡片" in rendered
+    assert ctx.service.get_question_interaction(interaction.id).status == "pending"
+
+    cards_after_first = len(ctx.bridge.cards)
+    await handle_text_message(ctx, message("在吗"))
+    assert len(ctx.bridge.cards) == cards_after_first
+
+    feishu_handlers._WAITING_QUESTION_NOTICE[interaction.id] = 0.0
+    await handle_text_message(ctx, message("还没好吗"))
+    assert len(ctx.bridge.cards) == cards_after_first + 1
+
+
+@pytest.mark.asyncio
 async def test_idle_project_receives_message_unchanged(ctx):
     project = await ctx.service.create_project(
         "site",
@@ -1187,6 +1275,87 @@ async def test_running_project_uses_native_steer(ctx):
     assert ctx.orchestrator.scheduled == []
     assert ctx.bridge.cards == []
     assert ctx.bridge.reactions == [("om-1", "OnIt")]
+
+
+@pytest.mark.asyncio
+async def test_deliver_card_schema_conflict_posts_new_card(ctx):
+    import httpx
+
+    project = await ctx.service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+
+    class LegacyCardBridge(RecordingBridge):
+        async def update_card(self, message_id, card):
+            self.updates.append((message_id, card))
+            request = httpx.Request(
+                "PATCH", f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}"
+            )
+            response = httpx.Response(
+                400,
+                json={
+                    "code": 230099,
+                    "msg": (
+                        "Failed to create card content, ext=ErrCode: 200830; "
+                        "ErrMsg: schemaV1 card can not change schemaV2; "
+                    ),
+                },
+                request=request,
+            )
+            raise httpx.HTTPStatusError("400 Bad Request", request=request, response=response)
+
+    bridge = LegacyCardBridge()
+    card = build_content_card("项目进展", "继续执行")
+    message_id = await deliver_card(
+        ctx.service,
+        bridge,
+        dedupe_key="progress-schema-conflict",
+        recipient_id="oc-chat",
+        recipient_type="chat_id",
+        intent_type="progress",
+        card=card,
+        project_id=project.id,
+        update_message_id="om_legacy_v1",
+        projection_key="root-agent:test:activity",
+        lifecycle_status="running",
+    )
+    assert message_id == "message-1"
+    assert bridge.updates == [("om_legacy_v1", card)]
+    assert bridge.cards == [("oc-chat", "chat_id", card)]
+
+
+@pytest.mark.asyncio
+async def test_deliver_card_generic_400_does_not_repost(ctx):
+    import httpx
+
+    class InvalidCardBridge(RecordingBridge):
+        async def update_card(self, message_id, card):
+            self.updates.append((message_id, card))
+            request = httpx.Request(
+                "PATCH", f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}"
+            )
+            response = httpx.Response(
+                400,
+                json={"code": 230099, "msg": "Failed to create card content, ext=invalid element"},
+                request=request,
+            )
+            raise httpx.HTTPStatusError("400 Bad Request", request=request, response=response)
+
+    bridge = InvalidCardBridge()
+    with pytest.raises(httpx.HTTPStatusError):
+        await deliver_card(
+            ctx.service,
+            bridge,
+            dedupe_key="progress-invalid-card",
+            recipient_id="oc-chat",
+            recipient_type="chat_id",
+            intent_type="progress",
+            card=build_content_card("项目进展", "继续执行"),
+            update_message_id="om_broken",
+            projection_key="root-agent:test:invalid",
+        )
+    assert len(bridge.updates) == 2
+    assert bridge.cards == []
 
 
 @pytest.mark.asyncio
@@ -2089,6 +2258,36 @@ async def test_current_card_uses_selected_project_workspace(ctx):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chat_type, member, expected", [
+    ("p2p", True, True), ("group", True, False), ("p2p", False, False),
+])
+async def test_current_card_only_links_to_workflow_in_authorized_private_chat(ctx, chat_type, member, expected):
+    ctx.service.settings.mac_public_base_url = "https://mac.example.test"
+    ctx.service.settings.mac_file_link_secret = "test-file-secret"
+    project = await ctx.service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    item = message("/info")
+    item.chat_type = chat_type
+    if not member:
+        item.open_id = "ou-other"
+        ctx.service.set_chat_user_context(item.chat_id, item.open_id, project.id)
+    await handle_text_message(ctx, item)
+
+    card = ctx.bridge.cards[-1][2]
+    assert card["header"]["title"]["content"] == "当前项目"
+    buttons = [element for element in card["body"]["elements"] if element["tag"] == "button"]
+    if expected:
+        assert len(buttons) == 1 and buttons[0]["text"]["content"] == "打开协作看板"
+        action, = buttons[0]["behaviors"]
+        assert action["type"] == "open_url"
+        assert action["default_url"].startswith(f"https://mac.example.test/files/.mac/workflow/{project.id}#ticket=")
+        assert "ticket=" not in card["config"]["summary"]["content"]
+    else:
+        assert not buttons
+
+
+@pytest.mark.asyncio
 async def test_owner_command_shows_complete_owner_memory_layers(ctx):
     project = await ctx.service.create_project(
         "site", "feature", "交付个人网站", creator_open_id="ou-user", feishu_chat_id="oc-chat"
@@ -2273,7 +2472,7 @@ async def test_model_command_shows_current_model_without_argument(ctx):
     await handle_text_message(ctx, message("/model"))
 
     assert "当前默认模型" in str(ctx.bridge.cards[-1][2])
-    assert "gpt-6.1-sol" in str(ctx.bridge.cards[-1][2])
+    assert "gpt-6.2-sol" in str(ctx.bridge.cards[-1][2])
     assert ctx.orchestrator.models_set == []
 
 
@@ -2287,7 +2486,7 @@ async def test_model_command_switches_and_restores_default(ctx):
 
     assert ctx.orchestrator.models_set == [(project.id, "gpt-6-astra")]
     assert "模型已切换" in str(ctx.bridge.cards[-1][2])
-    assert "`gpt-6.1-sol` → `gpt-6-astra`" in str(ctx.bridge.cards[-1][2])
+    assert "`gpt-6.2-sol` → `gpt-6-astra`" in str(ctx.bridge.cards[-1][2])
 
     await handle_text_message(ctx, message("/model default"))
 
@@ -2512,6 +2711,49 @@ async def test_human_card_submission_cannot_overwrite_project_owner_claim(ctx):
     assert ctx.service.get_question_answer(question.id) is None
     assert ctx.orchestrator.scheduled == []
     assert "已经提交或失效" in str(ctx.bridge.cards[-1][2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["idle", "running", "different_thread"])
+async def test_async_question_answer_returns_only_to_bound_thread(ctx, status):
+    project = await ctx.service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    store = RootSessionStore(ctx.service.session)
+    store.set_native_thread(project.id, "thread-2" if status == "different_thread" else "thread-1")
+    if status == "running":
+        store.set_turn(project.id, turn_id="turn-1", status="running")
+    interaction = await ctx.service.create_question_interaction(
+        project.id, None, 1, "ACTIVE", "root_agent", ASYNC_USER_INPUT_STAGE, "thread-1",
+        [{"question_id": "1", "question": "选择取舍？",
+          "options": [{"key": "保留现状", "label": "保留现状"}]}],
+    )
+    action = ButtonAction(
+        open_id="ou-user", approval_id=interaction.id, action="answer_question_option",
+        state="ROOT_AGENT_WAITING_USER", decision_id=None, option_key="保留现状",
+        extras={"interaction_id": interaction.id, "question_id": "1"},
+        chat_id="oc-chat", message_id="om-card",
+    )
+    await handle_card_action(ctx, action)
+    receipt_cards = str(ctx.bridge.cards)
+    if status == "different_thread":
+        assert ctx.orchestrator.thread_bindings == []
+        assert interaction.status == "pending"
+        assert "确认卡已失效" in receipt_cards
+        return
+
+    await handle_card_action(ctx, action)
+    assert ctx.orchestrator.thread_bindings == ["thread-1"]
+    assert interaction.status == "answered"
+    message = (project.id, "我对你刚才提问的答复：\n\n选择取舍？\n答复：保留现状")
+    if status == "running":
+        assert ctx.orchestrator.steered == [message]
+        assert ctx.orchestrator.scheduled == []
+        assert "答案已提交给原会话" in receipt_cards
+    else:
+        assert ctx.orchestrator.steered == []
+        assert ctx.orchestrator.scheduled == [message]
+        assert "答案已记录，等待原会话接收" in receipt_cards
 
 
 @pytest.mark.asyncio

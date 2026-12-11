@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 
 import pytest
 
@@ -375,3 +376,42 @@ async def test_wire_missing_approval_handler_never_authorizes(wire):
                    for m in process.messages)
     process.finish('cancelled')
     assert (await task).status == 'interrupted'
+
+
+def _spy_warnings(monkeypatch, process):
+    captured = []
+    logger = logging.getLogger('mac_system.agents.kimi_runtime')
+    monkeypatch.setattr(logger, 'warning', lambda *args: captured.append(args))
+    return captured
+
+
+@pytest.mark.asyncio
+async def test_wire_controlled_close_suppresses_wire_closed_warning(monkeypatch, tmp_path):
+    process = WireProcess()
+    async def spawn(*args, **kwargs):
+        process.command = args
+        return process
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    runtime = KimiWireThread(kimi_bin='kimi', cwd=tmp_path, tools=[],
+                             silence_timeout_seconds=0.02)
+    warnings = _spy_warnings(monkeypatch, process)
+    await runtime.resume_thread('close-warning-session')
+    await runtime.close()
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_wire_unexpected_exit_logs_exit_code(monkeypatch, tmp_path):
+    process = WireProcess()
+    async def spawn(*args, **kwargs):
+        process.command = args
+        return process
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    runtime = KimiWireThread(kimi_bin='kimi', cwd=tmp_path, tools=[],
+                             silence_timeout_seconds=0.02)
+    warnings = _spy_warnings(monkeypatch, process)
+    await runtime.resume_thread('crash-warning-session')
+    process.returncode = -9
+    process.stdout.feed_eof()
+    await runtime._reader
+    assert any('kimi exited with code -9' in str(message) for message in warnings)

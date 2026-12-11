@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -18,6 +19,9 @@ from mac_system.agents.root_runtime import (
     AgentEvent, ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext,
     TurnResult, _isolated_project_process_env,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class KimiWireError(ProjectLeadRuntimeError):
@@ -46,6 +50,7 @@ class KimiWireThread(ProjectLeadRuntime):
         self._reader = None
         self._stderr = None
         self._pending = {}
+        self._closing = False
         self._sequence = 0
         self._prompt_id = None
         self._inbound = asyncio.Queue()
@@ -149,6 +154,11 @@ class KimiWireThread(ProjectLeadRuntime):
         except Exception as exc:
             error = f"Kimi wire error: {exc}"
         finally:
+            if not self._closing:
+                returncode = self._process.returncode if self._process else None
+                if returncode not in (None, 0):
+                    error = f"{error}; kimi exited with code {returncode}"
+                logger.warning("%s", error)
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(KimiWireError(error))
@@ -156,8 +166,10 @@ class KimiWireThread(ProjectLeadRuntime):
 
     async def _drain_stderr(self):
         # Native structured errors are surfaced through prompt responses.
-        while await self._process.stderr.readline():
-            pass
+        # Unstructured stderr (crashes, auth/balance errors) must reach MAC
+        # logs; previously a silent exit left "wire closed" with no reason.
+        while line := await self._process.stderr.readline():
+            logger.warning("kimi stderr: %s", line.decode(errors="replace").rstrip())
 
     async def _emit(self, kind, payload, events):
         event = AgentEvent(kind, self.thread_id, self.active_turn_id, payload)
@@ -382,8 +394,14 @@ class KimiWireThread(ProjectLeadRuntime):
             await self._close()
 
     async def _close(self):
-        if self._process is not None:
-            await stop_process_tree(self._process, isolated_group=True)
+        process = self._process
+        if process is not None and process.returncode is None:
+            # Mark a controlled shutdown so _read's EOF does not log a
+            # misleading "wire closed"; a process that already crashed keeps
+            # its crash warning.
+            self._closing = True
+        if process is not None:
+            await stop_process_tree(process, isolated_group=True)
         for task in (self._reader, self._stderr):
             if task:
                 task.cancel()

@@ -54,7 +54,7 @@ async def test_owner_memory_operations_use_sol(monkeypatch, operation, arguments
     )
 
     assert result == []
-    assert captured["thread_config"]["model"] == "gpt-6.1-sol"
+    assert captured["thread_config"]["model"] == "gpt-6.2-sol"
     assert captured["thread_config"]["model_reasoning_effort"] == "xhigh"
     assert captured["ephemeral"] is True
     assert captured["sandbox"] == "read-only"

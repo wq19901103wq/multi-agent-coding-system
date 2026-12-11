@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
+from mac_system.agents.ds_models import model_default
 from mac_system.agents.root_runtime import CodexAppServerThread
 from mac_system.config import Settings
 from mac_system.utils.redaction import redact_text
@@ -575,7 +576,7 @@ async def extract_preferences(
             ephemeral=True,
             environments=[],
             thread_config={
-                "model": "gpt-6.1-sol",
+                "model": model_default("codex"),
                 "model_provider": "mac_openai_https",
                 "model_reasoning_effort": "xhigh",
                 "model_reasoning_summary": "none",
@@ -690,7 +691,7 @@ async def audit_new_preferences(
             ephemeral=True,
             environments=[],
             thread_config={
-                "model": "gpt-6.1-sol",
+                "model": model_default("codex"),
                 "model_provider": "mac_openai_https",
                 "model_reasoning_effort": "xhigh",
                 "model_reasoning_summary": "none",

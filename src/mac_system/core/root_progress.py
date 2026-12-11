@@ -28,6 +28,15 @@ _HIDDEN_SMALL_STEPS = 2
 
 _AGENT_DETAIL_ROWS = 9
 
+_VISIBLE_COLLABORATORS = 4
+
+_AGENT_STATUS_LABELS = {
+    "running": "运行中",
+    "completed": "已完成",
+    "failed": "失败",
+    "interrupted": "已中断",
+}
+
 
 @dataclass
 class _ProgressSmallStep:
@@ -56,6 +65,8 @@ class _AgentExecution:
     status: str = "running"
     model: str | None = None
     activity: str | None = None
+    public_update: str | None = None
+    native_turn_id: str | None = None
     detail: str | None = None
     selection_reason: str | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
@@ -228,17 +239,16 @@ def _upsert_agent_execution(
     selection_reason: str | None = None,
 ) -> _AgentExecution:
     execution = state.agent_executions.get(key)
-    if execution is None:
-        if any(
-            other.status == "running"
-            for other in state.agent_executions.values()
-        ):
+    next_status = _normalize_agent_status(status or (execution.status if execution else None))
+    if next_status == "running" and (execution is None or execution.status != "running"):
+        if any(other.status == "running" for other in state.agent_executions.values()):
             state.parallel_agents_observed = True
+    if execution is None:
         execution = _AgentExecution(display=display, kind=kind)
         state.agent_executions[key] = execution
     execution.display = display or execution.display
     execution.kind = kind or execution.kind
-    execution.status = _normalize_agent_status(status or execution.status)
+    execution.status = next_status
     execution.model = model or execution.model
     execution.activity = _progress_text(activity, 240) if activity else execution.activity
     execution.detail = _progress_text(detail, 220) if detail else execution.detail
@@ -275,19 +285,14 @@ def _execution_chain_summary(state: _ProgressState) -> str:
     return f"执行链：{' → '.join(chain)}"
 
 
-def _agent_status_overview(state: _ProgressState) -> str | None:
+def _agent_status_overview(state: _ProgressState, *, ended: bool = False) -> str | None:
     if not state.agent_executions:
         return f"子 Agent：{state.child_summary}" if state.child_summary else None
     counts = {"running": 0, "completed": 0, "failed": 0, "interrupted": 0}
     for execution in state.agent_executions.values():
         counts[execution.status] = counts.get(execution.status, 0) + 1
     parts = [f"{len(state.agent_executions)} 个 Agent"]
-    labels = {
-        "running": "运行中",
-        "completed": "已完成",
-        "failed": "失败",
-        "interrupted": "已中断",
-    }
+    labels = _AGENT_STATUS_LABELS | {"running": "待回报"} if ended else _AGENT_STATUS_LABELS
     parts.extend(
         f"{count} {labels[status]}"
         for status, count in counts.items()
@@ -295,6 +300,30 @@ def _agent_status_overview(state: _ProgressState) -> str | None:
     )
     prefix = "并行执行" if state.parallel_agents_observed else "Agent"
     return f"{prefix}：{' · '.join(parts)}"
+
+
+def _collaboration_summary(state: _ProgressState, *, final: bool = False) -> str:
+    if not state.agent_executions:
+        return ""
+    title = "本轮协作" if final else "协作进展"
+    ended = final or state.status != "running"
+    overview = _agent_status_overview(state, ended=ended)
+    lines = [f"**{title}**", overview or ""]
+    executions = list(state.agent_executions.values())
+    for execution in executions[:_VISIBLE_COLLABORATORS]:
+        status = _AGENT_STATUS_LABELS[execution.status]
+        if execution.kind == "native" and execution.status == "completed":
+            status = "已返回"
+        elif execution.status == "running" and ended:
+            status = "尚无完成回报"
+        row = f"- {execution.display} · {status}"
+        activity = execution.public_update or (None if final else execution.activity)
+        if activity:
+            row += f" · {_progress_text(activity, 120)}"
+        lines.append(row)
+    if len(executions) > _VISIBLE_COLLABORATORS:
+        lines.append(f"另有 {len(executions) - _VISIBLE_COLLABORATORS} 个 Agent 参与")
+    return "\n".join(lines)
 
 
 def _usage_overview(state: _ProgressState) -> str | None:
@@ -339,14 +368,8 @@ def _agent_detail_lines(state: _ProgressState) -> list[str]:
         "failed": "!",
         "interrupted": "■",
     }
-    labels = {
-        "running": "运行中",
-        "completed": "已完成",
-        "failed": "失败",
-        "interrupted": "已中断",
-    }
     lines = [_execution_chain_summary(state)]
-    agent_overview = _agent_status_overview(state)
+    agent_overview = _agent_status_overview(state, ended=state.status != "running")
     if agent_overview:
         lines.append(agent_overview)
     usage_overview = _usage_overview(state)
@@ -363,7 +386,7 @@ def _agent_detail_lines(state: _ProgressState) -> list[str]:
         model = execution.model or "后端未报告"
         line = (
             f"{icons.get(execution.status, '·')} {execution.display} · {model} · "
-            f"{labels.get(execution.status, execution.status)}"
+            f"{_AGENT_STATUS_LABELS.get(execution.status, execution.status)}"
         )
         if execution.activity:
             line += f"\n{execution.activity}"
@@ -589,6 +612,9 @@ def _progress_card_view(
         current_lines.append(
             f"暂未收到新的 {state.root_provider_name} 事件；本轮仍在运行，通常表示正在等待模型或工具返回。"
         )
+    collaboration = _collaboration_summary(state)
+    if collaboration:
+        current_lines.append(collaboration)
     big_step_lines: list[str] = []
     small_lines: list[str] = []
     hidden_big_step_lines: list[str] = []

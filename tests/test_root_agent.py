@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,7 +23,13 @@ from mac_system.agents.root_runtime import (
 )
 from mac_system.agents.runtime import AgentRuntimeResult, FakeRuntime
 from mac_system.config import Settings
-from mac_system.core.notification_service import deliver_card
+from mac_system.core.auto_recovery import build_disconnected_recovery_trigger
+from mac_system.core.notification_service import (
+    deliver_card,
+    pending_maintenance_audits,
+    reconcile_maintenance_audit,
+    retry_notification,
+)
 from mac_system.core.project_service import ProjectService
 from mac_system.core.project_owner import ProjectOwnerResult
 from mac_system.core.root_agent import (
@@ -48,8 +55,11 @@ from mac_system.core.root_agent import (
     resolve_root_user_input,
 )
 from mac_system.models import (
+    ASYNC_USER_INPUT_STAGE,
     AgentSession,
+    AgentWorkItem,
     Approval,
+    BackendStatus,
     EventLog,
     NotificationOutbox,
     Project,
@@ -118,7 +128,9 @@ def test_native_approval_specs_follow_codex_v2_response_shapes():
         "允许规则：python -m pytest",
         "拒绝并停止",
     ]
-    assert "python -m pytest" in policy_options[1]["description"]
+    assert '["python", "-m", "pytest"]' in policy_questions[0]["reason"]
+    assert "跨会话" in policy_questions[0]["reason"]
+    assert "带有更多参数" in policy_questions[0]["reason"]
     assert policy_response(
         {"approval_decision": "允许规则：python -m pytest"}
     ) == {"decision": execpolicy_decision}
@@ -169,15 +181,20 @@ def test_native_approval_truncation_preserves_distinct_native_decisions():
     prefix = "x" * (99 - len("允许规则："))
     decisions = [
         {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": [prefix, suffix]}}
-        for suffix in ("one", "two")
+        for suffix in ("one  two", "token=private-value")
     ]
     questions, respond = _native_approval_spec(
         "item/commandExecution/requestApproval",
-        {"command": "review", "availableDecisions": decisions},
+        {"command": "review token=private-value", "availableDecisions": decisions},
     )
     labels = [option["label"] for option in questions[0]["options"]]
     assert len(set(labels)) == 2
     assert all(label == label.strip() for label in labels)
+    reason = questions[0]["reason"]
+    for label, expected_suffix in zip(labels, ("one  two", "token=[REDACTED]")):
+        assert f"「{label}」" in reason
+        assert json.dumps([prefix, expected_suffix], ensure_ascii=False) in reason
+    assert "private-value" not in str(questions)
     for label, decision in zip(labels, decisions):
         assert respond({"approval_decision": label}) == {"decision": decision}
 
@@ -1079,10 +1096,13 @@ async def test_root_uses_native_codex_environment_and_multi_agent(
         "list_external_agents",
         "run_external_agent",
         "run_external_agents",
+        "list_open_work_items",
+        "settle_work_item",
+        "propose_demand",
     ]
     assert captured["developer_instructions"] is None
     assert captured["thread_config"] == {
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.2-sol",
         "model_reasoning_effort": "xhigh",
         "model_provider": "mac_openai_https",
         "model_providers.mac_openai_https": {
@@ -1093,7 +1113,7 @@ async def test_root_uses_native_codex_environment_and_multi_agent(
             "stream_max_retries": 10,
         },
         "model_auto_compact_token_limit": 80_000,
-        "features.multi_agent_v2": True,
+        "features.multi_agent_v2": {"enabled": True, "hide_spawn_agent_metadata": False},
         "features.default_mode_request_user_input": True,
         "sandbox_workspace_write.network_access": True,
         "agents.analyst": {
@@ -1109,6 +1129,37 @@ async def test_root_uses_native_codex_environment_and_multi_agent(
                 "user's request and observable test evidence. Report actionable "
                 "findings; do not reimplement the change."
             )
+        },
+        "agents.delivery_acceptance": {
+            "description": (
+                "On-demand delivery acceptance for a user-facing change ready for "
+                "focused verification or deployed with acceptance still pending. "
+                "When independent execution adds value, call spawn_agent with "
+                "agent_type=delivery_acceptance and fork_turns=none. Hand off the "
+                "delivery scope and expected behavior, exact target and entry "
+                "points, authorized checks, and any deployment operation ID and "
+                "evidence paths. Ask for scenario results, evidence references, "
+                "and blockers. Keep detailed logs in the child."
+            ),
+            "config_file": (
+                "/Users/yihanwang/multi-agent-coding-system/"
+                "agent_roles/delivery_acceptance.toml"
+            ),
+            "nickname_candidates": ["Delivery Acceptance Agent"],
+        },
+        "agents.git": {
+            "description": (
+                "On-demand Git delivery for actions already authorized by the "
+                "user. Call spawn_agent with agent_type=git and fork_turns=none. "
+                "Hand off only the worktree, approved paths or exact commit, "
+                "allowed actions, destination refs, and verification summary. "
+                "Keep diffs and command logs in the child; request only the "
+                "commit, publication or merge evidence, and actionable blockers."
+            ),
+            "config_file": (
+                "/Users/yihanwang/multi-agent-coding-system/agent_roles/git.toml"
+            ),
+            "nickname_candidates": ["Git Agent"],
         },
     }
     root = session.exec(select(RootAgentSession)).one()
@@ -1704,7 +1755,7 @@ async def test_set_lead_model_replaces_thread_and_applies_to_new_runtime(
     await engine.run("proj-root", "新模型第一轮")
 
     assert created == [("thread-1", None), ("thread-2", "clear")]
-    assert models == ["gpt-6.1-sol", "gpt-6-astra"]
+    assert models == ["gpt-6.2-sol", "gpt-6-astra"]
     # 切换模型只替换原生对话线程；项目记录（指令与已送达汇报）全部保留。
     history_after = session.exec(select(ProjectHistoryRound)).all()
     assert [row.id for row in history_before] == [
@@ -1731,11 +1782,11 @@ async def test_set_lead_model_rejects_active_turn(root_context):
 
 
 @pytest.mark.asyncio
-async def test_set_lead_model_rejects_non_codex_provider(root_context):
+async def test_set_lead_model_rejects_unsupported_provider(root_context):
     session, engine = root_context
     engine.store.ensure("proj-root", provider="kimi_code")
 
-    with pytest.raises(RuntimeError, match="仅对 Codex 生效"):
+    with pytest.raises(RuntimeError, match="仅对 Codex、Claude Code 和 DSH 生效"):
         await engine.set_lead_model("proj-root", "gpt-6-astra")
 
     assert "lead_model" not in (session.get(Project, "proj-root").context or {})
@@ -1779,8 +1830,8 @@ async def test_set_lead_model_same_choice_keeps_current_thread(
     await engine.run("proj-root", "第一轮")
 
     # 选择与当前生效模型相同（含显式写默认名）：不替换线程、不丢对话。
-    old_model, new_model = await engine.set_lead_model("proj-root", "gpt-6.1-sol")
-    assert (old_model, new_model) == (None, "gpt-6.1-sol")
+    old_model, new_model = await engine.set_lead_model("proj-root", "gpt-6.2-sol")
+    assert (old_model, new_model) == (None, "gpt-6.2-sol")
     old_model, new_model = await engine.set_lead_model("proj-root", None)
     assert (old_model, new_model) == (None, None)
 
@@ -1789,6 +1840,323 @@ async def test_set_lead_model_same_choice_keeps_current_thread(
     assert "root_thread_reset_pending" not in (
         session.get(Project, "proj-root").context or {}
     )
+
+
+@pytest.mark.asyncio
+async def test_async_question_projects_once_and_retries_through_outbox(root_context):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    engine.store.set_native_thread(project.id, "thread-1")
+    sends = []
+
+    class Bridge:
+        async def _send_interactive(self, recipient, card, *, receive_id_type):
+            sends.append((recipient, receive_id_type, card))
+            if len(sends) == 1:
+                raise httpx.ConnectError("temporary network outage")
+            return "om-async-question"
+
+    engine.feishu_bridge = Bridge()
+    payload = {"item": {
+        "type": "agentMessage", "id": "confirm-1", "delivery": "async",
+        "questions": [{"title": "选择取舍？", "options": ["保留现状", "仅提供说明"]}],
+    }}
+    await engine._on_event(
+        project.id, AgentEvent("item/completed", "child-thread", "turn-child", payload)
+    )
+    assert not session.exec(select(QuestionInteraction)).first()
+    event = AgentEvent("item/completed", "thread-1", "turn-1", payload)
+    await engine._on_event(project.id, event)
+    await engine._on_event(project.id, event)
+
+    interaction = session.exec(select(QuestionInteraction)).one()
+    assert interaction.stage == ASYNC_USER_INPUT_STAGE
+    assert interaction.batch_key == "thread-1"
+    assert engine.service.get_pending_question_interaction(project.id) is None
+    question = engine.service.get_questions_for_interaction(interaction.id)[0]
+    assert question.recommended_option is None
+    notification = session.exec(select(NotificationOutbox)).one()
+    assert notification.status == "failed"
+    assert await retry_notification(engine.service, engine.feishu_bridge, notification) == "om-async-question"
+    assert len(sends) == 2
+    recipient, recipient_type, card = sends[-1]
+    assert (recipient, recipient_type) == ("oc-chat", "chat_id")
+    assert all(value in str(card) for value in ["选择取舍？", "保留现状", "仅提供说明"])
+    assert session.get(NotificationOutbox, notification.id).status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_async_answer_never_runs_in_replacement_runtime(root_context, monkeypatch):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    engine.store.set_native_thread(project.id, "thread-1")
+
+    class ReplacementRuntime:
+        thread_id = "replacement-thread"
+
+        async def run_turn(self, _text):
+            pytest.fail("Answer reached a different thread")
+
+    async def root_thread(_project, **_kwargs):
+        return ReplacementRuntime()
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
+    with pytest.raises(root_agent_module.ProjectThreadChangedError):
+        await engine._run_with_failover(
+            project, "保留现状", progress, expected_thread_id="thread-1"
+        )
+
+
+def _quota_failover_settings(root_context):
+    return Settings(
+        PROJECTS_DIR=Path(root_context[0].get(Project, "proj-root").workspace_path).parent,
+        PROJECT_LEAD_FAILOVER_PROVIDER="kimi_code",
+    )
+
+
+class _QuotaThenCompleteRoot:
+    """Codex runtime: first turn quota-exhausted, later turns complete."""
+
+    def __init__(self, thread_id="codex-thread"):
+        self.thread_id = thread_id
+        self.active_model = "gpt-6.1-sol"
+        self.turns = 0
+
+    async def run_turn(self, text):
+        self.turns += 1
+        if self.turns == 1:
+            return TurnResult(
+                thread_id=self.thread_id, turn_id="quota-turn", status="failed",
+                final_message=None,
+                events=(AgentEvent(
+                    kind="turn/completed", thread_id=self.thread_id,
+                    turn_id="quota-turn",
+                    payload={"turn": {"error": {"codexErrorInfo": "usageLimitExceeded",
+                                                "message": "usage limit exceeded"}}},
+                ),),
+            )
+        return TurnResult(self.thread_id, "next-turn", "completed", None, ())
+
+    async def close(self):
+        return None
+
+
+class _AlwaysFailedRoot(_QuotaThenCompleteRoot):
+    """Codex runtime failing every turn with an infrastructure error."""
+
+    error_code = "internalServerError"
+
+    async def run_turn(self, text):
+        return TurnResult(
+            thread_id=self.thread_id, turn_id="fail-turn", status="failed",
+            final_message=None,
+            events=(AgentEvent(
+                kind="turn/completed", thread_id=self.thread_id,
+                turn_id="fail-turn",
+                payload={"turn": {"error": {"codexErrorInfo": self.error_code,
+                                            "message": "upstream outage"}}},
+            ),),
+        )
+
+
+class _CompletedRoot:
+    thread_id = "codex-thread"
+    active_model = "gpt-6.1-sol"
+
+    async def run_turn(self, text):
+        return TurnResult(self.thread_id, "ok-turn", "completed", None, ())
+
+    async def close(self):
+        return None
+
+
+def _seed_turn_state(engine, project_id="proj-root"):
+    engine._turn_timings[project_id] = root_agent_module._TurnTiming(
+        scheduled=0.0, run_started=0.0
+    )
+
+
+@pytest.mark.asyncio
+async def test_quota_failure_fails_over_despite_pinned_execution_provider(
+    root_context, monkeypatch
+):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.context = {**project.context, "execution_provider": "codex"}
+    session.commit()
+    engine.settings = _quota_failover_settings(root_context)
+    cards = []
+
+    class Bridge:
+        async def _send_interactive(self, recipient, card, *, receive_id_type):
+            cards.append((recipient, receive_id_type, card))
+            return "om-handoff"
+
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    engine.feishu_bridge = Bridge()
+    fake = _QuotaThenCompleteRoot()
+
+    async def root_thread(_project, **_kwargs):
+        return fake
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    _seed_turn_state(engine)
+
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
+    _, result = await engine._run_with_failover(project, "继续任务", progress)
+
+    durable = engine.store.ensure("proj-root")
+    assert durable.provider == "kimi_code"
+    assert durable.provider_handoff["to_provider"] == "kimi_code"
+    assert durable.provider_handoff["status"] == "completed"
+    context = session.get(Project, "proj-root").context
+    assert context["execution_provider"] == "kimi_code"
+    assert context["quota_failover"]["original_provider"] == "codex"
+    mark = session.get(BackendStatus, "codex")
+    assert mark is not None and mark.status == "quota_exhausted"
+    assert result.status == "completed"
+    assert any("自动接管" in str(card) for _recipient, _kind, card in cards)
+
+
+@pytest.mark.asyncio
+async def test_pinned_provider_stays_put_on_non_quota_failure(root_context, monkeypatch):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.context = {**project.context, "execution_provider": "codex"}
+    session.commit()
+    engine.settings = _quota_failover_settings(root_context)
+
+    async def root_thread(_project, **_kwargs):
+        return _AlwaysFailedRoot()
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    _seed_turn_state(engine)
+
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
+    _root, result = await engine._run_with_failover(project, "继续任务", progress)
+
+    durable = engine.store.ensure("proj-root")
+    assert durable.provider == "codex"
+    assert durable.provider_handoff == {}
+    assert session.get(Project, "proj-root").context.get("quota_failover") is None
+    assert session.get(BackendStatus, "codex") is None
+    assert result.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_unpinned_quota_failure_fails_over_and_marks_restore(
+    root_context, monkeypatch
+):
+    session, engine = root_context
+    engine.settings = _quota_failover_settings(root_context)
+    fake = _QuotaThenCompleteRoot()
+
+    async def root_thread(_project, **_kwargs):
+        return fake
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    _seed_turn_state(engine)
+
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
+    _root, result = await engine._run_with_failover(
+        session.get(Project, "proj-root"), "继续任务", progress
+    )
+
+    assert engine.store.ensure("proj-root").provider == "kimi_code"
+    context = session.get(Project, "proj-root").context
+    assert context["quota_failover"]["original_provider"] == "codex"
+    assert result.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_quota_failover_auto_restores_after_mark_expires(root_context, monkeypatch):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.context = {
+        **project.context,
+        "execution_provider": "kimi_code",
+        "project_lead_provider": "kimi_code",
+        "quota_failover": {"original_provider": "codex"},
+    }
+    session.commit()
+    durable = engine.store.ensure("proj-root")
+    durable.provider = "kimi_code"
+    durable.native_thread_id = "kimi-thread"
+    session.add(durable)
+    session.add(BackendStatus(
+        id="codex", status="quota_exhausted", detail="usage limit exceeded",
+        updated_at=datetime.utcnow() - timedelta(minutes=31),
+    ))
+    session.commit()
+    cards = []
+
+    class Bridge:
+        async def _send_interactive(self, recipient, card, *, receive_id_type):
+            cards.append((recipient, receive_id_type, card))
+            return "om-restore"
+
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    engine.feishu_bridge = Bridge()
+
+    async def root_thread(_project, **_kwargs):
+        return _CompletedRoot()
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    _seed_turn_state(engine)
+
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
+    _root, result = await engine._run_with_failover(project, "继续任务", progress)
+
+    durable = engine.store.ensure("proj-root")
+    assert durable.provider == "codex"
+    assert durable.native_thread_id is None
+    assert durable.provider_handoff is None
+    context = session.get(Project, "proj-root").context
+    assert context.get("quota_failover") is None
+    assert context["execution_provider"] == "codex"
+    assert result.status == "completed"
+    assert any("已自动切回" in str(card) for _recipient, _kind, card in cards)
+
+
+@pytest.mark.asyncio
+async def test_quota_failover_stays_while_mark_is_fresh(root_context, monkeypatch):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.context = {
+        **project.context,
+        "execution_provider": "kimi_code",
+        "project_lead_provider": "kimi_code",
+        "quota_failover": {"original_provider": "codex"},
+    }
+    session.commit()
+    durable = engine.store.ensure("proj-root")
+    durable.provider = "kimi_code"
+    session.add(durable)
+    session.add(BackendStatus(
+        id="codex", status="quota_exhausted", detail="usage limit exceeded",
+        updated_at=datetime.utcnow(),
+    ))
+    session.commit()
+
+    async def root_thread(_project, **_kwargs):
+        return _CompletedRoot()
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    _seed_turn_state(engine)
+
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
+    _root, result = await engine._run_with_failover(project, "继续任务", progress)
+
+    assert engine.store.ensure("proj-root").provider == "kimi_code"
+    assert session.get(Project, "proj-root").context.get("quota_failover") == {
+        "original_provider": "codex"
+    }
+    assert result.status == "completed"
 
 
 @pytest.mark.asyncio
@@ -1960,50 +2328,116 @@ async def test_child_token_events_are_counted_separately_from_root(root_context)
 
 
 @pytest.mark.asyncio
-async def test_native_child_agents_are_available_in_expandable_execution_details(
-    root_context,
+async def test_native_collaboration_visible_in_feishu_progress_and_result(
+    root_context, monkeypatch,
 ):
-    _session, engine = root_context
-    engine.store.set_native_thread("proj-root", "root-thread")
-    engine._turn_timings["proj-root"] = _TurnTiming(
+    from tests.test_feishu import RecordingBridge
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    bridge = RecordingBridge()
+    engine.feishu_bridge = bridge
+    engine._progress_min_delivery_interval = 0
+    engine.store.set_native_thread(project.id, "root-thread")
+    engine._turn_timings[project.id] = _TurnTiming(
         scheduled=1.0,
         run_started=1.0,
         root_thread_id="root-thread",
     )
-    engine._update_progress("proj-root", label="正在并行验证")
+    engine._update_progress(project.id, label="正在并行验证")
 
-    await engine._on_event(
-        "proj-root",
-        AgentEvent(
-            "item/completed",
-            "root-thread",
-            "root-turn",
-            {
-                "item": {
-                    "type": "collabAgentToolCall",
-                    "id": "spawn-1",
-                    "status": "completed",
-                    "receiverThreadIds": ["child-a", "child-b"],
-                    "model": "gpt-test",
-                    "agentsStates": {
-                        "child-a": {"status": "running"},
-                        "child-b": {"status": "completed"},
-                    },
-                }
-            },
-        ),
+    async def observe(kind, thread_id, turn_id, **payload):
+        await engine._on_event(project.id, AgentEvent(kind, thread_id, turn_id, payload))
+
+    await observe(
+        "item/completed", "root-thread", "root-turn", item={
+            "type": "collabAgentToolCall",
+            "id": "spawn-1",
+            "status": "completed",
+            "receiverThreadIds": ["child-a", "child-b"],
+            "model": "gpt-test",
+            "prompt": "内部委派原文",
+            "agentsStates": {"child-a": {"status": "running"}, "child-b": {"status": "running"}},
+        },
     )
+    await observe("turn/started", "child-a", "a-1", turn={"id": "a-1"})
+    await observe("turn/started", "child-b", "b-1", turn={"id": "b-1"})
+    await observe(
+        "item/completed", "root-thread", "root-turn", item={
+            "type": "agentMessage", "id": "root-note", "phase": "commentary",
+            "text": "我正在核对两份独立证据。",
+        },
+    )
+    await observe(
+        "item/completed", "child-a", "a-1", item={
+            "type": "agentMessage", "id": "a-note", "phase": "commentary",
+            "text": "已核对确认卡投递路径。",
+        },
+    )
+    await observe(
+        "item/completed", "child-b", "b-1", item={
+            "type": "subAgentActivity", "id": "b-to-root", "kind": "interacted",
+            "agentThreadId": "root-thread", "agentPath": "/internal/agent-path",
+        },
+    )
+    await engine._flush_progress_snapshots(project.id)
 
-    state = engine._progress["proj-root"]
+    state = engine._progress[project.id]
+    assert state.big_steps[-1].title == "我正在核对两份独立证据。"
+    assert "并行执行：2 个 Agent · 2 运行中" in root_agent_module._progress_card_view(state).current
+    await observe("turn/completed", "child-a", "a-1", turn={"id": "a-1", "status": "completed"})
+    await engine._flush_progress_snapshots(project.id)
+    assert "Codex 子 Agent 1 · 已返回 · 已核对确认卡投递路径。" in str(bridge.updates[-1][1])
+
+    await observe(
+        "item/completed", "child-a", "a-1", item={
+            "type": "commandExecution", "id": "late-tool", "status": "failed",
+            "cwd": "/internal/working-dir", "aggregatedOutput": "工具原始输出",
+        },
+    )
+    await observe(
+        "item/completed", "child-b", "b-1", item={
+            "type": "agentMessage", "id": "b-return", "phase": "final_answer",
+            "text": "内部回传原文",
+        },
+    )
+    await observe("turn/completed", "child-b", "b-1", turn={"id": "b-1", "status": "interrupted"})
+    await observe("turn/started", "child-b", "b-2", turn={"id": "b-2"})
+    await observe("turn/completed", "child-b", "b-1", turn={"id": "b-1", "status": "interrupted"})
+    await observe(
+        "item/completed", "root-thread", "root-turn", item={
+            "type": "collabAgentToolCall", "id": "wait-1", "status": "completed",
+            "agentsStates": {"child-a": {"status": "running"}, "child-b": {"status": "completed"}},
+        },
+    )
+    assert state.agent_executions["native:child-b"].status == "running"
+    await observe("turn/completed", "child-b", "b-2", turn={"id": "b-2", "status": "failed"})
+    await engine._flush_progress_snapshots(project.id)
+
     view = root_agent_module._progress_card_view(state)
     detail_text = "\n".join(view.details[0][1])
-
-    assert "并行执行：2 个 Agent · 1 运行中 · 1 已完成" in view.details[0][1]
-    assert "Codex 子 Agent 1 · gpt-test · 运行中" in detail_text
-    assert "Codex 子 Agent 2 · gpt-test · 已完成" in detail_text
-    assert "child-a" not in detail_text
-    assert "child-b" not in detail_text
+    assert "并行执行：2 个 Agent · 1 已完成 · 1 失败" in view.current
+    assert "Codex 子 Agent 1 · gpt-test · 已完成" in detail_text
+    assert "Codex 子 Agent 2 · gpt-test · 失败" in detail_text
     assert view.details[0][2] is False
+
+    async def skip_owner(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(engine, "_queue_delivered_report_review", skip_owner)
+    await engine._publish_final(
+        project, TurnResult("root-thread", "root-turn", "completed", "最终核对结果。", ()),
+    )
+    result_card = str(bridge.cards[-1][2])
+    assert "最终核对结果。" in result_card
+    assert "本轮协作" in result_card
+    assert "Codex 子 Agent 1 · 已返回 · 已核对确认卡投递路径。" in result_card
+    assert "Codex 子 Agent 2 · 失败" in result_card
+    all_cards = str((bridge.cards, bridge.updates))
+    for internal in ("root-thread", "child-a", "child-b", "/internal/", "内部委派原文", "内部回传原文", "工具原始输出"):
+        assert internal not in all_cards
 
 
 def test_latest_token_totals_filters_by_native_thread(root_context):
@@ -3066,14 +3500,16 @@ async def test_delivered_maintenance_audit_resumes_same_root_without_fabricating
     engine.store.begin_turn(project.id, user_request="等已有任务自然结束，修复后核对长会话和飞书结果卡。")
     engine.store.set_turn(project.id, turn_id="original-turn", status="idle")
     before = [row.model_dump(mode="json") for row in session.exec(select(ProjectHistoryRound)).all()]
-    notice_id = maintenance.notify(engine.bind, project.id, "resume", "restored", "重启完成，仍须真实验收。")
+    notice_id = maintenance.notify(engine.bind, project.id, "resume", "restored",
+                                   "重启完成，仍须真实验收。", owner_audit=True)
     session.expire_all()
     notice = session.get(NotificationOutbox, notice_id)
     notice.status = "sent"
     notice.provider_message_id = "om-maintenance-delivered"
     session.add(notice)
     session.commit()
-    review_id = maintenance.dispatch_acceptance(engine.bind, project.id, notice_id, "resume")
+    delivered, = pending_maintenance_audits(engine.service)
+    review_id = reconcile_maintenance_audit(engine.service, delivered).id
     review = engine.service.mark_project_owner_review_running(review_id)
     assert engine.service.is_project_owner_review_current(review_id)
 
@@ -3347,9 +3783,52 @@ async def test_exception_failure_report_exposes_safe_error_and_stops(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("continue_execution", [True, False])
+async def test_failure_report_skips_demand_proposal_when_disabled(
+    root_context, monkeypatch
+):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.add(project)
+    session.commit()
+    engine._agent_config = {"demand_discovery": {"enabled": False}}
+
+    class RecordingBridge:
+        def __init__(self):
+            self.cards = []
+
+        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
+            self.cards.append((recipient, receive_id_type, card))
+            return f"om-{len(self.cards)}"
+
+        async def update_card(self, _message_id, card):
+            self.cards.append(("update", "chat_id", card))
+
+    engine.feishu_bridge = RecordingBridge()
+
+    async def review(_project, **kwargs):
+        reviewed.append(kwargs)
+
+    reviewed = []
+    monkeypatch.setattr(engine, "_queue_delivered_report_review", review)
+    await engine._publish_failure(
+        project,
+        RuntimeError("provider connection closed"),
+        user_request="修复连接问题并继续完成任务",
+    )
+
+    items = session.exec(select(AgentWorkItem)).all()
+    assert items == []
+    assert reviewed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("continue_execution", "wait_for"),
+    [(True, ""), (False, ""), (True, "下次常规审阅出现试用样本")],
+)
 async def test_report_owner_decision_updates_result_card_and_schedules_root_followup(
-    root_context, monkeypatch, continue_execution
+    root_context, monkeypatch, continue_execution, wait_for
 ):
     session, engine = root_context
 
@@ -3374,7 +3853,11 @@ async def test_report_owner_decision_updates_result_card_and_schedules_root_foll
     store = engine.store
     history = store.begin_turn(
         project.id,
-        user_request="我是说用火山的 DeepSeek 生成样本，Judge 继续用 Codex。",
+        user_request="先选定样本生成接口。",
+    )
+    engine.service.append_project_history_instruction(
+        history.active_history_round_id,
+        "我是说用火山的 DeepSeek 生成样本，Judge 继续用 Codex。",
         reply_context={"request": "生成 C0 样本时使用哪个 DeepSeek 接口？"},
     )
     store.set_turn(project.id, turn_id="turn-report-owner", status="running")
@@ -3430,6 +3913,7 @@ async def test_report_owner_decision_updates_result_card_and_schedules_root_foll
             context_refs=("visible-report",),
             model="gpt-owner-test",
             continue_execution=continue_execution,
+            wait_for=wait_for,
             project_policy_observations=({
                 "policy": "移动端入口属于本项目验收范围",
                 "evidence": "目标补充移动端入口",
@@ -3467,6 +3951,9 @@ async def test_report_owner_decision_updates_result_card_and_schedules_root_foll
     assert "Owner 决定" in str(bridge.updates[0][1])
     assert "采用 A 方案" in str(bridge.updates[0][1])
     assert "Owner 判断依据" in str(bridge.updates[0][1])
+    if wait_for:
+        assert "等待新情况" in str(bridge.updates[0][1])
+        assert wait_for in str(bridge.updates[0][1])
     decision = session.exec(select(ProjectDecision)).one()
     review = session.exec(select(ProjectOwnerReview)).one()
     assert review.outcome == "decide"
@@ -3478,30 +3965,143 @@ async def test_report_owner_decision_updates_result_card_and_schedules_root_foll
     assert decision.request_item_id == "report:turn-report-owner"
     assert decision.answer_payload["source"] == "report_review"
     assert decision.answer_payload["embedded_report"] is True
-    assert decision.answer_payload["continue_execution"] is continue_execution
+    should_schedule = continue_execution and not wait_for
+    assert decision.answer_payload["continue_execution"] is should_schedule
+    assert review.continue_execution is should_schedule
+    assert decision.answer_payload.get("wait_for", "") == wait_for
     assert decision.answer_payload["human_context"] == [{
         "text": "我是说用火山的 DeepSeek 生成样本，Judge 继续用 Codex。",
+        "origin": "human_steer",
+        "time": history_round.user_instructions[1]["time"],
+        "source_ref": f"{history_round.id}:instruction:2",
+        "reply_to": {"request": "生成 C0 样本时使用哪个 DeepSeek 接口？"},
+    }, {
+        "text": "先选定样本生成接口。",
         "origin": "human",
         "time": history_round.user_instructions[0]["time"],
         "source_ref": f"{history_round.id}:instruction:1",
-        "reply_to": {"request": "生成 C0 样本时使用哪个 DeepSeek 接口？"},
     }]
     assert decision.card_message_id == report_message_id
-    assert len(scheduled) == int(continue_execution)
-    assert decision.execution_status == ("active" if continue_execution else "completed")
-    assert decision.execution_rounds == int(continue_execution)
-    if not continue_execution:
+    assert len(scheduled) == int(should_schedule)
+    expected_status = "waiting" if wait_for else "active" if should_schedule else "completed"
+    assert decision.execution_status == expected_status
+    assert decision.execution_rounds == int(should_schedule)
+    if not should_schedule:
         return
     trigger = scheduled[0][0][4]
-    assert "采用 A 方案" in trigger
-    assert "最近真人原始上下文；这是主线" in trigger
-    assert "Judge 继续用 Codex" in trigger
+    assert "当前决定：采用 A 方案" in trigger
+    assert trigger.count("用户原话：") == 1
     assert "生成 C0 样本时使用哪个 DeepSeek 接口" in trigger
     assert trigger.index("Judge 继续用 Codex") < trigger.index("采用 A 方案")
+    assert "先选定样本生成接口" not in trigger
+    assert "仅在已有授权范围内执行当前决定" in trigger
+    assert "request_user_input" in trigger
     assert "完成个人 Agent 交付" not in trigger
     assert scheduled[0][1]["visible_request"].startswith("Owner 决定")
     assert scheduled[0][1]["request_origin"] == "project_owner"
     assert scheduled[0][1]["parent_decision_id"] == decision.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [True, False])
+async def test_owner_waiting_commitment_survives_unrelated_review_and_is_resolved(
+    root_context, monkeypatch, resume
+):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    parent = engine.service.create_project_decision(
+        project.id,
+        request_item_id="report:pilot",
+        native_turn_id="turn-pilot",
+        question="跟进精简试用",
+        options=[],
+        decision="收集试用结果",
+        rationale="用户已选择试用。",
+        impact="记录实际用量与耗时。",
+        reversible=True,
+        confidence="high",
+        answer_payload={"continue_execution": True},
+        context_refs=[],
+        actor_model="gpt-owner-test",
+        decision_type="governance",
+        execution_status="active",
+        execution_rounds=1,
+        acceptance_criteria=["记录整轮用量与耗时"],
+    )
+    scheduled = []
+    monkeypatch.setattr(
+        root_agent_module,
+        "schedule_root_turn",
+        lambda *args, **kwargs: scheduled.append((args, kwargs)),
+    )
+    reviews = {
+        "turn-waiting": {
+            "decision": "保留试用观察",
+            "wait_for": "日常审阅出现需要查旧决定的真实事项",
+            "continue_execution": True,
+        },
+        "turn-unrelated": {"decision": "本轮内存检查收尾"},
+    }
+
+    async def review_report(_owner, _project, *, native_turn_id, **_kwargs):
+        return ProjectOwnerResult(
+            outcome="decide",
+            rationale="依据本轮公开证据。",
+            impact="跟进已授权范围内的事项。",
+            reversible=True,
+            confidence="high",
+            answers={},
+            context_refs=(),
+            model="gpt-owner-test",
+            **reviews[native_turn_id],
+        )
+
+    monkeypatch.setattr(
+        "mac_system.core.project_owner.ProjectOwner.review_report", review_report
+    )
+    await engine._review_delivered_report(
+        project,
+        turn_id="turn-waiting",
+        title="试用跟进",
+        content="尚无真实样本。",
+        request_origin="project_owner",
+        parent_decision_id=parent.id,
+    )
+    waiting, = engine.service.get_open_project_commitments(project.id)
+    assert parent.execution_status == "superseded"
+    assert parent.execution_rounds == 1
+    assert waiting.execution_status == "waiting"
+    assert waiting.execution_rounds == 0
+    assert scheduled == []
+
+    await engine._review_delivered_report(
+        project, turn_id="turn-unrelated", title="内存", content="内存检查完成。"
+    )
+    assert engine.service.get_open_project_commitments(project.id) == [waiting]
+    assert scheduled == []
+
+    reviews["turn-new-evidence"] = {
+        "decision": "读取样本并比较用量" if resume else "已核对实际试用结果",
+        "followup_ref": waiting.id,
+        "continue_execution": resume,
+    }
+    await engine._review_delivered_report(
+        project, turn_id="turn-new-evidence", title="试用", content="出现了真实样本。"
+    )
+
+    result = engine.service.get_project_decision_by_request_item_id(
+        project.id, "report:turn-new-evidence"
+    )
+    assert result.answer_payload["followup_ref"] == waiting.id
+    assert result.acceptance_criteria == ["记录整轮用量与耗时"]
+    assert waiting.execution_status == ("superseded" if resume else "completed")
+    assert len(scheduled) == int(resume)
+    if resume:
+        assert "当前决定：读取样本并比较用量" in scheduled[0][0][4]
+        assert scheduled[0][1]["parent_decision_id"] == result.id
+        assert engine.service.get_open_project_commitments(project.id) == [result]
+    else:
+        assert engine.service.get_open_project_commitments(project.id) == []
 
 
 @pytest.mark.asyncio
@@ -3962,6 +4562,11 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
                 "origin": "human",
                 "time": "2026-08-21T08:00:00",
                 "source_ref": "human:finish-existing",
+            }, {
+                "text": "先梳理当前可用的浏览器工具。",
+                "origin": "human",
+                "time": "2026-08-21T07:58:00",
+                "source_ref": "human:inspect-browser",
             }],
         },
         context_refs=["report:turn-human"],
@@ -4017,13 +4622,17 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
     assert session.exec(select(ProjectDecision)).all() == [updated]
     assert len(scheduled) == 1
     trigger = scheduled[0][0][4]
-    assert "改用当前可用的真实浏览器继续验收" in trigger
-    assert "当前决定" in trigger
-    assert trigger.count("先完成现有功能并跑通验收") == 1
-    assert "原决定：完成现有功能并跑通验收" not in trigger
+    assert "当前决定：改用当前可用的真实浏览器继续验收" in trigger
+    assert "用户原话：" not in trigger
+    assert "完成现有功能并跑通验收" not in trigger
+    assert "先梳理当前可用的浏览器工具" not in trigger
     assert "真实浏览器验收通过" not in trigger
-    assert "旧 Owner 决定只用于历史关联" in trigger
-    assert "相邻发现或旧决定扩大" in trigger
+    assert "以最新用户指令为准" in trigger
+    assert "仅在已有授权范围内执行当前决定" in trigger
+    assert [item["source_ref"] for item in updated.answer_payload["human_context"]] == [
+        "human:finish-existing",
+        "human:inspect-browser",
+    ]
     assert scheduled[0][1]["visible_request"] == (
         "Owner 决定：改用当前可用的真实浏览器继续验收"
     )
@@ -4880,8 +5489,18 @@ async def test_project_owner_answers_native_question_and_publishes_decision_card
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("approval_kind", ["commandExecution", "fileChange", "permissions"])
-async def test_project_owner_can_approve_native_requests(root_context, monkeypatch, approval_kind):
+@pytest.mark.parametrize(
+    ("approval_kind", "expected_choice", "expected_decision"),
+    [
+        ("commandExecution", "允许本次", "accept"),
+        ("commandExecution", "拒绝并继续", "decline"),
+        ("fileChange", "允许本次", "accept"),
+        ("permissions", "本会话允许", None),
+    ],
+)
+async def test_project_owner_can_resolve_native_approvals(
+    root_context, monkeypatch, approval_kind, expected_choice, expected_decision,
+):
     session, engine = root_context
 
     class RecordingBridge:
@@ -4913,8 +5532,7 @@ async def test_project_owner_can_approve_native_requests(root_context, monkeypat
         "reason": "需要写入受保护的 .git/index",
         "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"],
     }
-    expected_choice = "允许本次"
-    expected_response = {"decision": "accept"}
+    expected_response = {"decision": expected_decision}
     if approval_kind == "fileChange":
         params = {
             "threadId": "child-thread", "turnId": "child-turn", "itemId": "patch-1",
@@ -4930,7 +5548,6 @@ async def test_project_owner_can_approve_native_requests(root_context, monkeypat
         )))
     elif approval_kind == "permissions":
         params["permissions"] = requested
-        expected_choice = "本会话允许"
         expected_response = {"permissions": requested, "scope": "session"}
     else:
         params["additionalPermissions"] = requested
@@ -4953,9 +5570,10 @@ async def test_project_owner_can_approve_native_requests(root_context, monkeypat
         await owner_continue.wait()
         return ProjectOwnerResult(
             outcome="decide",
-            decision="允许本次 Git 暂存",
-            rationale="这是当前项目任务内可撤销的常规 Git 操作。",
-            impact="Codex 可以更新当前仓库索引。",
+            decision=expected_choice,
+            rationale="先核实申请需要的权限范围。" if expected_decision == "decline"
+            else "这是当前任务内可撤销的常规操作。",
+            impact="当前 Turn 可以继续处理用户任务。",
             reversible=True,
             confidence="high",
             answers={"approval_decision": expected_choice},
@@ -4991,10 +5609,12 @@ async def test_project_owner_can_approve_native_requests(root_context, monkeypat
     interaction = session.exec(select(QuestionInteraction)).one()
     assert interaction.stage == "native_approval"
     assert interaction.resolution_source == "project_owner"
+    assert interaction.escalated_to_user is False
+    assert session.get(Project, project.id).execution_status == "running"
     assert len(engine.feishu_bridge.cards) == 2
     owner_decision = str(engine.feishu_bridge.cards[-1][2])
     assert "Project Owner" in owner_decision
-    assert "允许本次 Git 暂存" in owner_decision
+    assert expected_choice in owner_decision
     assert engine.feishu_bridge.deleted == [interaction.card_message_id]
     assert engine.feishu_bridge.updates == []
     assert decision.card_message_id != interaction.card_message_id
@@ -5161,10 +5781,10 @@ async def test_native_approval_becomes_user_task_only_after_owner_defers(
     async def defer(_project, _questions):
         return ProjectOwnerResult(
             outcome="defer",
-            decision="需要你确认是否允许这次系统进程检查",
-            rationale="当前历史没有这项主机权限授权。",
-            impact="允许后 Codex 可以读取系统进程列表。",
-            reversible=True,
+            decision="需要你确认是否允许定时外发项目日报",
+            rationale="当前任务只覆盖本地整理，缺少外发授权。",
+            impact="启用后第三方将定期收到项目日报。",
+            reversible=False,
             confidence="low",
             answers={},
             context_refs=(),
@@ -5180,9 +5800,9 @@ async def test_native_approval_becomes_user_task_only_after_owner_defers(
                 "threadId": "thread-1",
                 "turnId": "turn-1",
                 "itemId": "exec-owner-defer",
-                "command": "ps aux",
+                "command": "python enable_daily_report_delivery.py",
                 "cwd": project.workspace_path,
-                "reason": "需要查看系统进程",
+                "reason": "启用项目日报的定时外发",
                 "availableDecisions": ["accept", "cancel"],
             },
         )
@@ -5201,7 +5821,7 @@ async def test_native_approval_becomes_user_task_only_after_owner_defers(
     )
     user_card = engine.feishu_bridge.updates[-1][1]
     assert user_card["header"]["title"]["content"] == "需要确认 1 个问题"
-    assert "需要你确认是否允许这次系统进程检查" in str(user_card)
+    assert "需要你确认是否允许定时外发项目日报" in str(user_card)
     assert "提交答案" in str(user_card)
 
     claim = "user:test"
@@ -5263,6 +5883,12 @@ async def test_project_owner_can_apply_native_execpolicy_amendment(
     }
 
     async def decide(_project, questions):
+        prefix = '["python", "-m", "pytest"]'
+        assert prefix in questions[0]["reason"]
+        assert any(
+            prefix in element.get("content", "")
+            for element in engine.feishu_bridge.cards[0][2]["body"]["elements"]
+        )
         assert any(
             option["label"] == "允许规则：python -m pytest"
             for option in questions[0]["options"]
@@ -5698,6 +6324,9 @@ def test_extension_tool_list_does_not_reimplement_codex_multi_agent(root_context
         "list_external_agents",
         "run_external_agent",
         "run_external_agents",
+        "list_open_work_items",
+        "settle_work_item",
+        "propose_demand",
     ]
     assert not ({"spawn_agent", "send_message", "wait", "reviewer"} & set(names))
 
@@ -5764,7 +6393,7 @@ def test_provider_guidance_reports_only_aggregate_process_metrics():
     assert "headless_cli" in guidance
 
 
-def test_codex_roles_are_operator_config_and_use_official_fields_only():
+def test_codex_roles_are_operator_config_and_use_official_fields_only(tmp_path):
     overrides = _codex_role_overrides(
         {
             "codex_agent_roles": {
@@ -5779,7 +6408,8 @@ def test_codex_roles_are_operator_config_and_use_official_fields_only():
                     "description": "Do not expose.",
                 },
             }
-        }
+        },
+        tmp_path,
     )
 
     assert overrides == {
@@ -5788,6 +6418,45 @@ def test_codex_roles_are_operator_config_and_use_official_fields_only():
             "nickname_candidates": ["Ada"],
         }
     }
+
+
+def test_codex_role_files_resolve_from_operator_config_directory(tmp_path, monkeypatch):
+    project = tmp_path / "bound-project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    config_directory = tmp_path / "mac"
+    absolute_role = tmp_path / "shared" / "other.toml"
+
+    overrides = _codex_role_overrides(
+        {"codex_agent_roles": {
+            "git": {"config_file": "agent_roles/git.toml"},
+            "other": {"config_file": str(absolute_role)},
+        }},
+        config_directory,
+    )
+
+    assert overrides == {
+        "agents.git": {"config_file": str(config_directory / "agent_roles/git.toml")},
+        "agents.other": {"config_file": str(absolute_role)},
+    }
+
+
+def test_codex_lead_exposes_configured_roles_in_native_spawn_tool(root_context, tmp_path):
+    _, engine = root_context
+    context = ProjectLeadRuntimeContext(cwd=tmp_path, tools=())
+    engine._agent_config = {"codex_agent_roles": {"git": {"description": "Git delivery"}}}
+    runtime = engine._create_codex_lead_runtime(context)
+
+    assert runtime.thread_config["features.multi_agent_v2"] == {
+        "enabled": True,
+        "hide_spawn_agent_metadata": False,
+    }
+    assert runtime.thread_config["agents.git"]["description"] == "Git delivery"
+
+    engine._agent_config = {"codex_agent_roles": {"git": {"enabled": False}}}
+    runtime = engine._create_codex_lead_runtime(context)
+    assert runtime.thread_config["features.multi_agent_v2"] is True
+    assert "agents.git" not in runtime.thread_config
 
 
 def test_persisted_root_profile_changes_when_dynamic_tool_contract_changes():
@@ -6175,3 +6844,159 @@ def test_dsh_lead_uses_native_settings_and_host_bindings(root_context):
     assert runtime.env["DEEPSEEK_API_KEY"] == "test-only-token"
     assert runtime.env["DEEPSEEK_BASE_URL"] == "https://provider.example"
     assert "dsh" in engine.lead_runtime_registry.available_providers()
+
+
+def test_codex_root_receives_browser_config_only_for_enabled_workspace(root_context, tmp_path):
+    _, engine = root_context
+    engine.settings.codex_chrome_workspaces = [tmp_path]
+    enabled = engine._create_codex_lead_runtime(
+        ProjectLeadRuntimeContext(cwd=tmp_path, tools=())
+    )
+    disabled = engine._create_codex_lead_runtime(
+        ProjectLeadRuntimeContext(cwd=tmp_path / "other", tools=())
+    )
+    assert enabled.thread_config["mcp_servers.mac_chrome"]["args"][2] == "--autoConnect"
+    assert "mcp_servers.mac_chrome" not in disabled.thread_config
+    assert enabled.approval_policy == disabled.approval_policy == "on-request"
+
+
+@pytest.mark.asyncio
+async def test_active_writer_resume_rotates_to_fresh_thread(root_context, monkeypatch):
+    """A writer-locked stale thread must rotate instead of failing the turn."""
+    session, engine = root_context
+    store = engine.store
+    store.set_native_thread("proj-root", "stale-codex-thread")
+    calls = []
+
+    class WriterLockedRoot(_FakeLeadBindings):
+        def __init__(self, **kwargs):
+            self.thread_id = None
+            self.event_handler = kwargs.get("event_handler")
+            self.server_request_handler = kwargs.get("server_request_handler")
+
+        async def create_thread(self, *, session_start_source=None):
+            calls.append(("create", session_start_source))
+            self.thread_id = "fresh-codex-thread"
+            return self.thread_id
+
+        async def resume_thread(self, thread_id):
+            calls.append(("resume", thread_id))
+            raise AppServerProtocolError(
+                "thread/resume failed: already has an active writer"
+            )
+
+        async def run_turn(self, text):
+            return TurnResult(
+                thread_id=self.thread_id,
+                turn_id="turn-fresh",
+                status="completed",
+                final_message=None,
+                events=(),
+            )
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(
+        "mac_system.core.root_agent.CodexAppServerThread", WriterLockedRoot
+    )
+
+    result = await engine.run("proj-root", "继续量子计算任务")
+
+    assert result.status == "completed"
+    assert calls == [
+        ("resume", "stale-codex-thread"),
+        ("create", "clear"),
+    ]
+    root = store.ensure("proj-root")
+    assert root.native_thread_id == "fresh-codex-thread"
+    assert root.status == "idle"
+    project = session.get(Project, "proj-root")
+    assert "root_thread_reset_pending" not in (project.context or {})
+
+
+@pytest.mark.asyncio
+async def test_active_writer_resume_not_rotated_when_expected_thread(
+    root_context, monkeypatch
+):
+    """A decision-card reply pinned to a thread must not jump threads."""
+    session, engine = root_context
+    store = engine.store
+    store.set_native_thread("proj-root", "decision-codex-thread")
+    calls = []
+
+    class WriterLockedRoot(_FakeLeadBindings):
+        def __init__(self, **kwargs):
+            self.thread_id = None
+            self.event_handler = kwargs.get("event_handler")
+            self.server_request_handler = kwargs.get("server_request_handler")
+
+        async def create_thread(self, *, session_start_source=None):
+            calls.append(("create", session_start_source))
+            self.thread_id = "other-codex-thread"
+            return self.thread_id
+
+        async def resume_thread(self, thread_id):
+            calls.append(("resume", thread_id))
+            raise AppServerProtocolError(
+                "thread/resume failed: already has an active writer"
+            )
+
+        async def run_turn(self, text):
+            return TurnResult(
+                thread_id=self.thread_id,
+                turn_id="turn-decision",
+                status="completed",
+                final_message=None,
+                events=(),
+            )
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(
+        "mac_system.core.root_agent.CodexAppServerThread", WriterLockedRoot
+    )
+
+    with pytest.raises(AppServerProtocolError, match="active writer"):
+        await engine.run(
+            "proj-root", "同意", expected_thread_id="decision-codex-thread"
+        )
+
+    assert calls == [("resume", "decision-codex-thread")]
+    root = store.ensure("proj-root")
+    assert root.native_thread_id == "decision-codex-thread"
+    assert root.status == "idle"
+    project = session.get(Project, "proj-root")
+    assert "root_thread_reset_pending" not in (project.context or {})
+
+
+def test_recovery_trigger_includes_history_summary(root_context):
+    session, engine = root_context
+    store = engine.store
+    store.set_native_thread("proj-root", "thread-1")
+    store.begin_turn("proj-root", user_request="第一轮指令")
+    round_id = store.ensure("proj-root").active_history_round_id
+    store.set_turn(
+        "proj-root",
+        turn_id=None,
+        status="idle",
+        error="provider transport failed",
+    )
+    ProjectService(session).record_project_history_report(
+        "proj-root",
+        native_turn_id="turn-1",
+        title="第一轮汇报",
+        content="第一轮完成的内容",
+        report_ref=f"report:{round_id}",
+    )
+    session.commit()
+    row = store.ensure("proj-root")
+
+    trigger = build_disconnected_recovery_trigger(
+        session.get(Project, "proj-root"), row, session
+    )
+
+    assert "自动恢复" in trigger
+    assert "第一轮指令" in trigger
+    assert "第一轮完成的内容" in trigger

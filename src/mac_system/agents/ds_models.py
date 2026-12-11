@@ -1,0 +1,259 @@
+"""Explicit DS channel choices shared by the Claude and DSH hosts."""
+
+from __future__ import annotations
+
+
+DS_PROVIDERS = {"claude_code", "dsh"}
+DS_CHANNELS = ("deepseek", "volcengine")
+DS_SIZES = ("flash", "pro")
+# Wire/picker format: one string "{channel}-{size}". This is an option id on
+# the Feishu boundary only; persistence uses the separate channel/size keys.
+DS_MODELS = {
+    f"{channel}-{size}": (channel, size)
+    for channel in DS_CHANNELS
+    for size in DS_SIZES
+}
+
+
+def ds_model_name(size: str) -> str:
+    """The wire model name is a presentation detail derived from the size."""
+
+    if size not in DS_SIZES:
+        raise RuntimeError(f"未知 DS 规格：{size}")
+    return f"deepseek-v4-{size}"
+
+
+def model_context_key(provider: str) -> str:
+    return "lead_model" if provider == "codex" else f"lead_model_{provider}"
+
+
+def channel_context_key(provider: str) -> str:
+    return f"lead_channel_{provider}"
+
+
+def size_context_key(provider: str) -> str:
+    return f"lead_size_{provider}"
+
+
+def read_ds_selection(context: dict | None, provider: str) -> tuple[str | None, str | None]:
+    """(channel, size) persisted for a DS provider; (None, None) = host default.
+
+    Reads the current keys first and falls back to the legacy combined
+    ``lead_model_{provider}`` string, so rows migrate lazily on first write.
+    """
+
+    context = context or {}
+    channel = context.get(channel_context_key(provider))
+    size = context.get(size_context_key(provider))
+    if channel in DS_CHANNELS:
+        return channel, size if size in DS_SIZES else "flash"
+    parsed = parse_ds_choice(context.get(model_context_key(provider)))
+    if parsed is not None:
+        return parsed
+    return None, None
+
+
+def write_ds_selection(
+    context: dict | None, provider: str, channel: str | None, size: str | None,
+) -> dict:
+    """Return ``context`` with the DS selection normalized.
+
+    channel=None removes the selection (host default). The legacy combined key
+    is always dropped, so every write also finishes a lazy migration.
+    """
+
+    context = dict(context or {})
+    context.pop(model_context_key(provider), None)
+    if channel is None:
+        context.pop(channel_context_key(provider), None)
+        context.pop(size_context_key(provider), None)
+        return context
+    if channel not in DS_CHANNELS or size not in DS_SIZES:
+        raise RuntimeError(f"未知 DS 渠道/规格组合：{channel}-{size}")
+    context[channel_context_key(provider)] = channel
+    context[size_context_key(provider)] = size
+    return context
+
+
+def selection_to_choice(selection: tuple[str | None, str | None]) -> str | None:
+    """Wire choice string for a selection; None when it is the host default."""
+
+    channel, size = selection
+    return compose_ds_choice(channel, size) if channel else None
+
+
+def migrate_legacy_ds_selection(context: dict | None, provider: str) -> dict:
+    """Normalize one project's context, converting a legacy combined key if present."""
+
+    channel, size = read_ds_selection(context, provider)
+    return write_ds_selection(context, provider, channel, size)
+
+
+def model_default(provider: str) -> str | None:
+    """Built-in default model; None means the assistant's own interface default
+    (for Claude/DSH that is whatever the configured base URL/credentials say)."""
+
+    return "gpt-6.2-sol" if provider == "codex" else None
+
+
+def parse_ds_choice(choice: str | None) -> tuple[str, str] | None:
+    """Split a persisted DS choice into (channel, size).
+
+    None means the host default (``.env`` base URL/credentials). The literal
+    "default" is a display sentinel used by picker buttons, never persisted.
+    """
+
+    if choice and choice in DS_MODELS:
+        return DS_MODELS[choice]
+    return None
+
+
+def compose_ds_choice(channel: str, size: str) -> str:
+    """The single place that builds a persisted DS choice string."""
+
+    choice = f"{channel}-{size}"
+    if choice not in DS_MODELS:
+        raise RuntimeError(f"未知 DS 渠道/规格组合：{choice}")
+    return choice
+
+
+def ds_model_catalog(settings) -> list[dict]:
+    return [
+        {
+            "model": choice,
+            "displayName": f"{'DeepSeek 官方' if channel == 'deepseek' else '火山方舟'} · {ds_model_name(size)}",
+            "description": "使用各渠道独立的账户和额度。",
+        }
+        for choice, (channel, size) in DS_MODELS.items()
+        if channel != "volcengine" or settings.volcengine_api_key
+    ]
+
+
+_QUOTA_MARKERS = (
+    "insufficient balance", "billing_error", "billing error", "quota exceeded",
+    "concurrent request limit", "access_terminated_error",
+    '"status": 402', "'status': 402", "http 402",
+    '"code":"quota"', '"code": "quota"', "'code': 'quota'",
+    "usage limit", "usagelimitexceeded",
+)
+
+
+def is_quota_failure(detail: str) -> bool:
+    """Recognize provider billing/quota exhaustion across Claude/DSH error text."""
+
+    text = (detail or "").lower()
+    return any(marker in text for marker in _QUOTA_MARKERS)
+
+
+_VISION_MARKERS = (
+    # DeepSeek text-only models reject image content blocks with this 400.
+    "model only support text input",
+    "supports text input",
+    "image input is not supported",
+    "image input not supported",
+    "images are not supported",
+    "does not support image",
+    "doesn't support image",
+    "图片输入暂不支持",
+    "图像输入暂不支持",
+    "图片和视频输入暂不支持",
+    "不支持图片",
+    "不支持图像",
+)
+
+
+def is_vision_failure(detail: str | None) -> bool:
+    """Recognize "this model cannot see images" errors (vs. quota/transient).
+
+    Text-only models (DeepSeek v4 on either billing channel) reject any image
+    content block before producing output. The failure is structural: it will
+    recur on every retry with the same model, so the fix is switching to a
+    vision-capable execution provider, not a channel or timing retry.
+    """
+
+    text = (detail or "").lower()
+    return any(marker in text for marker in _VISION_MARKERS)
+
+
+def _base_url_channel(base_url: str | None) -> str | None:
+    if not base_url:
+        return None
+    if "volces.com" in base_url:
+        return "volcengine"
+    if "deepseek.com" in base_url:
+        return "deepseek"
+    return None
+
+
+def effective_channel(settings, provider: str, choice: str | None) -> str | None:
+    """Which billing channel a project currently resolves to."""
+
+    parsed = parse_ds_choice(choice)
+    if parsed is not None:
+        return parsed[0]
+    # Single inference point for the implicit default channel: the base URL
+    # domain configured in .env decides which billing account a project uses
+    # when no explicit /model choice is stored.
+    base = (settings.anthropic_base_url if provider == "claude_code"
+            else settings.deepseek_base_url)
+    return _base_url_channel(base)
+
+
+def alternate_channel(
+    settings, provider: str, choice: str | None, *, exclude: set | frozenset = frozenset(),
+) -> str | None:
+    """Pick another configured billing channel, preferring an explicit API key.
+
+    DSH can resolve the official DeepSeek key from its native credential store,
+    so the official channel counts as configured even without DEEPSEEK_API_KEY.
+    ``exclude`` skips channels (e.g. recently marked quota-exhausted).
+    """
+
+    current = effective_channel(settings, provider, choice)
+    candidates = []
+    official_usable = bool(settings.deepseek_api_key) or (
+        provider == "dsh"
+        or (settings.anthropic_base_url or "").rstrip("/") == "https://api.deepseek.com/anthropic"
+        and bool(settings.anthropic_auth_token or settings.anthropic_api_key))
+    if official_usable:
+        candidates.append("deepseek")
+    if settings.volcengine_api_key:
+        candidates.append("volcengine")
+    for channel in candidates:
+        if channel != current and channel not in exclude:
+            return channel
+    return None
+
+
+def ds_model_runtime(settings, provider: str, choice: str) -> tuple[str, dict[str, str]]:
+    """Resolve an explicit choice without changing global CLI configuration."""
+
+    parsed = parse_ds_choice(choice)
+    if parsed is None:
+        raise RuntimeError("未知 DS 模型选项，请发送 `/model` 选择渠道和型号。")
+    channel, size = parsed
+    model = ds_model_name(size)
+    if channel == "volcengine":
+        if not settings.volcengine_api_key:
+            raise RuntimeError("火山方舟渠道未配置 API Key，请先配置 VOLCENGINE_API_KEY。")
+        base_url, key = settings.volcengine_base_url, settings.volcengine_api_key
+    else:
+        base_url = "https://api.deepseek.com/anthropic"
+        key = settings.deepseek_api_key
+        if not key and (settings.anthropic_base_url or "").rstrip("/") == base_url:
+            key = settings.anthropic_auth_token or settings.anthropic_api_key
+        if not key and provider == "claude_code":
+            raise RuntimeError("DeepSeek 官方渠道未配置 API Key，请先配置 DEEPSEEK_API_KEY。")
+        # DSH can resolve the official key from its native credential store.
+    if provider == "dsh":
+        return model, {
+            "DEEPSEEK_BASE_URL": base_url,
+            **({"DEEPSEEK_API_KEY": key} if key else {}),
+        }
+    return model, {
+        "ANTHROPIC_BASE_URL": base_url,
+        "ANTHROPIC_AUTH_TOKEN": key,
+        "ANTHROPIC_API_KEY": "",
+        "ANTHROPIC_MODEL": model,
+        **{f"ANTHROPIC_DEFAULT_{size}_MODEL": model for size in ("OPUS", "SONNET", "HAIKU")},
+    }

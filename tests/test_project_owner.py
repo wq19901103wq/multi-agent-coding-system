@@ -178,8 +178,12 @@ def test_owner_retrieves_choices_by_their_original_context():
 
 
 @pytest.mark.asyncio
-async def test_next_owner_review_reads_saved_choice_context(owner_context, monkeypatch, tmp_path):
+@pytest.mark.parametrize("pilot_project_id", ["", "some-other-project", "proj-owner"])
+async def test_next_owner_review_reads_saved_choice_context(
+    owner_context, monkeypatch, tmp_path, pilot_project_id
+):
     service, project, _workspace = owner_context
+    pilot_enabled = pilot_project_id == project.id
     service.session.add(ProjectUser(project_id=project.id, open_id="ou-choice", role="owner"))
     service.session.commit()
     decision = service.create_project_decision(
@@ -221,6 +225,14 @@ async def test_next_owner_review_reads_saved_choice_context(owner_context, monke
         async def run_turn(self, prompt, *, output_schema=None):
             captured["payload"] = project_owner_module.json.loads(prompt.split("数据：\n", 1)[1])
             captured["preferences"] = self.tools["read_user_preferences"].handler({"limit": 10})
+            captured["has_evidence_tool"] = "read_owner_evidence" in self.tools
+            if captured["has_evidence_tool"]:
+                captured["choice_detail"] = self.tools["read_owner_evidence"].handler(
+                    {"source_ref": decision.id}
+                )
+                captured["history_choices"] = self.tools["read_user_authority_history"].handler(
+                    {"limit": 1}
+                )["human_choices"]
             return TurnResult(
                 thread_id="choice-owner-thread", turn_id="choice-owner-turn",
                 status="completed", events=(),
@@ -241,7 +253,11 @@ async def test_next_owner_review_reads_saved_choice_context(owner_context, monke
             return None
 
     monkeypatch.setattr(project_owner_module, "CodexAppServerThread", ChoiceOwnerThread)
-    result = await ProjectOwner(service, Settings(PROJECTS_DIR=tmp_path / "projects")).review_report(
+    settings = Settings(
+        PROJECTS_DIR=tmp_path / "projects",
+        PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=pilot_project_id,
+    )
+    result = await ProjectOwner(service, settings).review_report(
         project, title="手机阅读结果", content="手机布局已改善，阅读流程已通过。",
         user_request="手机阅读完成后让我选择下一步",
     )
@@ -252,11 +268,25 @@ async def test_next_owner_review_reads_saved_choice_context(owner_context, monke
     assert case["evidence_role"] == "historical_choice_example"
     assert case["user_choice"] == "改善手机布局"
     assert case["rejected_owner_decision"] == ""
-    assert case["context"]["source_report"]["content"] == "手机阅读还不够清楚"
-    assert case["context"]["human_context"][0]["text"] == "先让我选择下一步"
+    assert captured["has_evidence_tool"] == pilot_enabled
+    context = case["context"]
+    if pilot_enabled:
+        assert "source_report" not in context
+        assert "human_context" not in context
+        assert "rationale" not in context
+        assert "impact" not in context
+        assert captured["payload"]["authority"]["project_user_choices"][0]["context"] == context
+        assert captured["history_choices"][0]["context"] == context
+        context = captured["choice_detail"]["choice_context"]
+    assert context["source_report"]["content"] == "手机阅读还不够清楚"
+    assert context["human_context"][0]["text"] == "先让我选择下一步"
     assert [option["label"] for option in case["options"]] == ["改善手机布局", "增加动画"]
     assert case["responded_by"] == "ou-choice"
     assert captured["preferences"]["choices"][0]["context"] == case["context"]
+    snapshot = service.session.exec(
+        select(EventLog).where(EventLog.message == "Project Owner context snapshot")
+    ).one()
+    assert snapshot.meta["context"] == captured["payload"]
     assert service.get_project_policies(project.id) == []
 
 
@@ -387,6 +417,60 @@ async def test_owner_report_review_uses_full_execution_budget_not_180s_cap(
     # nearly every background review failure was exactly a ~180s timeout.
     assert deadlines
     assert all(deadline == 600 for deadline in deadlines)
+
+
+@pytest.mark.asyncio
+async def test_owner_review_accepts_prose_before_json_in_final_message(
+    owner_context, monkeypatch, tmp_path
+):
+    # Claude Code can conclude a turn with a Chinese summary and then the
+    # required owner JSON object in the same final message. The strict
+    # json.loads used to fail on the leading prose ("Expecting value: line 1
+    # column 1"), killing valid reviews. The same dict must be accepted.
+    service, project, _workspace = owner_context
+
+    class ProseThenJsonOwnerThread:
+        def __init__(self, **_kwargs):
+            self.active_model = "owner-model"
+
+        async def create_thread(self):
+            return "thread-owner-prose"
+
+        async def run_turn(self, _prompt, *, output_schema=None):
+            payload = {
+                **_submission(),
+                "outcome": "decide",
+                "decision": "保持当前结论",
+                "rationale": "本轮结果已经满足用户要求。",
+                "impact": "无需继续执行。",
+                "answers": [],
+                "continue_execution": False,
+            }
+            final_message = (
+                "已核验关键上下文：本轮可以收尾。\n\n"
+                + project_owner_module.json.dumps(payload)
+            )
+            return TurnResult(
+                thread_id="thread-owner-prose",
+                turn_id="turn-owner-prose",
+                status="completed",
+                final_message=final_message,
+                events=(),
+            )
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(
+        project_owner_module, "CodexAppServerThread", ProseThenJsonOwnerThread
+    )
+    result = await ProjectOwner(
+        service, Settings(PROJECTS_DIR=tmp_path / "projects")
+    ).review_report(
+        project, title="本轮结果", content="结果内容", user_request="完成结果"
+    )
+    assert result.outcome == "decide"
+    assert result.decision == "保持当前结论"
 
 
 @pytest.mark.asyncio
@@ -882,7 +966,8 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
     monkeypatch.setattr(project_owner_module.asyncio, "wait_for", record_deadline)
 
     class ApprovalOwnerThread:
-        def __init__(self, **_kwargs):
+        def __init__(self, **kwargs):
+            assert "read_owner_evidence" not in {tool.name for tool in kwargs["tools"]}
             assert all(runtime.closed for runtime in runtimes)
             self.attempt = len(runtimes) + 1
             self.closed = False
@@ -900,9 +985,12 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
                     await project_owner_module.asyncio.Event().wait()
                 if first_failure == "transport":
                     raise OSError("temporary connection reset")
-            payload = project_owner_module.json.loads(
-                prompt.split("数据：\n", 1)[1]
-            )
+            instruction, data = prompt.split("数据：\n", 1)
+            assert "answer_approval" in instruction
+            assert "原生拒绝并继续" in instruction
+            assert "wait_for" not in instruction
+            assert "advise" not in instruction
+            payload = project_owner_module.json.loads(data)
             captured.update(payload)
             source_ref = payload["authority"]["current_human_instructions"][0][
                 "source_ref"
@@ -942,7 +1030,10 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
         ],
         "sensitivity": "internal",
         "request_kind": "approval",
-        "reason": "审批说明。" * (reason_length // 5) + " 新增：/private/tmp/result.patch token=private-value",
+        "reason": (
+            "审批说明。" * (reason_length // 5)
+            + '\n新增：/private/tmp/result.patch\n["report  draft.tsv"] token=private-value'
+        ),
     }
 
     result = await ProjectOwner(
@@ -950,6 +1041,7 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
             PROJECTS_DIR=tmp_path / "projects",
             AGENT_TIMEOUT_SECONDS=600,
             PROJECT_LEAD_FAILOVER_PROVIDER="",
+            PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id,
         )
     ).decide(project, [question])
 
@@ -961,8 +1053,10 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
     assert len(owner_question["header"]) == 120
     assert "private-value" not in owner_question["approval_context"]
     if reason_length < 12_000:
-        assert "新增：/private/tmp/result.patch" in owner_question["approval_context"]
-        assert "[REDACTED]" in owner_question["approval_context"]
+        assert (
+            '\n新增：/private/tmp/result.patch\n["report  draft.tsv"] token=[REDACTED]'
+            in owner_question["approval_context"]
+        )
     else:
         assert owner_question["approval_context"].endswith("[审批上下文已截断，操作范围不完整]")
     assert captured["authority"]["current_human_instructions"][0]["text"] == (
@@ -971,6 +1065,49 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
     assert result.outcome == "decide"
     assert result.answers == {"approval_decision": "允许本次"}
     assert result.answer_source_refs["approval_decision"]
+
+
+@pytest.mark.parametrize("can_decline_and_continue", [True, False])
+def test_owner_only_uses_decline_and_continue_when_native_request_offers_it(
+    can_decline_and_continue,
+):
+    label = "拒绝并继续"
+    question = {
+        "question_id": "approval_decision",
+        "request_kind": "approval",
+        "options": [{"label": "允许本次"}, {"label": "拒绝并停止"}],
+    }
+    if can_decline_and_continue:
+        question["options"].append({"label": label})
+
+    def validate():
+        evidence = {"current_request": "修复服务并保留在途任务。"}
+        return ProjectOwner._validated_result(
+            _submission(
+                answers=[{
+                    "question_id": "approval_decision",
+                    "answer": label,
+                    "source_refs": ["current_request"],
+                    "evidence": "先拒绝终止进程的请求，让 Root 核实在途任务。",
+                }],
+            ),
+            [question],
+            context_refs=(),
+            model="test-model",
+            authority_evidence=evidence,
+            decision_authority_evidence=evidence,
+            require_answer_authority=True,
+        )
+
+    if not can_decline_and_continue:
+        with pytest.raises(OwnerOutputValidationError, match="原生 option label"):
+            validate()
+        return
+
+    result = validate()
+    assert result.outcome == "decide"
+    assert result.answers == {"approval_decision": label}
+    assert result.answer_source_refs == {"approval_decision": ("current_request",)}
 
 
 @pytest.mark.asyncio
@@ -1430,6 +1567,62 @@ def test_project_owner_question_answer_keeps_exact_authority_lineage():
     assert result.authority_refs == ("current_request",)
 
 
+def test_owner_question_answer_forgives_instruction_ref_hash_drift():
+    """A model quoting the same instruction slot with a stray trailing hash
+    is normalized onto the visible ref instead of being rejected."""
+
+    shown = "history_round_20261101_094110_3354512cebd25d6d:instruction:1"
+    quoted = "history_round_20261101_094110_3354512cebd25d6f:instruction:1"
+    result = ProjectOwner._validated_result(
+        _submission(
+            answers=[{
+                "question_id": "style",
+                "answer": "现代简洁",
+                "source_refs": [quoted],
+                "evidence": "用户指示要求沿用现代简洁风格",
+            }],
+            authority_refs=[quoted],
+        ),
+        [_question()],
+        context_refs=(),
+        model="test-model",
+        authority_evidence={shown: "指示一：继续保持现代简洁风格"},
+        decision_authority_evidence={shown: "指示一：继续保持现代简洁风格"},
+        require_answer_authority=True,
+    )
+
+    assert result.answer_source_refs == {"style": (shown,)}
+
+
+def test_owner_question_answer_still_rejects_hallucinated_instruction_ref():
+    """An instruction slot that never existed stays rejected."""
+
+    quoted = "history_round_20261101_094110_3354512cebd25d99:instruction:9"
+    with pytest.raises(OwnerOutputValidationError):
+        ProjectOwner._validated_result(
+            _submission(
+                answers=[{
+                    "question_id": "style",
+                    "answer": "现代简洁",
+                    "source_refs": [quoted],
+                    "evidence": "用户指示要求沿用现代简洁风格",
+                }],
+            ),
+            [_question()],
+            context_refs=(),
+            model="test-model",
+            authority_evidence={
+                "history_round_20261101_094110_3354512cebd25d6d:instruction:1":
+                "指示一：继续保持现代简洁风格"
+            },
+            decision_authority_evidence={
+                "history_round_20261101_094110_3354512cebd25d6d:instruction:1":
+                "指示一：继续保持现代简洁风格"
+            },
+            require_answer_authority=True,
+        )
+
+
 def test_project_owner_validation_accepts_report_decision_without_answers():
     result = ProjectOwner._validated_result(
         _submission(answers=[], continue_execution=True),
@@ -1454,6 +1647,118 @@ def test_project_owner_validation_preserves_human_turn_decision_without_followup
     assert result.outcome == "decide"
     assert result.answers == {}
     assert result.continue_execution is False
+
+
+def test_project_owner_validation_prefers_waiting_to_continuation():
+    result = ProjectOwner._validated_result(
+        _submission(
+            answers=[],
+            continue_execution=True,
+            wait_for="日常审阅出现需要追溯旧决定的事项",
+            followup_ref="decision-waiting",
+        ),
+        [],
+        context_refs=("visible-report",),
+        model="test-model",
+        waiting_followup_refs=frozenset({"decision-waiting"}),
+    )
+
+    assert result.wait_for == "日常审阅出现需要追溯旧决定的事项"
+    assert result.followup_ref == "decision-waiting"
+    assert result.continue_execution is False
+
+
+def test_project_owner_validation_rejects_unknown_followup_reference():
+    with pytest.raises(OwnerOutputValidationError, match="followup_ref"):
+        ProjectOwner._validated_result(
+            _submission(answers=[], followup_ref="decision-outside-review"),
+            [],
+            context_refs=("visible-report",),
+            model="test-model",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_waiting", [False, True])
+async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
+    owner_context, monkeypatch, tmp_path, has_waiting
+):
+    service, project, _workspace = owner_context
+    commitments = {}
+    statuses = ("active", "waiting") if has_waiting else ("active",)
+    for status in statuses:
+        commitments[status] = service.create_project_decision(
+            project.id,
+            request_item_id=None,
+            native_turn_id=None,
+            question="本轮汇报后的项目决定",
+            options=[],
+            decision="跟进项目进展",
+            rationale="沿用已授权的工作",
+            impact="完成当前目标",
+            reversible=True,
+            confidence="high",
+            answer_payload={},
+            context_refs=[],
+            actor_model="owner-model",
+            decision_type="governance",
+            execution_status=status,
+        ).id
+    waiting_ref = commitments.get("waiting", "")
+    prompts = []
+
+    class FollowupOwnerThread:
+        active_model = "owner-model"
+
+        def __init__(self, **_kwargs):
+            pass
+
+        async def create_thread(self):
+            return "thread-owner-followup"
+
+        async def run_turn(self, prompt, *, output_schema=None):
+            prompts.append(prompt)
+            field = output_schema["properties"]["followup_ref"]
+            assert field["enum"] == (["", waiting_ref] if has_waiting else [""])
+            # Also exercise MAC's fallback when a provider ignores the schema.
+            followup_ref = waiting_ref
+            if not has_waiting and len(prompts) == 1:
+                followup_ref = commitments["active"]
+            return TurnResult(
+                thread_id="thread-owner-followup",
+                turn_id="turn-owner-followup",
+                status="completed",
+                final_message=project_owner_module.json.dumps(
+                    _submission(answers=[], followup_ref=followup_ref)
+                ),
+                events=(),
+            )
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(project_owner_module, "CodexAppServerThread", FollowupOwnerThread)
+    result = await ProjectOwner(
+        service, Settings(PROJECTS_DIR=tmp_path / "projects")
+    ).review_report(
+        project,
+        title="本轮结果",
+        content="本轮结果已交付。",
+        user_request="核对本轮结果",
+        request_origin="project_owner",
+    )
+
+    evidence = result.context_snapshot["evidence"]
+    assert [item["source_ref"] for item in evidence["open_owner_followups"]] == (
+        [waiting_ref] if has_waiting else []
+    )
+    assert [item["source_ref"] for item in evidence["other_open_commitments"]] == [
+        commitments["active"]
+    ]
+    assert result.followup_ref == waiting_ref
+    assert len(prompts) == (1 if has_waiting else 2)
+    if not has_waiting:
+        assert "本轮没有可引用的等待事项，followup_ref 必须为空字符串" in prompts[1]
 
 
 def test_owner_output_does_not_duplicate_parent_decision_state():
@@ -1765,7 +2070,7 @@ def test_owner_prompt_keeps_scope_boundary_while_proactively_advising():
     assert "选择下一个新假设不属于普通实现细节" in (
         project_owner_module._OWNER_INSTRUCTIONS
     )
-    assert "用户没有逐字提到该步骤，本身不构成依据不足" in (
+    assert "若现有证据能确认某步骤及其工作目录属于该流程的日常操作" in (
         project_owner_module._OWNER_INSTRUCTIONS
     )
     assert "不得建立命令关键词白名单" in project_owner_module._OWNER_INSTRUCTIONS
@@ -2528,7 +2833,7 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
     assert "请只比较两个方案，不要开始实现" in captured["prompt"]
     assert str(workspace) not in captured["prompt"]
     assert captured["kwargs"]["cwd"] == _owner_runtime_dir(project.id)
-    assert captured["kwargs"]["thread_config"]["model"] == "gpt-6.1-sol"
+    assert captured["kwargs"]["thread_config"]["model"] == "gpt-6.2-sol"
     assert captured["kwargs"]["thread_config"]["model_reasoning_effort"] == "xhigh"
     assert captured["kwargs"]["thread_config"]["model_reasoning_summary"] == "none"
     assert captured["kwargs"]["thread_config"]["model_providers.mac_openai_https"][
@@ -2554,8 +2859,9 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pilot_enabled", [False, True])
 async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
-    owner_context, monkeypatch, tmp_path
+    owner_context, monkeypatch, tmp_path, pilot_enabled
 ):
     service, project, _workspace = owner_context
     store = RootSessionStore(service.session)
@@ -2590,6 +2896,21 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
             report_card={"color": "blue"},
         )
 
+    oldest = service.get_project_history_rounds(project.id)[0]
+    oldest.report_ref = None
+    service.session.add(oldest)
+    other_project = Project(
+        id="other-owner-project", name="另一项目", task_type="feature",
+        description="test", workspace_path=project.workspace_path,
+    )
+    service.session.add(other_project)
+    service.session.commit()
+    service.ensure_project_owner_review_job(
+        other_project.id, request_item_id="report:other-project",
+        native_turn_id="turn-other-project", title="另一项目汇报",
+        content="另一项目正文", user_request="另一项目指令",
+    )
+    oldest_ref = oldest.id
     captured = {}
 
     class HistoryOwnerThread:
@@ -2602,9 +2923,16 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
 
         async def run_turn(self, prompt, *, output_schema=None):
             captured["prompt"] = prompt
+            lookup = captured["tools"].get("read_owner_evidence")
+            if lookup:
+                captured["recent_detail"] = lookup.handler({"source_ref": "report:turn-7"})
+                captured["undisclosed"] = lookup.handler({"source_ref": oldest_ref})
+                captured["other_project"] = lookup.handler({"source_ref": "report:other-project"})
             captured["history_tool"] = captured["tools"][
                 "read_project_history"
             ].handler({"limit": 50})
+            if lookup:
+                captured["oldest_detail"] = lookup.handler({"source_ref": oldest_ref})
             captured["authority_tool"] = captured["tools"][
                 "read_user_authority_history"
             ].handler({"limit": 50})
@@ -2641,7 +2969,10 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
     )
 
     await ProjectOwner(
-        service, Settings(PROJECTS_DIR=tmp_path / "projects")
+        service, Settings(
+            PROJECTS_DIR=tmp_path / "projects",
+            PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id if pilot_enabled else "",
+        )
     ).review_report(
         project,
         title="第 8 轮汇报",
@@ -2694,6 +3025,22 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
     assert [
         row["sequence"] for row in captured["history_tool"]["rounds"]
     ] == [8, 7, 6, 5, 4, 3, 2, 1]
+    recent_report = evidence["recent_project_outcomes"][0]["result"]
+    history_reports = [row["report"] for row in captured["history_tool"]["rounds"]]
+    assert recent_report["title"] == "第 7 轮汇报"
+    assert history_reports[0]["content"] == "汇报结果 8"
+    if pilot_enabled:
+        assert "outcome_excerpt" not in recent_report
+        assert "content" not in history_reports[-1]
+        assert history_reports[-1]["source_ref"] == oldest_ref
+        assert "error" in captured["undisclosed"]
+        assert "error" in captured["other_project"]
+        assert captured["recent_detail"]["report"]["content"] == "汇报结果 7"
+        assert captured["oldest_detail"]["report"]["content"] == "汇报结果 1"
+    else:
+        assert "read_owner_evidence" not in captured["tools"]
+        assert recent_report["outcome_excerpt"] == "汇报结果 7"
+        assert history_reports[-1]["content"] == "汇报结果 1"
     assert [
         row["sequence"]
         for row in captured["authority_tool"]["human_instructions"]

@@ -7,10 +7,12 @@ from typing import Any
 from datetime import datetime
 
 import httpx
+from sqlmodel import select
 
 from mac_system.core.project_service import ProjectService
 from mac_system.core.project_files import rewrite_card_project_file_links
 from mac_system.core.wechat_notifications import queue_wechat_reminder
+from mac_system.models import NotificationOutbox, ProjectOwnerReview
 
 
 def is_retryable_delivery_error(exc: Exception) -> bool:
@@ -20,6 +22,20 @@ def is_retryable_delivery_error(exc: Exception) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code == 429 or exc.response.status_code >= 500
     return False
+
+
+def _is_card_schema_conflict(exc: httpx.HTTPStatusError) -> bool:
+    """Feishu rejects in-place updates that switch between card schema 1.0 and 2.0."""
+    if exc.response.status_code != 400:
+        return False
+    try:
+        body = exc.response.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    detail = f"{body.get('code', '')} {body.get('msg', '')}"
+    return "200830" in detail or "can not change schema" in detail
 
 
 async def deliver_card(
@@ -128,6 +144,14 @@ async def deliver_card(
                     )
                 break
             except httpx.HTTPStatusError as exc:
+                if update_message_id and _is_card_schema_conflict(exc):
+                    # An existing message keeps its original card schema; a V1/V2
+                    # switch cannot be PATCHed in place. Publish the latest state
+                    # at the newest timeline position instead of freezing the card.
+                    message_id = await bridge._send_interactive(
+                        recipient_id, card, receive_id_type=recipient_type
+                    )
+                    break
                 # Feishu occasionally returns a transient 400/429 while a
                 # sequence of cards is posted. These statuses acknowledge that
                 # the card was not accepted, so one bounded retry cannot create
@@ -212,6 +236,45 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
         view_state=payload.get("view_state"),
         resolved_by=payload.get("resolved_by"),
         resulting_state=payload.get("resulting_state"),
+    )
+
+
+def pending_maintenance_audits(service: ProjectService) -> list[NotificationOutbox]:
+    """Find delivered maintenance reports whose Owner audit was not yet saved."""
+    payload = NotificationOutbox.payload
+    request_key = payload["subject_id"].as_string()
+    has_review = select(ProjectOwnerReview.id).where(
+        ProjectOwnerReview.project_id == NotificationOutbox.project_id,
+        ProjectOwnerReview.request_item_id == request_key,
+    ).exists()
+    return list(service.session.exec(
+        select(NotificationOutbox)
+        .where(
+            NotificationOutbox.intent_type == "maintenance",
+            NotificationOutbox.status == "sent",
+            NotificationOutbox.provider_message_id != "",
+            NotificationOutbox.project_id.is_not(None),
+            payload["subject_type"].as_string() == "maintenance_report",
+            request_key != "",
+            ~has_review,
+        )
+        .order_by(NotificationOutbox.created_at)
+    ).all())
+
+
+def reconcile_maintenance_audit(service: ProjectService, notice: NotificationOutbox):
+    card = notice.payload["card"]
+    title = card["header"]["title"]["content"]
+    content = "\n\n".join(str(element.get("content") or "")
+                          for element in card["body"]["elements"]
+                          if element.get("tag") == "markdown")
+    return service.ensure_project_owner_review_job(
+        notice.project_id, request_item_id=notice.payload["subject_id"],
+        native_turn_id=None, request_origin="owner_audit", title=title,
+        content=content, user_request="", report_card={
+            "title": title, "content": content, "page": 1, "total": 1,
+            "message_id": notice.provider_message_id,
+        },
     )
 
 

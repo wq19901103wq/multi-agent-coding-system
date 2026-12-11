@@ -72,6 +72,21 @@ _HOST_RUNTIME_ENV_KEYS = {
 }
 
 
+def _codex_config_toml_value(value: Any) -> str:
+    """Encode JSON config values for Codex's TOML-valued ``-c`` flags."""
+
+    if isinstance(value, dict):
+        return "{ " + ", ".join(
+            f"{_codex_config_toml_value(key)} = {_codex_config_toml_value(item)}"
+            for key, item in value.items()
+        ) + " }"
+    if isinstance(value, list):
+        return "[" + ", ".join(_codex_config_toml_value(item) for item in value) + "]"
+    if value is None:
+        raise ValueError("Codex CLI config overrides cannot contain null")
+    return json.dumps(value, ensure_ascii=False, allow_nan=False).replace("\x7f", "\\u007f")
+
+
 def _isolated_project_process_env(source: Mapping[str, str]) -> dict[str, str]:
     """Keep service credentials/network config but drop its Python runtime.
 
@@ -689,8 +704,17 @@ class CodexAppServerThread(ProjectLeadRuntime):
             if source_auth.exists() and not target_auth.exists():
                 target_auth.symlink_to(source_auth)
             process_env["CODEX_HOME"] = str(self.codex_home)
+        # A turn uses the app-server's configured provider as well as the
+        # thread's provider. Keep both derived from the same config so a
+        # custom-provider thread cannot fall back to the process default.
+        config_args = [
+            arg
+            for key, value in self.thread_config.items()
+            for arg in ("-c", f"{key}={_codex_config_toml_value(value)}")
+        ]
         self._process = await asyncio.create_subprocess_exec(
             self.codex_bin,
+            *config_args,
             "app-server",
             "--stdio",
             stdin=asyncio.subprocess.PIPE,

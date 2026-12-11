@@ -23,6 +23,7 @@ import httpx
 import jsonschema
 
 from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
+from mac_system.agents.ds_models import model_default
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.root_runtime import (
     AgentEvent,
@@ -33,6 +34,7 @@ from mac_system.agents.root_runtime import (
     TurnResult,
     _turn_error_code,
 )
+from mac_system.agents.runtime import ClaudeCodeRuntime
 from mac_system.config import Settings
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.feishu.card import build_content_card
@@ -148,8 +150,13 @@ human_mainline 把最新真人原话独立放在最前，并同时给出解释�
 再用上下文解释“这个”“继续”“按刚才的来”，不能让 Root 汇报、旧 Owner 判断或历史细节替用户改写主线。
 current_human_instructions 优先决定本轮范围，但普通进度、瓶颈、解释或总结查询本身不是暂停或撤销授权。
 查询已经答复不等于此前已授权的工作已经完成。若真人历史明确授权的同一目标仍未完成、未被后续指令暂停
-或撤回，而且下一步不需要新授权，应使用 decide 且 continue_execution=true，要求 Root 继续完成该目标，
+或撤回，而且 Root 现在有不依赖新授权或未来事件的具体动作，应使用 decide 且 continue_execution=true，要求 Root 继续完成该目标，
 不能仅留下“下次建议”或要求用户重复授权。这个判断必须引用仍适用的真人来源，不从旧 Owner 决定继承授权。
+若已授权事项只能等未来的事件、样本或正常审阅，使用 decide 且 continue_execution=false，并用 wait_for
+写明可核对的等待条件，decision 写明要保留的事项。只有事项仍有效且目前无可执行动作时才填 wait_for。
+不要启动 Root 来等待、轮询或再次检查已有结果。日常审阅仅在出现相关新证据或真人指令时处理等待事项。
+若这次决定要更新、恢复、完成或取消 evidence.open_owner_followups 中的某个等待事项，
+用 followup_ref 指向该事项的 source_ref。列表为空或本轮不涉及其中事项时，followup_ref 必须为空字符串。
 只有查询、没有执行授权时，不得从查询推导执行许可；目标完成后也不得借查询另开方向。最新真人明确暂停、
 只答不做或缩小执行范围时必须遵守，后续普通查询不能恢复已暂停的工作或验收。下一步需要新授权时先询问，
 不能为保持推进而代替授权。历史不足以确认授权是否仍有效时，按需读取真人历史和已送达结果，不靠猜测续跑。
@@ -186,14 +193,23 @@ request_origin=project_owner 表示正在审阅 Owner 自己触发的续跑。�
 可直接代用户决定的范围：依据充分、低风险、可撤销、项目内且不改变目标的事项。
 只有缺少用户独有的外部事实、新账号/凭证/真实费用/外发或发布授权、不可逆动作、或显著个人/业务偏好无依据时，才交给用户。
 执行沙箱的命令、文件和权限审批不等于新业务授权；属于当前任务的低风险可撤销操作可代答，
-破坏性重置、强制推送、删除、公开发布、外发数据或扩大目录范围必须交给用户。
+破坏性重置、强制推送、删除、公开发布、外发数据或扩大已授权的目录范围需要用户对具体操作授权。
 
-answer_approval：用户对当前结果的授权，同时授权完成它所必需的普通项目内执行步骤；不要求用户逐条说出
-文件、命令或权限名称。先判断审批动作是否确实服务于 current_human_instructions：若属于当前任务、低风险、
-可撤销且不改变目标，直接代答，并用当前指令的 source_ref 作为依据；evidence 说明“用户要求的结果—本步骤”
-之间的关系。用户没有逐字提到该步骤，本身不构成依据不足。若存在范围明确的会话级选项且同类步骤会重复，
-可选择它来减少重复审批；否则选择足以继续的最小授权。只有无法确认属于当前任务，或涉及上述外部、敏感、
-破坏性及扩大范围边界时才 defer。不得建立命令关键词白名单。
+answer_approval 按以下顺序判断：
+1. 用户授权当前结果时，也授权为完成它所需的普通项目内执行步骤。审批动作若服务于 current_human_instructions，
+   低风险、可撤销且不改变目标，直接代答，引用当前指令的 source_ref 并说明这一步怎样支持用户要求的结果。
+   必要的只读状态核实也在这一范围。优先选足以继续的最小授权；同类步骤会重复且会话级选项范围明确时才用会话级。
+   用户已要求按既有流程执行时，若现有证据能确认某步骤及其工作目录属于该流程的日常操作，
+   可用该指令作为范围依据。结合完整审批内容逐项判断操作效果，只有整项申请都在授权范围内才批准；
+   与日常步骤绑在一起的共用代码、配置或验证规则改动仍需核对各自的授权。一次性允许只适用于当时的操作。
+   相似历史选择或推断偏好不构成持续授权。只有真人已明确授权保存覆盖完整参数前缀的持久规则时，才能选择
+   「允许规则」；同一前缀可以跨会话匹配带额外参数的命令。不得建立命令关键词白名单。
+2. 当前申请还不能批准，但 Root 能先核实依赖、缩小申请范围或用已有权限继续完成任务的，若给定选项中有
+   拒绝本次申请且当前轮可继续的选项（例如「拒绝并继续」，额外权限卡上为「拒绝」），用 decide 选它。
+   引用当前任务的 source_ref 作为继续处理的依据，在 evidence 中说明 Root 可先核实什么或如何缩小范围。
+   这不会授权当前申请。只选择实际给出的继续选项，不能用停止当前轮或持久拒绝来代替。
+3. 若继续交付确实需要用户提供独有事实或作出新的授权决定，使用 defer，让原卡继续等待。操作范围不明、
+   已有授权失效或触及敏感与破坏性边界时不得代为批准；先按第 2 步判断能否继续处理。
 若原生审批带有 technical_continuation_context，它只用于判断普通技术步骤是否服务于当前工作，不能证明用户
 表达过某项业务偏好。answer_approval 可以把其中的 source_ref 用作范围依据；answer_questions 不得用它
 回答目标含义、对象身份、方法口径或业务取舍。
@@ -227,8 +243,8 @@ high confidence 绕过。
 或新条件时不得反复生成同一个业务决定。
 
 review_report：
-- decide：依据用户原则和做事风格作出可代用户的项目决定；需 Root 继续时
-  continue_execution=true，不需要执行时为 false。决定继续已授权工作的同时，若存在与项目
+- decide：依据用户原则和做事风格作出可代用户的项目决定；Root 现在有具体动作时
+  continue_execution=true，否则为 false。wait_for 与 followup_ref 不适用时填写空字符串。决定继续已授权工作的同时，若存在与项目
   目标直接相关、尚未由用户选定的真实下一步方向，在同一结果里用 user_options 列出推荐和备选；
   这不改变继续执行本身，选项被用户选择前不启动新方向，没有这种方向时留空。
 - advise：暂不适合直接替用户推进时给出的具体、有用意见。必须在 user_options 中至少
@@ -239,7 +255,7 @@ review_report：
   用户能直接回答的问题，并在 user_options 中提供实际存在的互斥选项；有推荐时放第一。
   不得把低把握建议作为一段不可操作的文字丢给用户。
 advise 用于尚未解决的真实取舍，也用于已授权工作完成后、与项目目标直接相关但尚未获用户选定的下一步方向。
-已授权工作仍需继续时优先用 decide 且 continue_execution=true 并在同一结果里携带 user_options，
+已授权工作有可立即执行的下一步时优先用 decide 且 continue_execution=true 并在同一结果里携带 user_options，
 而不是用 advise 停住推进。存在多个真实方向时，主动把推荐和备选做成可选择的 user_options，而不是
 用文字罗列；推荐项放第一，说明各项结果和取舍。保持现状确实可行时可作为 record_only 选项。
 提出选项不授权执行；用户选择 execute 才推进新方向，record_only 只记录选择、不启动工作。
@@ -263,7 +279,7 @@ preference_observations 有两种来源：
 request_origin 只有 human 表示新用户授权；project_owner 和 system_recovery 不是新授权。
 
 旧 Owner 决定不具备继承权威。是否继续只由本次基于 human_mainline 和用户原则作出的 outcome 与
-continue_execution 表达，不要另造父决定/子决定状态。
+continue_execution 表达。followup_ref 只关联当前决定涉及的等待事项，不提供执行授权。
 
 最终必须且只能返回符合 output schema 的 JSON 对象，不调用 request_user_input。
 """.strip()
@@ -289,6 +305,8 @@ class ProjectOwnerResult:
     preference_observations: tuple[dict[str, str], ...] = ()
     project_policy_observations: tuple[dict[str, Any], ...] = ()
     context_snapshot: dict[str, Any] = field(default_factory=dict)
+    wait_for: str = ""
+    followup_ref: str = ""
 
 
 class OwnerOutputValidationError(RuntimeError):
@@ -372,7 +390,7 @@ def _build_codex_owner_runtime(
         ephemeral=True,
         environments=[],
         thread_config={
-            "model": "gpt-6.1-sol",
+            "model": model_default("codex"),
             "model_provider": "mac_openai_https",
             "model_reasoning_effort": "xhigh",
             "model_reasoning_summary": "none",
@@ -467,7 +485,9 @@ def default_project_owner_runtime_registry() -> ProjectOwnerRuntimeRegistry:
     })
 
 
-def _owner_output_schema(*, report_review: bool) -> dict[str, Any]:
+def _owner_output_schema(
+    *, report_review: bool, waiting_followup_refs: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     """Return the native per-turn structured-output contract for Owner."""
 
     properties: dict[str, Any] = {
@@ -516,6 +536,16 @@ def _owner_output_schema(*, report_review: bool) -> dict[str, Any]:
                     "items": {"type": "string", "maxLength": 800},
                 },
                 "continue_execution": {"type": "boolean"},
+                "wait_for": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "已授权事项当前只能等待的具体条件，否则为空字符串",
+                },
+                "followup_ref": {
+                    "type": "string",
+                    "enum": ["", *sorted(waiting_followup_refs)],
+                    "description": "本决定处理的现有等待事项 source_ref，否则为空字符串",
+                },
                 "user_options": {
                     "type": "array",
                     "items": {
@@ -845,6 +875,9 @@ def public_project_context(
 
 _OWNER_RECENT_ROUNDS = 5
 
+_OWNER_DEFERRED_CHOICE_CONTEXT_KEYS = {
+    "rationale", "impact", "source_report", "human_context", "context_refs", "source_request"
+}
 
 _OWNER_VISIBLE_REF_KEYS = {
     "source_ref",
@@ -881,6 +914,39 @@ def _visible_refs_from_snapshot(snapshot: Any) -> set[str]:
         elif isinstance(node, list):
             stack.extend(node)
     return refs
+
+
+def _canonical_instruction_ref(ref: str, visible_refs: set[str]) -> str:
+    """Normalize a model-quoted ``:instruction:`` ref onto the visible copy.
+
+    Owner models sometimes copy a history instruction ref with a transient
+    trailing hash (``..._f6f:instruction:1`` vs the shown ``..._f6d:instruction:1``).
+    The quoted round, slot and kind still identify the same human words that
+    were literally in the prompt, so exact-hash rejection only stalls reviews.
+    Only the ``:instruction:`` kind is forgiven; all other ref kinds stay
+    exact-match so hallucinated references remain rejectable.
+    """
+
+    if ref in visible_refs:
+        return ref
+    head, sep, tail = ref.rpartition(":instruction:")
+    if not sep or not head or not tail:
+        return ref
+    head_head, head_sep, head_tail = head.rpartition("_")
+    if not head_sep or len(head_tail) < 8:
+        return ref
+    for visible in visible_refs:
+        visible_head, visible_sep, visible_tail = visible.rpartition(":instruction:")
+        if (
+            not visible_sep
+            or visible_tail != tail
+            or not visible_head
+        ):
+            continue
+        visible_head_head, _, visible_head_tail = visible_head.rpartition("_")
+        if visible_head_head == head_head and len(visible_head_tail) >= 8:
+            return visible
+    return ref
 
 
 def _project_history_round_payload(
@@ -922,19 +988,6 @@ def _project_history_round_payload(
             if reply_to:
                 instruction["reply_to"] = reply_to
         instructions.append(instruction)
-    report = None
-    if row.report_status != "pending" or row.report_content or row.report_title:
-        report = {
-            "title": _compact(row.report_title, 300),
-            "content": _compact(row.report_content, report_limit),
-            "status": row.report_status,
-            "time": (
-                row.completed_at.isoformat(timespec="seconds")
-                if row.completed_at
-                else None
-            ),
-            "source_ref": row.report_ref,
-        }
     return {
         "round_ref": row.id,
         "turn_ref": row.native_turn_id,
@@ -942,8 +995,26 @@ def _project_history_round_payload(
         "started_at": row.started_at.isoformat(timespec="seconds"),
         "request_origin": row.request_origin,
         "user_instructions": instructions,
-        "report": report,
+        "report": _project_history_report_payload(row, content_limit=report_limit),
         "parent_decision_id": row.parent_decision_id,
+    }
+
+
+def _project_history_report_payload(
+    row: ProjectHistoryRound, *, content_limit: int
+) -> dict[str, Any] | None:
+    if row.report_status == "pending" and not (row.report_content or row.report_title):
+        return None
+    return {
+        "title": _compact(row.report_title, 300),
+        "content": _compact(row.report_content, content_limit),
+        "status": row.report_status,
+        "time": (
+            row.completed_at.isoformat(timespec="seconds")
+            if row.completed_at
+            else None
+        ),
+        "source_ref": row.report_ref,
     }
 
 
@@ -1190,6 +1261,41 @@ class ProjectOwner:
         prior_context_refs: tuple[str, ...] = (),
     ) -> ProjectOwnerResult:
         owner_open_id = self.service.get_project_owner_open_id(project.id)
+        compact_context = (
+            report_review is not None
+            and self.settings.project_owner_compact_context_project_id == project.id
+        )
+        choice_context_by_ref: dict[str, dict[str, Any]] = {}
+        report_by_ref: dict[str, ProjectHistoryRound] = {}
+        read_evidence_refs: set[str] = set()
+
+        def compact_choice(row: dict[str, Any]) -> dict[str, Any]:
+            context = row.get("context")
+            source_ref = row.get("source_ref")
+            if not isinstance(context, dict) or not source_ref:
+                return row
+            choice_context_by_ref.setdefault(source_ref, context)
+            summary = {
+                key: value for key, value in context.items()
+                if key not in _OWNER_DEFERRED_CHOICE_CONTEXT_KEYS
+            }
+            return {**row, "context": summary}
+
+        def compact_report(
+            row: ProjectHistoryRound, report: dict[str, Any] | None
+        ) -> dict[str, Any] | None:
+            if report is None:
+                return None
+            summary = {
+                key: report[key] for key in ("title", "status", "time", "source_ref")
+            }
+            if row.report_status in {"completed", "delivered", "failed"}:
+                source_ref = row.report_ref or row.id
+                report_by_ref.setdefault(source_ref, row)
+                summary["source_ref"] = source_ref
+                summary["technical_detail_access"] = "需要时按 source_ref 调用 read_owner_evidence"
+            return summary
+
         all_history = self.service.get_project_history_rounds(project.id)
         current_history = None
         if report_review is not None:
@@ -1632,6 +1738,10 @@ class ProjectOwner:
                 "decision_type": item.decision_type,
                 "user_choice": _compact(item.user_override, 500),
                 "execution_status": item.execution_status,
+                **(
+                    {"wait_for": _compact((item.answer_payload or {}).get("wait_for"), 500)}
+                    if item.execution_status == "waiting" else {}
+                ),
                 "acceptance_criteria": [
                     _compact(value, 300) for value in item.acceptance_criteria[:8]
                 ],
@@ -1649,6 +1759,10 @@ class ProjectOwner:
                 project.id, limit=10
             )
         ]
+        waiting_followups = [
+            item for item in open_commitments if item["execution_status"] == "waiting"
+        ]
+        waiting_followup_refs = frozenset(item["source_ref"] for item in waiting_followups)
         all_user_decision_cases = (
             self.service.get_user_decision_cases(
                 owner_open_id,
@@ -1715,9 +1829,8 @@ class ProjectOwner:
             if question.get("request_kind") == "approval":
                 # The short header is only a title. Approval scope (paths,
                 # operations, requested permissions) must survive separately.
-                context = _compact(
-                    f"{question.get('question') or ''}\n{question.get('reason') or ''}",
-                    12_001,
+                context = redact_text(
+                    f"{question.get('question') or ''}\n{question.get('reason') or ''}"
                 )
                 owner_questions[-1]["approval_context"] = (
                     context if len(context) <= 12_000 else
@@ -1817,15 +1930,21 @@ class ProjectOwner:
                     newest_first=True,
                 )
             )
+            rounds = []
+            for row in rows:
+                defer_report = compact_context and (
+                    current_history is None or row.sequence < current_history.sequence
+                )
+                payload = _project_history_round_payload(
+                    row,
+                    instruction_limit=12_000,
+                    report_limit=0 if defer_report else 20_000,
+                )
+                if defer_report:
+                    payload["report"] = compact_report(row, payload["report"])
+                rounds.append(payload)
             return {
-                "rounds": [
-                    _project_history_round_payload(
-                        row,
-                        instruction_limit=12_000,
-                        report_limit=20_000,
-                    )
-                    for row in rows
-                ],
+                "rounds": rounds,
                 "next_before_sequence": next_before if has_more else None,
                 "has_more": has_more,
             }
@@ -1874,7 +1993,10 @@ class ProjectOwner:
             )
             return {
                 "human_instructions": authority_rows,
-                "human_choices": project_user_choices,
+                "human_choices": (
+                    [compact_choice(row) for row in project_user_choices]
+                    if compact_context else project_user_choices
+                ),
                 "next_before_sequence": next_before if has_more else None,
                 "has_more": has_more,
             }
@@ -1896,15 +2018,39 @@ class ProjectOwner:
                 ]
             if memory_ref:
                 policies = [item for item in policies if item.id == memory_ref]
+            choices = self.service.get_user_decision_cases(
+                owner_open_id,
+                project_id=project.id,
+                limit=max(1, min(requested, 50)),
+                before=self.evidence_before,
+            )
             return {
-                "choices": self.service.get_user_decision_cases(
-                    owner_open_id,
-                    project_id=project.id,
-                    limit=max(1, min(requested, 50)),
-                    before=self.evidence_before,
+                "choices": (
+                    [compact_choice(row) for row in choices]
+                    if compact_context else choices
                 ),
                 "policies": [owner_memory_payload(item) for item in policies],
             }
+
+        def read_owner_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
+            source_ref = arguments.get("source_ref")
+            if isinstance(source_ref, str):
+                if source_ref in choice_context_by_ref:
+                    read_evidence_refs.add(source_ref)
+                    return {
+                        "source_ref": source_ref,
+                        "choice_context": choice_context_by_ref[source_ref],
+                    }
+                if source_ref in report_by_ref:
+                    read_evidence_refs.add(source_ref)
+                    report = _project_history_report_payload(
+                        report_by_ref[source_ref], content_limit=20_000
+                    )
+                    return {
+                        "source_ref": source_ref,
+                        "report": {**report, "source_ref": source_ref} if report else None,
+                    }
+            return {"error": "只能读取本次审阅已显示的旧选择或旧报告引用"}
 
         def search_user_history(arguments: dict[str, Any]) -> dict[str, Any]:
             """Search original cross-project human input and submitted links."""
@@ -2027,6 +2173,11 @@ class ProjectOwner:
             DynamicTool(
                 name="read_project_history",
                 description=(
+                    (
+                        "分页读取当前项目历史中的用户指令和汇报索引；"
+                        "可按旧报告的 source_ref 调用 read_owner_evidence 读取正文。"
+                    )
+                    if compact_context else
                     "分页读取当前项目的完整管理历史，只含每轮用户指令、目标快照和最终汇报；"
                     "不含推理、工具输出、diff 或 Agent 对话。"
                 ),
@@ -2104,6 +2255,24 @@ class ProjectOwner:
                 handler=read_user_link,
             ),
         ]
+        if compact_context:
+            tools.append(
+                DynamicTool(
+                    name="read_owner_evidence",
+                    description=(
+                        "用本次审阅已显示的 source_ref 逐条读取旧选择的公开背景或旧报告正文。"
+                        "当当前指令有指代、历史选择是否适用不明确或报告标题不足以判断时，"
+                        "先核对对应的引用。"
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["source_ref"],
+                        "properties": {"source_ref": {"type": "string", "maxLength": 200}},
+                    },
+                    handler=read_owner_evidence,
+                )
+            )
 
         # Keep the Codex working directory outside the project tree. Codex
         # discovers AGENTS.md files through cwd ancestors; placing this runtime
@@ -2309,7 +2478,11 @@ class ProjectOwner:
                         older_history
                     ),
                     "recent_owner_decisions": recent_decisions[:3],
-                    "open_owner_followups": open_commitments[:10],
+                    "open_owner_followups": waiting_followups,
+                    "other_open_commitments": [
+                        item for item in open_commitments
+                        if item["source_ref"] not in waiting_followup_refs
+                    ],
                     "decisions_already_shown_this_turn": list(
                         prior_turn_decisions or []
                     ),
@@ -2327,6 +2500,18 @@ class ProjectOwner:
                 if key not in {"human_mainline", "authority"}
             },
         }
+        if compact_context:
+            authority = prompt_payload["authority"]
+            for key in ("project_user_choices", "relevant_user_decision_cases"):
+                authority[key] = [compact_choice(row) for row in authority[key]]
+            evidence = prompt_payload["evidence"]
+            for row, outcome in zip(recent_history, evidence["recent_project_outcomes"]):
+                outcome["result"] = compact_report(row, outcome["result"])
+            evidence["historical_detail_access"] = (
+                "旧选择背景和旧报告正文可按已显示的 source_ref 调用 read_owner_evidence 逐条查阅。"
+            )
+        initial_choice_contexts = dict(choice_context_by_ref)
+        initial_reports = dict(report_by_ref)
         # Keep one durable copy of the public context actually shown to this
         # isolated Owner.  This is an audit/learning record, not another state
         # machine: later analysis can compare the same visible situation with
@@ -2361,9 +2546,34 @@ class ProjectOwner:
             600,
             max(30, self.settings.agent_timeout_seconds),
         )
-        output_schema = _owner_output_schema(report_review=report_review is not None)
+        output_schema = _owner_output_schema(
+            report_review=report_review is not None,
+            waiting_followup_refs=waiting_followup_refs,
+        )
+        if report_review is not None:
+            turn_instruction = (
+                "请作为用户的项目代理主动推动：先理解 human_mainline，再结合项目规则、历史和用户做事风格，"
+                "把 Root 汇报与旧 Owner 判断仅作为证据。已授权事项有当前可执行动作时才给 Root 继续指令；"
+                "只能等新情况时填写 wait_for，由日常审阅跟进；"
+                "未选定的下一步方向使用 advise，带着推荐和真实备选交给用户，选择前不执行；"
+                "每轮至少给出一条具体意见。明确暂停、只答不做或没有真实取舍时，"
+                "使用 decide 且 continue_execution=false。"
+            )
+        elif is_native_approval:
+            turn_instruction = (
+                "请按 answer_approval 处理本次原生审批。已授权的普通步骤代答。"
+                "本次申请不能批准但 Root 可以先核实或用已有权限继续时，选择原生拒绝并继续选项。"
+                "缺少继续选项或确实需要用户决定时才使用 defer。"
+            )
+        else:
+            turn_instruction = "请按 answer_questions 代答有真人依据的原生问题，其余使用 defer。"
         for attempt in range(max_attempts):
             while True:
+                choice_context_by_ref.clear()
+                choice_context_by_ref.update(initial_choice_contexts)
+                report_by_ref.clear()
+                report_by_ref.update(initial_reports)
+                read_evidence_refs.clear()
                 runtime = None
                 turn_result: TurnResult | None = None
                 transport_error = None
@@ -2371,11 +2581,7 @@ class ProjectOwner:
                 async def run_attempt():
                     await runtime.create_thread()
                     return await runtime.run_turn(
-                        "请作为用户的项目代理主动推动：先理解 human_mainline，再结合项目规则、历史和用户做事风格，"
-                        "把 Root 汇报与旧 Owner 判断仅作为证据。已授权且未完成就给 Root 清晰的继续指令；"
-                        "未选定的下一步方向使用 advise，带着推荐和真实备选交给用户，选择前不执行；"
-                        "每轮至少给出一条具体意见。明确暂停、只答不做或没有真实取舍时，"
-                        "使用 decide 且 continue_execution=false。"
+                        turn_instruction
                         + validation_feedback
                         + "数据：\n"
                         + prompt,
@@ -2463,9 +2669,11 @@ class ProjectOwner:
                     )
                 continue
             try:
-                decoded = json.loads(turn_result.final_message)
+                decoded = ClaudeCodeRuntime._parse_json_output(
+                    ClaudeCodeRuntime, turn_result.final_message
+                )
                 if not isinstance(decoded, dict):
-                    raise ValueError("结构化结果必须是对象")
+                    raise ValueError("最终消息中未找到 JSON 对象")
                 if provider == "kimi_code":
                     try:
                         jsonschema.validate(decoded, output_schema)
@@ -2486,7 +2694,9 @@ class ProjectOwner:
                 return self._validated_result(
                     translated,
                     questions,
-                    context_refs=context_refs,
+                    context_refs=tuple(dict.fromkeys(
+                        [*context_refs, *sorted(read_evidence_refs)]
+                    )),
                     model=runtime.active_model,
                     usage=latest_usage,
                     duration_seconds=monotonic() - started_monotonic,
@@ -2501,6 +2711,7 @@ class ProjectOwner:
                     has_parent_decision=bool(
                         (report_review or {}).get("parent_decision")
                     ),
+                    waiting_followup_refs=waiting_followup_refs,
                     authority_evidence=authority_evidence,
                     authority_contexts=authority_contexts,
                     decision_authority_evidence=decision_authority_evidence,
@@ -2551,6 +2762,7 @@ class ProjectOwner:
         user_request: str = "",
         request_origin: str = "human",
         has_parent_decision: bool = False,
+        waiting_followup_refs: frozenset[str] = frozenset(),
         authority_evidence: dict[str, str] | None = None,
         authority_contexts: dict[str, dict[str, Any]] | None = None,
         decision_authority_evidence: dict[str, str] | None = None,
@@ -2589,9 +2801,21 @@ class ProjectOwner:
         decision_text = _compact(submitted.get("decision"), 500)
         rationale = _compact(submitted.get("rationale"), 1_000)
         impact = _compact(submitted.get("impact"), 1_000)
+        wait_for = ""
+        followup_ref = ""
+        if is_report_review and outcome == "decide":
+            wait_for = _compact(submitted.get("wait_for"), 500)
+            followup_ref = _compact(submitted.get("followup_ref"), 200)
+            if followup_ref and followup_ref not in waiting_followup_refs:
+                errors.append(
+                    "followup_ref 只能填写本轮 open_owner_followups 中的 source_ref 或空字符串"
+                    if waiting_followup_refs
+                    else "本轮没有可引用的等待事项，followup_ref 必须为空字符串"
+                )
         continue_execution = bool(
             is_report_review
             and outcome == "decide"
+            and not wait_for
             and submitted.get("continue_execution")
         )
 
@@ -2689,8 +2913,12 @@ class ProjectOwner:
         visible_refs.update(context_refs)
         if context_snapshot:
             visible_refs.update(_visible_refs_from_snapshot(context_snapshot))
+        canonical_authority_refs = tuple(
+            _canonical_instruction_ref(ref, visible_refs)
+            for ref in submitted_authority_refs
+        )
         invalid_authority_refs = [
-            ref for ref in submitted_authority_refs if ref not in visible_refs
+            ref for ref in canonical_authority_refs if ref not in visible_refs
         ]
         if invalid_authority_refs:
             errors.append(
@@ -2705,6 +2933,10 @@ class ProjectOwner:
                     raw_source_refs = []
                 source_refs = tuple(
                     dict.fromkeys(_compact(value, 800) for value in raw_source_refs)
+                )
+                source_refs = tuple(
+                    _canonical_instruction_ref(ref, visible_refs)
+                    for ref in source_refs
                 )
                 evidence = " ".join(_compact(item.get("evidence"), 500).split())
                 if not source_refs or not evidence:
@@ -2970,6 +3202,8 @@ class ProjectOwner:
             context_snapshot=dict(context_snapshot or {}),
             model=model,
             continue_execution=continue_execution,
+            wait_for=wait_for,
+            followup_ref=followup_ref,
             usage=canonical_usage(usage),
             duration_seconds=duration_seconds,
             preference_observations=tuple(preference_observations),

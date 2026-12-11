@@ -14,6 +14,7 @@ from mac_system.core.root_sessions import (
     recover_interrupted_native_turns,
 )
 from mac_system.models import (
+    ASYNC_USER_INPUT_STAGE,
     AgentSession,
     Approval,
     RootAgentSession,
@@ -218,6 +219,28 @@ def test_service_restart_recovers_interrupted_native_turn(session):
     assert store.ensure("proj-1").restart_recovery_pending is False
 
 
+def test_restart_preserves_async_question_only_for_same_thread(session):
+    store = RootSessionStore(session)
+    store.set_native_thread("proj-1", "thread-1")
+    active = QuestionInteraction(
+        id="active-async", project_id="proj-1", batch_key="thread-1",
+        agent="root_agent", stage=ASYNC_USER_INPUT_STAGE,
+        status="resolving", resolution_source="user:ou-user",
+    )
+    stale = QuestionInteraction(
+        id="stale-async", project_id="proj-1", batch_key="old-thread",
+        agent="root_agent", stage=ASYNC_USER_INPUT_STAGE, status="pending",
+    )
+    session.add_all([active, stale])
+    session.commit()
+
+    recover_interrupted_native_turns(session)
+
+    assert active.status == "pending"
+    assert active.resolution_source is None
+    assert stale.status == "expired"
+
+
 def test_system_recovery_reuses_the_same_project_history_round(session):
     store = RootSessionStore(session)
     store.set_native_thread("proj-1", "thread-1")
@@ -303,6 +326,56 @@ def test_restart_does_not_replay_idle_pending_round_without_failure(session):
     store.set_turn("proj-1", turn_id=None, status="idle")
 
     assert recover_interrupted_native_turns(session) == []
+    assert store.get_restart_recovery("proj-1") is None
+
+
+def test_shutdown_marks_running_turn_with_open_pending_round(session):
+    store = RootSessionStore(session)
+    store.set_native_thread("proj-1", "thread-1")
+    root = store.begin_turn("proj-1", user_request="继续完成当前任务")
+    history_round_id = root.active_history_round_id
+    store.set_turn("proj-1", turn_id="turn-1", status="running")
+
+    assert store.mark_shutdown_interrupted_for_recovery("proj-1", history_round_id)
+    assert store.get_restart_recovery("proj-1") == (
+        "thread-1", "继续完成当前任务", "human", None
+    )
+
+
+def test_shutdown_marks_idle_turn_with_open_pending_round_and_restart_recovers_it(
+    session,
+):
+    """Reproduce the 22:08 shutdown: interrupt confirmed, host task cancelled
+    before the terminal write, so the row is idle with the round still open
+    and no error -- restart must still recover it."""
+
+    store = RootSessionStore(session)
+    store.set_native_thread("proj-1", "thread-1")
+    root = store.begin_turn("proj-1", user_request="继续完成当前任务")
+    history_round_id = root.active_history_round_id
+    store.set_turn("proj-1", turn_id="turn-1", status="running")
+    store.set_turn("proj-1", turn_id=None, status="idle")
+
+    assert store.mark_shutdown_interrupted_for_recovery("proj-1", history_round_id)
+    assert recover_interrupted_native_turns(session) == ["proj-1"]
+    assert store.get_restart_recovery("proj-1") == (
+        "thread-1", "继续完成当前任务", "human", None
+    )
+    store.begin_turn(
+        "proj-1", user_request="继续完成当前任务", request_origin="system_recovery"
+    )
+    assert store.ensure("proj-1").restart_recovery_pending is False
+    assert session.get(ProjectHistoryRound, history_round_id).report_status == "pending"
+
+
+def test_shutdown_does_not_mark_owner_reviewing_turn_with_open_round(session):
+    store = RootSessionStore(session)
+    store.set_native_thread("proj-1", "thread-1")
+    root = store.begin_turn("proj-1", user_request="等待所有者审阅")
+    history_round_id = root.active_history_round_id
+    store.set_turn("proj-1", turn_id="turn-1", status="owner_reviewing")
+
+    assert not store.mark_shutdown_interrupted_for_recovery("proj-1", history_round_id)
     assert store.get_restart_recovery("proj-1") is None
 
 
@@ -600,3 +673,50 @@ def test_native_event_retention_scopes_cleanup_to_one_project(session):
         "verbose_events": 1,
         "token_snapshots": 1,
     }
+
+
+def test_queued_request_survives_without_turn(session):
+    store = RootSessionStore(session)
+
+    assert store.pend_queued_request("proj-1", "继续量子计算任务") is True
+
+    root = store.ensure("proj-1")
+    project = session.get(Project, "proj-1")
+    assert root.last_user_request == "继续量子计算任务"
+    assert root.last_request_origin == "human"
+    assert project.context.get("queued_user_request_ts")
+
+
+def test_pend_queued_request_refuses_running_turn(session):
+    store = RootSessionStore(session)
+    store.set_turn("proj-1", turn_id="turn-1", status="running")
+
+    assert store.pend_queued_request("proj-1", "运行中投递") is False
+    root = store.ensure("proj-1")
+    assert root.last_user_request is None
+    assert "queued_user_request_ts" not in (
+        session.get(Project, "proj-1").context or {}
+    )
+
+
+def test_owner_audit_does_not_overwrite_last_user_request(session):
+    store = RootSessionStore(session)
+    store.begin_turn("proj-1", user_request="原用户请求", request_origin="human")
+    store.set_turn("proj-1", turn_id=None, status="idle")
+
+    store.begin_turn("proj-1", user_request="需求提炼指令", request_origin="owner_audit")
+
+    root = store.ensure("proj-1")
+    assert root.last_user_request == "原用户请求"
+    assert root.last_request_origin == "owner_audit"
+
+
+def test_begin_turn_clears_queued_timestamp(session):
+    store = RootSessionStore(session)
+    store.pend_queued_request("proj-1", "继续任务")
+    assert session.get(Project, "proj-1").context.get("queued_user_request_ts")
+
+    store.begin_turn("proj-1", user_request="继续任务")
+
+    assert session.get(Project, "proj-1").context.get("queued_user_request_ts") is None
+    assert store.ensure("proj-1").last_user_request == "继续任务"

@@ -168,13 +168,14 @@ class DshACPThread(ProjectLeadRuntime):
     provider_id = "dsh"
     display_name = "DeepSeek Harness"
 
-    def __init__(self, *, dsh_bin, cwd, tools, dsh_home=None, env=None,
+    def __init__(self, *, dsh_bin, cwd, tools, dsh_home=None, env=None, model=None,
                  event_handler=None, server_request_handler=None,
                  request_timeout_seconds=60, silence_timeout_seconds=300):
         self.dsh_bin = str(dsh_bin)
         self.cwd = Path(cwd).resolve()
         self.dsh_home = Path(dsh_home).expanduser().resolve() if dsh_home else None
         self.env = dict(env or {})
+        self.model = model
         self.thread_id = self.active_turn_id = self.active_model = None
         self.request_timeout_seconds = request_timeout_seconds
         self.silence_timeout_seconds = silence_timeout_seconds
@@ -223,8 +224,20 @@ class DshACPThread(ProjectLeadRuntime):
             # DSH discovers startup .env here; workspace .env may contain values
             # forbidden at bootstrap. ACP sessions still use the actual project cwd.
             self._launch_dir = tempfile.TemporaryDirectory(prefix="mac-dsh-")
+            args = [dsh_bin, "--profile", "acp"]
+            if self.model:
+                # Native profile overlays select the wire model and endpoint.
+                # They contain no credentials and never edit the user's profile.
+                patch = Path(self._launch_dir.name) / "model.patch.json"
+                patch.write_text(json.dumps([
+                    {"id": "acp", "config": {"provider": "deepseek-official", "model": self.model}},
+                    {"id": "llm-deepseek", "config": {
+                        "baseURL": self.env["DEEPSEEK_BASE_URL"], "apiKeyEnv": "DEEPSEEK_API_KEY",
+                    }},
+                ]), encoding="utf-8")
+                args.extend(["--patch", str(patch)])
             self._process = await asyncio.create_subprocess_exec(
-                dsh_bin, "--profile", "acp", cwd=self._launch_dir.name, env=env,
+                *args, cwd=self._launch_dir.name, env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=16 * 1024 * 1024,
             )
