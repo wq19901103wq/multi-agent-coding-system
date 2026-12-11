@@ -2,12 +2,10 @@
 
 **在飞书里持续开发、修改和调试本机项目。**
 
-MAC 是 coding-agent 的移动端项目宿主：把用户消息送入持久的 Project Lead 对话，把执行进度、
+MAC 是 coding agent 的移动端项目宿主。它把用户消息送入持久的 Project Lead 对话，把执行进度、
 问题、审批和交付结果投影为飞书卡片，并管理项目目录、会话恢复、用量记录和本机服务。
-默认执行后端为 Codex，也提供 Kimi 项目主会话和可选的外部 coding-agent CLI 接口。
-
-MAC **不是另一套 Agent 工作流框架**：不设置固定的需求→架构→编码→测试阶段，不增加
-Coordinator，也不重写 provider 自己的模型、工具、上下文压缩或子 Agent 执行循环。
+项目默认由 Codex 执行，也可选择 Kimi、Claude Code 或 DeepSeek Harness（DSH）。
+各后端沿用自己的原生会话、工具和执行循环。Project Lead 根据任务决定如何执行和分工。
 
 ## 导航
 
@@ -21,7 +19,7 @@ Coordinator，也不重写 provider 自己的模型、工具、上下文压缩�
 - [Project Owner 与执行后端](#project-owner-与执行后端)
 - [运行维护与安全](#运行维护与安全)
 - [常见问题与排障](#常见问题与排障)
-- [代码结构](#代码结构)
+- [仓库目录与代码结构](#代码结构)
 - [开发与验证](#开发与验证)
 - [文档导航](#文档导航)
 - [使用许可](#使用许可)
@@ -32,7 +30,7 @@ Coordinator，也不重写 provider 自己的模型、工具、上下文压缩�
 | --- | --- |
 | 从零开发项目 | 在系统管理目录创建项目，由完整 coding agent 直接读写、运行和调试 |
 | 维护已有项目 | 打开白名单内的本机目录，后续消息在该目录持续迭代 |
-| 运行中补充要求 | 将消息送入当前执行；默认 Codex 使用原生 `turn/steer`，不另开一条并行任务 |
+| 运行中补充要求 | Codex 使用原生 `turn/steer`。DSH 暂无原生 steer，补充消息在当前轮结束后处理 |
 | 多轮协作 | 一轮结束后保留项目和对话，下一条消息继续同一 thread |
 | 提问与审批 | 将原生问题、命令、文件和额外权限审批呈现为可操作卡片 |
 | 按需调用其他助手 | 提供实际可用的外部 CLI 能力，由执行 Agent 按任务需要选择，不按关键词路由 |
@@ -42,31 +40,21 @@ Coordinator，也不重写 provider 自己的模型、工具、上下文压缩�
 默认 Codex Root 从第一轮起拥有正常 coding tools、skills 和原生多 Agent 能力。
 子 Agent 的创建、消息、等待和打断由 Codex 原生工具处理，MAC 只承接公开事件与交互。
 
-**适用边界：** 当前托管脚本面向 macOS 的用户级 `launchd`，不是开箱即用的跨平台部署方案，
-也不承诺多租户管理安全。请只给可信用户使用，并按实际环境验证飞书和 provider。
+托管脚本面向 macOS，支持本地调试用的用户级 LaunchAgent 和生产用的系统级 LaunchDaemon。
+部署方式见[服务托管与维护](#服务托管与维护)。
 
 ## 架构与核心概念
 
-```text
-飞书用户消息 / 卡片操作
-          │
-          ▼
-WebSocket 接入 → 项目选择与持久化 → Project Lead runtime
-                                      │
-                                      ▼
-                              持久 Project Lead Thread
-                              默认 Codex，负责实际执行
-                                      │
-                                      ▼
-                            原生执行事件 / 问题 / 审批
-                                      │
-                                      ▼
-                         NotificationOutbox / CardProjection
-                                      │
-                                      ▼
-                             飞书进度卡 / 交互卡 / 结果卡
-
-完整结果送达 → 隔离的 Project Owner 审阅 → 续推同一 Thread / 发布选择卡 / 收尾
+```mermaid
+flowchart TD
+    User["飞书用户"] -->|"消息、命令、卡片操作"| Access["飞书接入与项目选择"]
+    Access -->|"任务、补充、交互答复"| Lead["Project Lead · 持久会话"]
+    Lead <-->|"统一 runtime 接口"| Provider["原生执行后端 · Codex / Kimi / Claude Code / DSH"]
+    Lead -->|"公开进度、问题、审批、结果"| Outbox["SQLite outbox 与卡片投影"]
+    Outbox -->|"按时间线投递"| User
+    Outbox -->|"Owner 已启用，原卡或完整结果已送达"| Owner["Project Owner · 独立临时会话"]
+    Owner -->|"有依据的代答或已授权续推"| Lead
+    Owner -->|"审阅意见或下一步选择"| Outbox
 ```
 
 | 概念 | 含义 | 什么操作会改变它 |
@@ -74,7 +62,7 @@ WebSocket 接入 → 项目选择与持久化 → Project Lead runtime
 | Project | 长期工作单元，关联固定目录、执行状态和管理历史 | `/create`、`/open` 创建或打开；`/use` 切换 |
 | 工作目录 | Agent 实际读写的文件位置 | 随 Project 切换；`/info` 查看真实路径 |
 | Thread | 当前项目的持久 provider 对话 | 正常多轮复用；`/new` 新建对话 |
-| Turn | 一次执行轮次 | 空闲时发送消息开始新一轮；运行中补充进入当前轮 |
+| Turn | 一次执行轮次 | 空闲时发送消息启动新一轮；运行中能否直接追加取决于后端的原生能力 |
 
 当前项目选择以“机器人账号 + 飞书聊天 + 用户”为边界。不同项目或聊天不会自动共享对话。
 即使打开同一个目录，不同聊天也各自保留项目与 thread；**目录文件仍是共享资源**，需要用
@@ -84,14 +72,18 @@ Git/worktree 等边界避免并发修改。`/close` 只关闭当前选择，不�
 
 | 组件 | 职责 |
 | --- | --- |
-| Project Lead runtime | 把项目消息交给所选 provider 的持久会话。默认 Codex 使用原生 `turn/steer` 处理运行中的补充消息，并保留自己的工具、上下文和子 Agent 生命周期。 |
-| 项目与交互持久化 | 记录项目、目录、thread 绑定、执行状态、待答问题和审批。原生问题与审批先投影成卡片，答复再交回对应的 provider 请求。 |
-| 飞书卡片与 outbox | 持久保存投递意图和卡片关联。发送失败时重试已保存的投递；时间线上出现新交互后，后续进度与结果以新卡片追加。 |
+| 飞书接入 | WebSocket 接收真人消息和卡片操作。显式 slash command 负责项目控制，普通消息直接送入项目会话。 |
+| Project Lead runtime | 统一 thread 创建与续接、turn、追加输入和中断接口。Codex 的 `turn/steer`、工具调用、压缩和多 Agent 由原生 app-server 执行。 |
+| SQLite 持久化 | 关联项目、工作目录、后端、原生 thread、执行状态、待答问题、审批以及已送达的管理历史。 |
+| 飞书卡片与 outbox | 原生问题和审批先展示原卡，答复回传原生请求。投递失败时重试已保存的通知。只有时间线最后的活动卡可以原地更新，新交互之后的进度和结果另发卡片。 |
 | Project Owner | 启用时，在完整结果送达后独立审阅一次。以最新真人指令、带来源的项目规则和公开结果为依据，在已有授权内续推同一 thread，或呈现需要用户选择的下一步。 |
 | 服务恢复 | 启动时核对执行、交互、投递和审阅状态。已完成的执行只补做未完成的投递或审阅；中断且具备恢复信息的任务在原 thread 开启恢复轮次。 |
 
-执行完成、卡片发送成功、用户提交答复和真实界面验收各有对应证据。排查时按实际状态定位到对应环节，
-例如结果已保存而卡片未送达时只补发卡片。飞书 API 发送成功和真实界面验收分别记录。
+### Agent 分工与交付验收
+
+- Codex Lead 可用原生多 Agent 工具按需委派分析、实现和审查。配置启用 Git 或交付验收角色后，Lead 可将获准的操作、目标和证据范围交给独立子会话。外部 CLI 则由 Lead 作为工具显式调用。 [Agent 调用关系图](docs/agent-collaboration.md)
+- Git 交付以授权范围、提交号、目标分支和远端回执为依据。上线验收可通过项目 ID 和上线操作 ID 关联目标版本、检查场景和结果。进程与 API 验证（T4）、卡片投递回执、真实飞书界面验收（T5）分别记录。 [测试分层](docs/testing-taxonomy.md)
+- 当前仓库配置已停用后台需求发现、对话需求提炼和提案自动委派。Owner 对当前轮的审阅、会话恢复和通知补发由各自的入口处理。 [需求发现与自治层](docs/architecture.md#需求发现与自治层已停用)
 
 ### 项目历史与复盘
 
@@ -99,14 +91,14 @@ Project Lead 在结果汇报中记录交付、验收情况和简短复盘，包�
 Owner 使用已送达的公开汇报和用户选择判断下一步。具体指令和一次性选择留在项目历史，
 长期项目原则保留真人来源与适用范围，Project Lead 按需读取。
 
-详细职责与协议基准见 [架构文档](docs/architecture.md) 和
-[交互规范](docs/interaction-spec.md)。
+详细职责与协议基准见 [架构文档](docs/architecture.md)、[飞书交互规范](docs/interaction-spec.md)
+和 [原生会话契约](specs/native_root_contract.md)。
 
 ## 安装与首次启动
 
 ### 1. 准备环境
 
-- macOS，且具备当前用户的 `launchd` 会话；不要以 root 运行。
+- macOS。以下本地启动步骤使用普通用户的 GUI `launchd` 会话。生产安装见[服务托管与维护](#服务托管与维护)。
 - Python **3.10 或以上**、Git。
 - 已安装并完成认证的 coding-agent CLI；默认需要可用的 Codex。
 - 可管理的飞书应用，以及可访问飞书和所选 provider 的网络。
@@ -180,8 +172,8 @@ python -c 'import secrets; print(secrets.token_urlsafe(32)); print(secrets.token
 
 `.env` 同时被 Python 配置读取和 shell 加载，带空格或特殊字符的值须正确引用。
 不要提交 `.env`，不要把实际 token 贴进聊天、截图或日志。
-`.env.example` 开头的 `ANTHROPIC_*`/DeepSeek 配置只服务于可选 Claude Code 后端，
-**不是默认 Codex 或 Owner 的必填项**。
+`.env.example` 开头的 `ANTHROPIC_*` 用于可选 Claude Code 后端，部分凭据也可供
+DSH 的兼容 DeepSeek 渠道读取。按实际使用的后端填写。
 
 ### 5. 接入飞书并启动
 
@@ -373,7 +365,7 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 | `/close` | `/unbind`、`/u` | 关闭当前项目选择，不删除文件；可用 `/use` 返回 |
 | `/agents` | `/a` | 查看外部 coding-agent 的配置、可用性和能力 |
 | `/agent [codex或kimi或claude或dsh]` | — | 查看或切换项目执行助手；不是调用外部审阅任务 |
-| `/model [模型名]` | — | 查看 Codex 模型选项或设置模型；`/model default` 恢复默认 |
+| `/model [选项]` | — | 查看或设置当前项目的模型选项，`/model default` 恢复默认 |
 | `/owner [on或off]` | `/ow` | 查看、开启或关闭当前项目 Owner |
 | `/new` | `/n` | 保留项目文件，开始新对话；不清空项目管理历史 |
 | `/pause` | `/p` | 将项目标为暂停，保留会话；要中断当前执行请用 `/stop` |
@@ -387,8 +379,12 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 只有确认退出与清理完成才报告成功，清理超时会保持项目隔离，可再执行 `/reset`。
 它依赖 MAC/飞书通道仍可响应，不能修复整机、宿主事件循环冻结或 provider 网络故障。
 
-`/model` 只在项目空闲时切换；实际更换模型后，下一条消息开启新对话，文件和 Owner 模型不变。
-当前其他 provider 不支持该选择器；模型列表获取失败会明确提示，不返回猜测列表。
+`/model` 在项目空闲时生效。Codex 从原生目录选择模型。Claude Code 和 DSH 可在 DeepSeek
+官方与火山方舟之间选择计费渠道，并选择 Flash 或 Pro 规格。Kimi 使用其原生配置。
+更换选项后，下一条消息在同一项目目录开启新对话，Owner 继续使用独立的审阅配置。
+
+Claude Code 或 DSH 遇到计费额度错误时，MAC 可切到已配置且可用的备用渠道的 Flash 规格，
+并发送通知。没有可用备用渠道时保留当前选择并报告错误。
 
 ## Project Owner 与执行后端
 
@@ -408,21 +404,21 @@ Owner 是与执行 Agent 隔离的用户项目代理，不是 Coordinator、Revi
 用 `/owner off` 关闭当前项目的代答与结果审阅，用 `/owner on` 恢复；
 关闭 Owner 不关闭 Root 的正常问题和审批能力。
 
-### 区分三种 provider 行为
+### 项目执行助手与外部 CLI
 
-1. **项目执行助手**：默认 Codex；`/agent` 查看当前执行者，`/agent kimi`、
-   `/agent claude`、`/agent dsh` 或 `/agent codex` 显式切换后续消息。运行中立即提示本次未切换，
-   不静默排队，当前任务与助手保持不变。Claude Code 使用官方 SDK 保留原生会话，
-   沿用本机 Claude 的认证、配置和模型；原生问题与审批通过 MAC 卡片答复。
-2. **外部 CLI 任务**：Root 按实际能力调用 Claude Code、Kimi、Pi 或外部 Codex；
-   用 `/agents` 查看当前可用情况，不是所有配置项都默认启用或可用。
-3. **故障接管**：默认关闭。用户明确启用后，可进行一次公开的 Codex→Kimi 接管；
-   先确认旧执行与子进程停止，再保存目标会话和公开进度并告知用户，不静默或循环换助手。
+| 项目执行助手 | 原生接口 | 切换命令 |
+| --- | --- | --- |
+| Codex（默认） | app-server，支持 thread 续接、`turn/steer` 和原生多 Agent | `/agent codex` |
+| Kimi | Kimi CLI Wire，支持持久 session、steer 和原生审批 | `/agent kimi` |
+| Claude Code | 官方 SDK 保留原生会话，原生问题与审批映射到飞书卡片 | `/agent claude` |
+| DeepSeek Harness | 官方 ACP profile，支持持久会话、取消和一次性审批 | `/agent dsh` |
 
-不要假设切换 provider 会迁移完整原生对话或保证所有工具能力相同。
-Kimi 的公开阶段说明会显示在进度卡中，后续工具调用不会抹掉这段说明；
-内部思考、子 Agent 私有内容和原始工具输出不展示。
-外部 CLI 的安装、认证、费用、可用模型和许可均由对应 provider 决定。
+`/agent` 查看当前项目执行助手，切换须等当前轮空闲。切换后会由目标后端开启原生会话。
+`/agents` 查看可单独调用的外部 CLI 及其可用性。外部调用有独立的命令、认证和会话，
+项目执行助手仍负责原项目的进度和最终汇报。 [后端、渠道与模型的配置关系](docs/architecture.md#agent--渠道--模型-关系)
+
+Codex 到 Kimi 的故障接管默认关闭。用户明确启用后，一个 Codex 执行周期可接管一次。
+MAC 先确认旧执行与子进程停止，再记录目标会话和本项目的近期公开进度，通过 outbox 通知用户。
 
 DeepSeek Harness 使用官方 ACP profile（`dsh --profile acp`），支持持久会话、
 原生取消和一次性审批；MAC 工具与用户提问通过私有 MCP 连接提供。ACP 暂无 steer，
@@ -450,22 +446,21 @@ MAC 也会向 DSH 传递显式配置的 `DEEPSEEK_API_KEY` 和 `DEEPSEEK_BASE_UR
 文件分享链接有签名，但并不意味着任意项目文件适合外发。
 飞书与所选 provider 会收到完成任务所需的数据，目录绑定和审批不能消除这种传输。
 
-### 更新与重启
+### 服务托管与维护
 
-文档修改不需要重启。源码部署更新应先结束任务或取得明确维护窗口，再在正确虚拟环境
-editable reinstall，并使用一次性重启入口：
+| 模式 | launchd 服务 | 维护入口 |
+| --- | --- | --- |
+| 本地 GUI 会话 | `gui/<UID>/com.mac-system.dev` | `scripts/start_server.sh` 启动，`scripts/restart_server_once.sh` 执行一次性重启 |
+| 生产系统域 | `system/com.mac-system.dev` 和 `system/com.mac-system.watchdog` | `sudo ./scripts/deploy_daemon_stack.sh` 安装或迁移，`scripts/start_server_daemon.sh` 是系统域启动入口 |
 
-```bash
-source .venv/bin/activate
-python -m pip install -e .
-bash scripts/restart_server_once.sh "your-authorized-operation-id"
-```
+生产服务以仓库属主身份运行，系统域看门狗在 GUI 用户退出后仍可监测和恢复服务。
+定位启动问题时先确认当前域、实际监听进程与项目目录。
 
-最后一行中的 `your-authorized-operation-id` 是占位符，须替换为此次已获授权维护的固定 ID，
-以英文字母或数字开头，仅使用英文字母、数字、下划线和短横线，最多 96 个字符，不要原样粘贴。
-同一次维护无论成功、失败或被中断，都必须复用同一 ID，不能换 ID 来自动重试停服。
-入口先预检，通过后才启停；`.mac/restart_operations/` 保存尝试记录与锁，
-不要为重试删记录或清锁。检查失败时先只读调查，不自动调用启停脚本。
+文档修改可以直接交付。源码部署安排在获准的维护窗口，在服务使用的虚拟环境执行
+`python -m pip install -e .`，并使用对应托管模式的维护入口。GUI 的一次性入口使用
+`bash scripts/restart_server_once.sh <操作ID>`，操作 ID 以英文字母或数字开头，只含字母、
+数字、下划线或短横线，最多 96 字符。同一次维护复用该 ID，预检和尝试保存在
+`.mac/restart_operations/`。验收时分别核对监听端口、管理页、飞书连接以及所需的真实界面场景。
 
 验证/生产**禁止不受限的 `uvicorn --reload`**，Agent 写项目文件会引发反复重启和数据库冲突。
 确需开发热更新时只监听 `src/`。历史日期限定 watchdog 已停用，不要把它们当作常规启动入口。
@@ -493,9 +488,11 @@ bash scripts/restart_server_once.sh "your-authorized-operation-id"
 ./scripts/start_server.sh --check
 lsof -Pi :18080 -sTCP:LISTEN
 curl --fail http://127.0.0.1:18080/health
-launchctl print "gui/$(id -u)/com.mac-system.dev"
 tail -n 80 server_launchctl.log
 ```
+
+生产服务可用 `launchctl print system/com.mac-system.dev` 查询，本地 GUI 服务用
+`launchctl print "gui/$(id -u)/com.mac-system.dev"`。
 
 进一步诊断时依次核对：消息是否收到 → 当前项目/目录 → thread 与执行状态 → provider 事件
 → outbox 与飞书卡片。日志、数据库和卡片应能对应同一轮，不能只看脚本显示 `completed`。
@@ -504,41 +501,62 @@ tail -n 80 server_launchctl.log
 
 ## 代码结构
 
+### 仓库目录
+
+```text
+.
+├── src/mac_system/           Python 应用源码
+├── tests/                    按组件划分的回归测试和 fixtures
+├── docs/                     详细架构、交互、接入、运维与验收文档
+├── specs/                    原生会话与宿主边界契约
+├── scripts/                  启动、维护、验收、发布工具与 launchd 模板
+├── agent_roles/              按需加载的 Git 和交付验收角色定义
+├── projects/                 默认新建项目目录
+├── .github/workflows/        仓库 CI
+├── agent_config.json         后端、可选角色与后台能力配置
+├── .env.example              本机环境变量模板
+└── pyproject.toml            Python 包、依赖与开发工具配置
+```
+
+### 应用目录
+
 ```text
 src/mac_system/
-├── agents/
-│   ├── orchestrator.py        项目执行生命周期与后端选择
-│   ├── root_runtime.py        Codex app-server 薄客户端
-│   ├── kimi_runtime.py        Kimi 项目主会话适配器
-│   └── runtime.py             可选外部 coding-agent CLI
+├── api/                       FastAPI 入口、管理页、控制接口
+│   └── main.py                组件初始化、服务生命周期、outbox 后台投递
+├── feishu/
+│   ├── ws_client.py           WebSocket 接收消息和卡片事件
+│   ├── handlers.py            消息、slash command 与交互处理
+│   └── bridge.py / card.py     飞书 API 与卡片构建
 ├── core/
-│   ├── root_agent.py          持久 Root Thread 与公开事件投影
-│   ├── root_progress.py       纯内存进度模型与展示
-│   ├── root_sessions.py       会话 identity / dynamic tool 幂等
-│   ├── project_service.py     项目、目录与管理历史持久化
-│   ├── project_owner.py       隔离 Owner 的公开上下文与用户权威
-│   └── notification_service.py  通知 outbox 与发送
-├── feishu/                    WebSocket、消息、菜单与卡片
-├── api/                       FastAPI、控制接口与管理页
-├── utils/                     无宿主状态的 ID、用量和脱敏
+│   ├── root_agent.py          Project Lead 执行、后端注册和公开事件
+│   ├── root_sessions.py       原生会话标识与动态工具幂等
+│   ├── root_progress.py       进度模型与展示
+│   ├── project_service.py     项目、目录、交互与管理历史
+│   ├── project_owner.py       独立 Owner 审阅与用户授权依据
+│   ├── notification_service.py  卡片投递与补发
+│   └── deployment_acceptance.py  按上线操作记录验收交接
+├── agents/
+│   ├── orchestrator.py        API 与飞书处理器使用的执行接口
+│   ├── root_runtime.py        统一 runtime 接口与 Codex app-server 适配
+│   ├── kimi_runtime.py        Kimi Wire 适配
+│   ├── claude_runtime.py      Claude Code SDK 适配
+│   ├── dsh_runtime.py         DeepSeek Harness ACP 适配
+│   └── runtime.py             外部 coding-agent CLI 桥接
+├── utils/                     ID、格式化、用量与脱敏
 ├── config.py                  配置读取与默认值
 ├── database.py                数据库初始化与会话
 └── models.py                  持久数据模型
-
-tests/                         单元与组件集成回归
-scripts/                       启动、一次性维护、验证与源码制包工具
-docs/                          架构、交互、测试与发布文档
 ```
 
 ## 开发与验证
 
-在独立开发环境安装 `[dev]` 后，从仓库根目录执行：
+在独立开发环境安装 `[dev]` 后，按变更范围选择验证文件。下面以会话持久化模块为例。
 
 ```bash
 source .venv/bin/activate
-python -m compileall -q src tests scripts
-for script in scripts/*.sh; do bash -n "$script"; done
-python -m pytest tests/ -q
+python -m compileall -q src/mac_system/core/root_sessions.py
+python -m pytest tests/test_root_sessions.py -q
 git diff --check
 ```
 
@@ -567,19 +585,41 @@ FakeRuntime、注入接口、脚本终态或健康接口不能替代 T5–T9。
 
 ## 文档导航
 
-| 文档 | 何时阅读 |
+### 接入与使用
+
+| 要了解什么 | 详细文档 |
 | --- | --- |
-| [飞书接入](docs/feishu_onboarding.md) | 配置机器人、多账号和消息通道 |
-| [架构](docs/architecture.md) | 了解 runtime、Root、Owner 与持久化职责 |
-| [Agent 调用关系图](docs/agent-collaboration.md) | 查看 Project Lead 如何委派任务、Owner 何时介入，以及后台任务如何衔接 |
-| [设计原则](docs/mac-design-principles.md) | 理解不重写 provider 执行循环等边界 |
-| [交互规范](docs/interaction-spec.md) | 核对项目、消息、审批和卡片的预期行为 |
-| [安全与隐私](SECURITY.md) | 部署、目录权限、凭据、历史数据和发布前检查 |
-| [贡献指南](CONTRIBUTING.md) | 修改范围、安装和开发验证 |
-| [测试分层](docs/testing-taxonomy.md) | 准确报告已验证内容与尚未证明的部分 |
-| [长对话维护](docs/long-conversation-maintenance.md) | 处理长期会话与恢复边界 |
-| [发布准备](docs/release-readiness.md) | 查看源码制包清单和冻结候选的历史证据 |
-| [架构整理与复核](docs/architecture-review-20261012.md) | 查看代码整理及真实 Kimi 复核记录 |
+| 机器人权限、WebSocket 事件与多账号配置 | [飞书接入](docs/feishu_onboarding.md) |
+| 命令、项目切换、消息续接、问题和审批卡片 | [交互规范](docs/interaction-spec.md) |
+| 目录权限、凭据、运行数据和发布前检查 | [安全与隐私](SECURITY.md) |
+
+### 架构与协议
+
+| 要了解什么 | 详细文档 |
+| --- | --- |
+| 系统分层、后端注册、会话生命周期、卡片与恢复 | [架构详解](docs/architecture.md) |
+| Lead 如何委派，Git 和交付验收接收什么，Owner 何时介入 | [Agent 调用关系图](docs/agent-collaboration.md) |
+| MAC 宿主与 provider 原生能力的职责边界 | [设计原则](docs/mac-design-principles.md) · [原生会话契约](specs/native_root_contract.md) |
+| Owner 代答、续推、用户选择与授权的评测 | [Project Owner 评测](docs/project-owner-evaluation.md) |
+
+### 开发、恢复与交付
+
+| 要了解什么 | 详细文档 |
+| --- | --- |
+| 修改范围、开发安装和验证约定 | [贡献指南](CONTRIBUTING.md) |
+| T1–T9 测试边界与真实黑盒验收 | [测试分层](docs/testing-taxonomy.md) · [开发与黑盒验证章程](docs/mac-development-and-blackbox-validation-charter.md) |
+| 长会话维护、异常续接与同模型重试 | [长对话维护](docs/long-conversation-maintenance.md) · [Codex 同模型续跑](docs/codex-continuation-retry.md) |
+| 发布检查、源码包清单与候选版本证据 | [发布准备](docs/release-readiness.md) |
+
+### 专题复盘
+
+| 专题 | 记录 |
+| --- | --- |
+| 架构整理与独立审查 | [架构整理与 Kimi 复核](docs/architecture-review-20261012.md) |
+| 项目打开、重置与模型卡片 | [Git 仓库选择](docs/git-repository-selection-review.md) · [项目重置](docs/project-reset-review.md) · [模型选择](docs/model-picker-review.md) |
+| 维护重启循环 | [重启循环复盘](docs/restart-loop-20261010.md) |
+| 冻结源码候选 | [候选评审](docs/source-candidate-review-20261011.md) · [Kimi 独立复核](docs/source-candidate-kimi-review-20261011.md) |
+| Owner 用户偏好学习 | [数字人项目经验](docs/digital-human-distillation-owner-lessons.md) |
 
 发布与开发验收应注明对应版本，旧候选报告不能代替新版本的实际验证。
 推送前扫描拟发布 tree 与 Git 历史；本地备份分支可能含旧秘密，禁止
