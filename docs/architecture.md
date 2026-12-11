@@ -3,6 +3,8 @@
 用户可观察的命令、卡片和状态语义以 [interaction-spec.md](interaction-spec.md) 为实施与验收基线；
 本文只说明支撑这些行为的技术边界。
 
+[查看 Agent 调用关系图](agent-collaboration.md)。
+
 ## 结论
 
 MAC 的执行内核是一个持久 Project Lead Thread，不再另设 Coordinator Agent，也不再用状态机
