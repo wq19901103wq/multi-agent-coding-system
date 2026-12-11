@@ -2211,7 +2211,11 @@ async def test_manual_absolute_path_is_answer_not_unknown_command(
 
 
 @pytest.mark.asyncio
-async def test_known_command_supersedes_pending_manual_path(ctx):
+@pytest.mark.parametrize(
+    ("command", "expected_title"),
+    [("/info", "当前项目"), ("/ow", "Project Owner"), ("/model", "无法切换模型")],
+)
+async def test_known_command_supersedes_pending_manual_path(ctx, command, expected_title):
     ctx.service.upsert_pending_intent(
         "ou-user",
         None,
@@ -2220,11 +2224,11 @@ async def test_known_command_supersedes_pending_manual_path(ctx):
         chat_type="p2p",
     )
 
-    await handle_text_message(ctx, message("/info"))
+    await handle_text_message(ctx, message(command))
 
     assert ctx.service.get_pending_intent("ou-user", "oc-chat") is None
     card = ctx.bridge.cards[-1][2]
-    assert card["header"]["title"]["content"] == "当前项目"
+    assert card["header"]["title"]["content"] == expected_title
 
 
 @pytest.mark.asyncio
