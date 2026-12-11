@@ -195,6 +195,54 @@ def _card_reply_context(
     return context
 
 
+_COMMAND_ALIASES = {
+    "/h": "/help",
+    "/m": "/menu",
+    "/c": "/create",
+    "/ls": "/projects",
+    "/proj": "/projects",
+    "/s": "/switch",
+    "/use": "/switch",
+    "/i": "/current",
+    "/info": "/current",
+    "/n": "/newthread",
+    "/new": "/newthread",
+    "/o": "/bind",
+    "/open": "/bind",
+    "/b": "/bind",
+    "/close": "/unbind",
+    "/u": "/unbind",
+    "/p": "/pause",
+    "/r": "/resume",
+    "/x": "/cancel",
+    "/stop": "/cancel",
+}
+_KNOWN_COMMANDS = {
+    "/help",
+    "/menu",
+    "/create",
+    "/projects",
+    "/list",
+    "/switch",
+    "/current",
+    "/newthread",
+    "/bind",
+    "/unbind",
+    "/pause",
+    "/resume",
+    "/cancel",
+}
+
+
+def _canonical_command(text: str) -> str:
+    command = text.partition(" ")[0].lower()
+    return _COMMAND_ALIASES.get(command, command)
+
+
+def _is_known_command(text: str) -> bool:
+    return _canonical_command(text) in _KNOWN_COMMANDS
+
+
 @dataclass
 class FeishuHandlerContext:
     bridge: FeishuBridge
@@ -1194,6 +1242,14 @@ async def _handle_command(
         if expected_project is None or expected_project.id != expected_project_id:
             await _send_card(ctx, open_id, "模型选项已失效", "当前项目已变化，请重新发送 `/model`。", color="orange")
             return
+
+    # An explicit command supersedes a prior menu prompt in this chat. Without
+    # this, tapping “返回” and later typing ordinary text can unexpectedly
+    # create a Project or interpret the message as a filesystem path.
+    chat_id = _chat_id(ctx, open_id)
+    pending = ctx.service.get_pending_intent(open_id, chat_id)
+    if pending is not None:
+        ctx.service.delete_pending_intent(open_id, chat_id)
 
     # An explicit command supersedes a prior menu prompt in this chat. Without
     # this, tapping “返回” and later typing ordinary text can unexpectedly

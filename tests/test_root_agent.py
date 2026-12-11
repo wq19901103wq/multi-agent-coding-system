@@ -5199,6 +5199,29 @@ async def test_disabled_owner_skips_report_review_queue(root_context, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_interrupted_turn_does_not_publish_partial_commentary_as_final(
+    root_context,
+):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+
+    await engine._publish_final(
+        project,
+        TurnResult(
+            thread_id="thread-1",
+            turn_id="turn-interrupted",
+            status="interrupted",
+            final_message="我准备执行下一步。",
+            events=(),
+        ),
+    )
+
+    from mac_system.models import NotificationOutbox
+
+    assert session.exec(select(NotificationOutbox)).all() == []
+
+
+@pytest.mark.asyncio
 async def test_event_projection_failure_does_not_abort_native_turn(
     root_context, monkeypatch
 ):

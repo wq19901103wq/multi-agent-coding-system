@@ -204,8 +204,7 @@ class RootSessionStore:
                 self.session.add(history)
         self.session.add(project)
         self.session.add(row)
-        self.session.commit()
-        return row
+        return self.set_turn(project_id, turn_id=None, status="idle")
 
     def finish_provider_handoff(self, project_id: str, status: str) -> None:
         row = self.ensure(project_id)
