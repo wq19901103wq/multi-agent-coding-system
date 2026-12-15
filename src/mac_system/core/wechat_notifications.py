@@ -237,10 +237,11 @@ async def retry_wechat_reminder(
             raise ValueError("WeChat recipient changed; refusing queued delivery")
         from mac_system.core.wechat_inbox import last_contact_ms, latest_context
         if payload.get("renewal"):
-            from mac_system.core.wechat_choices import HOUR, binding_for
+            from mac_system.core.wechat_choices import HOUR, binding_for, desktop_warning_sent
             last = last_contact_ms(service, account)
             if (last != payload["renewal"] or not 23 * HOUR <= int(time() * 1000) - last < 24 * HOUR
-                    or claimed.dedupe_key != f"wechat:renew:{binding_for(account, '')}:{last}"):
+                    or claimed.dedupe_key != f"wechat:renew:{binding_for(account, '')}:{last}"
+                    or desktop_warning_sent(service, account, last)):
                 service.finish_notification(claimed.id, error="Window changed or expired", retryable=False)
                 return
         context = latest_context(service, account)

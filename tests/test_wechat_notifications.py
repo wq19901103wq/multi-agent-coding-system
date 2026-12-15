@@ -527,3 +527,40 @@ async def test_window_notifier_sends_once_with_fresh_context(service, monkeypatc
     poll.side_effect = wechat_window.InboxError
     assert await wechat_window.check(service, expected) == "sent"
     assert not desktop and len(calls) == 1 and calls[0]["context_token"] == "new-context"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["sent", "terminal_failed", "failed", "absent"])
+async def test_managed_window_uses_gui_only_as_backup(service, monkeypatch, state):
+    from mac_system.core.wechat_inbox import _path, _write
+    from scripts import wechat_window as job
+
+    account = job._account(service)
+    expected = job.binding_for(account, "")
+    service.settings.wechat_choice_binding = job.binding_for(account, "owner")
+    last = 1800000000000
+    now = last + 23 * job.HOUR
+    _write(_path(service, account), {"context_time": last, "context": "valid"})
+    monkeypatch.setattr(job, "time", lambda: now / 1000)
+    monkeypatch.setattr("mac_system.core.wechat_notifications.time", lambda: now / 1000)
+    poll = AsyncMock(side_effect=AssertionError("GUI must not consume the inbox"))
+    monkeypatch.setattr(job, "receive_choices", poll)
+    fake_api(monkeypatch, lambda _: pytest.fail("no extra WeChat post"))
+    alerts = []
+    monkeypatch.setattr(job.subprocess, "run", lambda args, **kw: alerts.append(args))
+    if state != "absent":
+        row = job.queue_window_warning(service, account, now_ms=now)
+        row.status = state
+        service.session.commit()
+    await job.check(service, expected)
+    assert len(alerts) == int(state == "terminal_failed")
+    now += job.HOUR // 2
+    for _ in range(2):
+        await job.check(service, expected)
+    assert len(alerts) == int(state != "sent")
+    poll.assert_not_awaited()
+    if state == "failed":
+        await retry_wechat_reminder(service, row)
+        assert row.status == "terminal_failed"
+    if state == "absent":
+        assert job.queue_window_warning(service, account, now_ms=now) is None

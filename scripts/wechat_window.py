@@ -1,4 +1,4 @@
-"""Run the private iLink deadline check independently until MAC owns the inbox."""
+"""Check the private iLink deadline, leaving the inbox to MAC when enabled."""
 from __future__ import annotations
 
 import asyncio
@@ -50,11 +50,26 @@ def local_warning(service, account, reason: str) -> str:
 
 
 async def check(service, expected: str) -> str:
-    if not service.settings.wechat_notifications_enabled or service.settings.wechat_choice_binding:
+    if not service.settings.wechat_notifications_enabled:
         return "disabled"
     account = _account(service)
     if not expected or binding_for(account, "") != expected:
         return "recipient_changed"
+    if service.settings.wechat_choice_binding:
+        # The system daemon owns getupdates and sends the WeChat reminder.
+        # Only the logged-in user's LaunchAgent can show a desktop fallback.
+        last = last_contact_ms(service, account)
+        age = int(time() * 1000) - last
+        if not last or not 23 * HOUR <= age < 24 * HOUR:
+            return "not_due"
+        status = service.session.exec(select(NotificationOutbox.status).where(
+            NotificationOutbox.dedupe_key == f"wechat:renew:{expected}:{last}",
+        )).first()
+        if status == "sent":
+            return "sent"
+        if status == "terminal_failed" or age >= 23.5 * HOUR:
+            return local_warning(service, account, "unconfirmed")
+        return "managed_by_mac"
     try:
         with inbox_lock(service.settings):
             state = service.settings.wechat_credentials_dir.expanduser() / ".mac-window-login-backoff"

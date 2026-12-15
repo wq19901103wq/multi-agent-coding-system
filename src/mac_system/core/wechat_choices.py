@@ -199,10 +199,19 @@ async def route_reply(service, account, dispatch, message_id, created_ms, text):
     service.session.commit()
 
 
+def desktop_warning_sent(service, account, last: int) -> bool:
+    return service.session.exec(select(NotificationOutbox.id).where(
+        NotificationOutbox.dedupe_key == f"desktop:renew:{binding_for(account, '')}:{last}",
+        NotificationOutbox.status == "sent",
+    )).first() is not None
+
+
 def queue_window_warning(service, account, *, now_ms: int, commit: bool = True) -> NotificationOutbox | None:
     """Estimate the reply window from private inbound evidence, never our own sends."""
     last = last_contact_ms(service, account)
     if not service.settings.wechat_notifications_enabled or not last or not 23 * HOUR <= now_ms - last < 24 * HOUR:
+        return None
+    if desktop_warning_sent(service, account, last):
         return None
     deadline = datetime.fromtimestamp((last + 24 * HOUR) / 1000)
     return service.enqueue_notification(
