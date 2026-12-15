@@ -17,6 +17,7 @@
       "enabled": true,
       "mode": "headless_cli",
       "model": "gpt-6.1-sol",
+      "alternate_model": "gpt-6.3-astra",
       "description": "External ephemeral Codex CLI. Prefer native Codex subagents for ordinary delegation; use this only when isolated CLI execution adds value."
     },
     "pi": {
@@ -24,6 +25,7 @@
       "mode": "headless_cli",
       "provider": "deepseek",
       "model": "deepseek-v4-flash",
+      "alternate_model": "deepseek-v4-pro",
       "thinking": "high",
       "description": "External Pi CLI using its configured model. Treat it as an independent execution option and use recent measured results when choosing."
     },

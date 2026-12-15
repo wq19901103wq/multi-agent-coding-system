@@ -1,0 +1,155 @@
+"""Model choice is scoped to one worker invocation, including recovery."""
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from sqlmodel import select
+
+from mac_system.agents.root_runtime import ToolContext
+from mac_system.agents.runtime import AgentRuntimeResult, build_agent_runtime
+from mac_system.config import Settings, load_agent_config
+from mac_system.core.root_agent import _DispatchRecovery
+from mac_system.models import AgentSession
+from tests.test_root_agent import _dispatch_fixture, _job, root_context
+
+
+SOL, ASTRA = "gpt-6.1-sol", "gpt-6.3-astra"
+FLASH, PRO = "deepseek-v4-flash", "deepseek-v4-pro"
+
+
+@pytest.fixture
+def router(tmp_path):
+    config = load_agent_config(Path(__file__).resolve().parents[1] / "agent_config.json")
+    binary = tmp_path / "cli"
+    binary.touch()
+    settings = Settings(
+        _env_file=None, CODEX_BIN=binary, CLAUDE_BIN=binary, KIMI_BIN=binary, PI_BIN=binary,
+        DSH_BIN=binary, DSH_HOME=tmp_path, DEEPSEEK_BASE_URL="https://ark.cn-beijing.volces.com/api",
+        DEEPSEEK_API_KEY="fixture", ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic",
+        CLAUDE_MODEL=FLASH, AGENT_CONFIG_PATH=tmp_path / "agent_config.json",
+    )
+    return build_agent_runtime(settings, {"runtimes": config["runtimes"]})
+
+
+@pytest.mark.asyncio
+async def test_worker_models_are_native_names_on_the_configured_route(router, tmp_path, monkeypatch):
+    profiles = router.provider_profiles()
+    assert profiles["codex"]["models"] == [SOL, ASTRA]
+    assert profiles["kimi_code"]["models"] == ["kimi-code/k3-256k"]
+    for name in ("claude_code", "dsh", "pi"):
+        assert profiles[name]["models"] == [FLASH, PRO]
+    for name, profile in profiles.items():
+        assert profile["model"] == profile["models"][0]
+        default = router.providers[name]
+
+        async def capture(self, agent_type):
+            if name == "claude_code":
+                cmd = self._build_command(tmp_path / "instructions", ["Read"], [])
+                assert self._env()["ANTHROPIC_MODEL"] == PRO
+            else:
+                cmd = self.build_command("probe", tmp_path, ["Read"])
+            if name == "dsh":
+                cfg = json.loads((tmp_path / "profiles/mac-worker/cordis.patch.yml").read_text())
+                model = next(x for x in cfg[0]["insert"] if x["id"] == "agent-default-model")["config"]
+                assert model == {"provider": "deepseek-official", "model": PRO}
+            else:
+                assert cmd[cmd.index("--model") + 1] == profile["models"][-1]
+            assert self._processes is default._processes
+            return AgentRuntimeResult(True, None, [], "", None)
+
+        monkeypatch.setattr(type(default), "execute", capture)
+        await router.execute("external", preferred_provider=name, model=profile["models"][-1])
+        assert default.model == profile["model"]
+        with pytest.raises(ValueError, match="Model unavailable"):
+            await router.execute("external", preferred_provider=name, model="arbitrary")
+
+
+def test_custom_channel_never_infers_an_upgrade():
+    from mac_system.agents.ds_models import ds_worker_alternative
+
+    settings = Settings(_env_file=None, ANTHROPIC_BASE_URL="https://custom.example",
+                        DEEPSEEK_BASE_URL="https://custom.example")
+    assert ds_worker_alternative(settings, "claude_code", FLASH) is None
+    assert ds_worker_alternative(settings, "dsh", "deepseek-flash") is None
+    settings.deepseek_base_url = None
+    assert ds_worker_alternative(settings, "dsh", "deepseek-flash") == PRO
+
+
+@pytest.mark.asyncio
+async def test_models_isolated_parallel_rejected_before_reservation_and_visible(
+    root_context, router, monkeypatch
+):
+    session, engine = root_context
+    _, roster, send = _dispatch_fixture(root_context, "codex", None)
+    engine.runtime = router
+    evidence = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))
+    profiles = {a["id"]: a["profile"] for a in evidence["agents"]}
+    assert profiles["codex"]["model"] == SOL and profiles["codex"]["models"] == [SOL, ASTRA]
+    first = _job("first", "codex")
+    second = dict(_job("second", "codex"), model=ASTRA)
+    for invalid in (PRO, "high", "--model", "astra"):
+        with pytest.raises(ValueError, match="Model unavailable"):
+            await send("bad", first, dict(second, model=invalid), action="start")
+    assert not session.exec(select(AgentSession)).all()
+    calls = {}
+    both = asyncio.Event()
+
+    async def run(self, agent_type, task_id, task_prompt, **kwargs):
+        calls[task_id] = self.model
+        if len(calls) == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), 2)
+        assert self.model == calls[task_id]
+        return AgentRuntimeResult(True, None, [], "", None, raw_result=self.model)
+
+    monkeypatch.setattr(type(router.providers["codex"]), "execute", run)
+    result = await send("parallel", first, second)
+    assert result["success"], result
+    assert [r["message"] for r in result["results"]] == [SOL, ASTRA]
+    assert [r["model"] for r in result["results"]] == [SOL, ASTRA]
+    session.expire_all()
+    for row in session.exec(select(AgentSession)):
+        assert row.result["model"] == calls[row.id]
+        step = engine._progress["proj-root"].agent_executions["external:" + row.id]
+        assert step.model == calls[row.id]
+    assert router.providers["codex"].model == SOL
+
+
+@pytest.mark.asyncio
+async def test_retry_and_restored_result_keep_model(root_context, router, monkeypatch):
+    session, engine = root_context
+    _, _, send = _dispatch_fixture(root_context, "codex", None)
+    engine.runtime = router
+    project = engine.service.require_project("proj-root")
+    history = engine.store.begin_turn(project.id, user_request="review").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    calls = []
+
+    async def run(self, agent_type, **kwargs):
+        calls.append(self.model)
+        if len(calls) == 1:
+            raise asyncio.TimeoutError()
+        return AgentRuntimeResult(True, None, [], "", None, raw_result=self.model)
+
+    monkeypatch.setattr(type(router.providers["codex"]), "execute", run)
+    started = await send("s", dict(_job("audit", "codex"), model=ASTRA), action="start")
+    assert started["tasks"][0]["model"] == ASTRA
+    failed = await send("r", action="result", task_name="audit", wait_seconds=5)
+    assert failed["status"] == "failed" and failed["model"] == ASTRA
+    engine.store.set_turn(project.id, turn_id="later", status="running")
+    recovery = _DispatchRecovery("thread", history)
+    _, restored = engine._delegation_tools(project, recovery=recovery)
+    recovery.start("thread", "later")
+
+    async def request(call_id, **args):
+        return await restored.handler(args, ToolContext("thread", "later", call_id, restored.name))
+
+    try:
+        retry = dict(_job("retry", "codex"), retry_of="audit")
+        await request("again", tasks=[retry], action="start")
+        reply = await request("get", action="result", task_name="retry", wait_seconds=5)
+        assert reply["results"][0]["model"] == ASTRA
+        assert calls == [ASTRA, ASTRA]
+    finally:
+        await recovery.close()

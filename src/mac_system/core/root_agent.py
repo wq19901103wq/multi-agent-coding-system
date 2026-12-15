@@ -808,6 +808,15 @@ _CAPACITY_GUIDANCE = (
     "Busy accounts queue within the timeout. A busy account held by a parent cannot wait."
 )
 
+_WORKER_MODEL_FIELD = {
+    "type": "string", "minLength": 1,
+    "description": (
+        "Optional exact ID from this assignee's profile.models. Use profile.model by default. "
+        "Honor the user's choice. Choose the alternative only if the task benefits from it. "
+        "Same-assignee retries retain the prior model when omitted."
+    ),
+}
+
 
 def _provider_selection_guidance(
     profiles: dict[str, dict[str, Any]],
@@ -3147,6 +3156,7 @@ class RootAgentEngine:
             "timeout_seconds",
         ]
         external_agent_properties = {
+            "model": _WORKER_MODEL_FIELD,
             "provider": {
                 "type": "string",
                 "description": (
@@ -3654,6 +3664,7 @@ class RootAgentEngine:
             },
         }
         required = list(fields)
+        fields["model"] = _WORKER_MODEL_FIELD
         fields["requires"] = {
             "type": "array", "items": text, "uniqueItems": True,
             "description": "List local tools for the work and its checks. Include shell to run commands or tests. "
@@ -3788,6 +3799,7 @@ class RootAgentEngine:
             return [
                 {"assignee": item["provider"], **{k: item.get(k) for k in (
                     "task_name", "success", "message", "message_truncated", "error", "patch")},
+                 **({"model": item["model"]} if item.get("model") else {}),
                  **({"delivery": item["delivery"], "execution_success": True,
                      "empty_files": item.get("empty_files", [])} if item.get("delivery") else {}),
                  **({"patch_base": item.get("patch_base")} if item.get("patch") else {})}
@@ -3867,6 +3879,8 @@ class RootAgentEngine:
                 # Cancelling the poll must never cancel the work.
                 await asyncio.wait({task}, timeout=wait_seconds)
             reply = {"task_name": name}
+            if job.call.get("model"):
+                reply["model"] = job.call["model"]
             if not task.done():
                 reply["status"] = "cancelling" if job.cancelling else "running"
                 state = self._progress.get(project.id)
@@ -4039,6 +4053,7 @@ class RootAgentEngine:
                 if task["access"] not in catalog.get(task["assignee"], ()):
                     raise ValueError("Assignee or access unavailable. Refresh list_agents.")
                 inherited_tools = []
+                requested_model = task.get("model")
                 if previous := task.get("retry_of"):
                     prior = jobs.get((*owner, previous))
                     if (action != "start" or prior is None or prior.cancelling
@@ -4047,11 +4062,15 @@ class RootAgentEngine:
                             or (await inspect_job(prior, current, "status", 0))["status"] != "failed"):
                         raise ValueError("retry_of must reference your failed job with the same access and files")
                     inherited_tools = prior.call["requires"]
+                    if requested_model is None and prior.call["provider"] == task["assignee"]:
+                        requested_model = prior.call.get("model")
+                model = self.runtime.resolve_worker_model(task["assignee"], requested_model)
                 requires = task.get("requires", inherited_tools)
                 if requires and not set(requires).issubset(self.runtime.delegation_tools_for(task["assignee"])):
                     raise ValueError("Assignee lacks required tools. Supply the inputs or report the limitation.")
                 calls.append({
                     "provider": task["assignee"], "selection_reason": task["reason"],
+                    **({"model": model} if model else {}),
                     "write_paths": paths, "claim_id": uuid4().hex,
                     "requires": requires,
                     **({"retry_of": previous} if previous else {}),
@@ -4107,6 +4126,7 @@ class RootAgentEngine:
                             task_name=call["task_name"], provider=call["provider"], access=call["access"],
                             objective=call["message"], status="pending", result={
                                 "selection_reason": redact_text(call["selection_reason"])[:300],
+                                **({"model": call["model"]} if call.get("model") else {}),
                                 "parent_agent_id": current.parent_id, "write_paths": call["write_paths"],
                                 "timeout_seconds": call["timeout_seconds"], "batch_id": current.budget.batch_id,
                                 **({"retry_of": call["retry_of"]} if call.get("retry_of") else {}),
@@ -4119,7 +4139,9 @@ class RootAgentEngine:
                 for index, (call, claim) in enumerate(zip(calls, claims)):
                     schedule(call, context, current, claim, index)
                 rollback.pop_all()
-            return {"tasks": [{"task_name": name, "status": "running"} for name in names]}
+            return {"tasks": [{"task_name": call["task_name"], "status": "running",
+                               **({"model": call["model"]} if call.get("model") else {})}
+                              for call in calls]}
 
         if recovery:
             # Only the original caller can collect these jobs. Each restarted
@@ -4151,6 +4173,8 @@ class RootAgentEngine:
                                 message=row.objective, selection_reason=data["selection_reason"],
                                 write_paths=data["write_paths"], timeout_seconds=data["timeout_seconds"],
                                 requires=saved.get("requires", []), claim_id=uuid4().hex, reservation=row.id)
+                    if data.get("model"):
+                        call["model"] = data["model"]
                     error = data.get("error") or row.latest_message
                     if (row.status == "failed" and data.get("interrupted") and not saved["attempt"]
                             and not data.get("cancelled") and not data.get("execution_success")
@@ -4160,6 +4184,7 @@ class RootAgentEngine:
                             catalog = self._delegation_catalog(project.id, context, current)
                             if row.access not in catalog.get(row.provider, ()):
                                 raise ValueError("原执行者或权限已不可用")
+                            self.runtime.resolve_worker_model(row.provider, call.get("model"))
                             if call["requires"] and not set(call["requires"]).issubset(
                                     self.runtime.delegation_tools_for(row.provider)):
                                 raise ValueError("原执行者已不支持任务所需的工具")
@@ -4425,6 +4450,7 @@ class RootAgentEngine:
         async def execute(tool_call_id: str) -> dict[str, Any]:
             nonlocal owned_id, timeout_limit, resume_note
             provider = str(arguments["provider"])
+            model = self.runtime.resolve_worker_model(provider, arguments.get("model"))
             if delegated:
                 catalog = self._delegation_catalog(project.id, context, delegated)
                 if arguments["access"] not in catalog.get(provider, ()):
@@ -4460,6 +4486,7 @@ class RootAgentEngine:
                 agent = tool_session.get(AgentSession, arguments["reservation"])
                 if (not agent or agent.status != "pending" or agent.project_id != project.id
                         or agent.task_name != task_name or agent.provider != provider
+                        or agent.result.get("model") != arguments.get("model")
                         or agent.access != access or agent.objective != message
                         or agent.result.get("cancelled")
                         or agent.result["parent_agent_id"] != delegated.parent_id
@@ -4482,6 +4509,8 @@ class RootAgentEngine:
             lineage = ({"parent_agent_id": delegated.parent_id, "write_paths": arguments["write_paths"],
                         "batch_id": delegated.budget.batch_id}
                        if delegated else {})
+            if model:
+                lineage["model"] = model
             resume = agent.result.get("resume")
             deadline = monotonic() + timeout_seconds
             effective_limit = timeout_seconds
@@ -4510,6 +4539,7 @@ class RootAgentEngine:
                 selection_reason,
                 initial_activity,
                 step_status="running",
+                selected_model=model,
                 retry_of=previous,
                 task_name=task_name,
                 resume_note=resume_note,
@@ -4552,7 +4582,7 @@ class RootAgentEngine:
             try:
                 workspace = Path(project.workspace_path)
                 instruction = ""
-                options = {}
+                options = {"model": model} if model else {}
                 profile = self.runtime.provider_profiles().get(provider)
                 account = cloud_limits.account(self.settings, provider, profile=profile)
                 timing = self._turn_timings.get(project.id)
@@ -4771,6 +4801,7 @@ class RootAgentEngine:
             await self._flush_progress_snapshots(project.id)
             return {
                 **delivery,
+                **({"model": model} if model else {}),
                 "success": result.success and not delivery,
                 "provider": provider,
                 "selection_reason": selection_reason,
@@ -4830,6 +4861,8 @@ class RootAgentEngine:
         ]
         if len(task_names) != len(agents) or len(set(task_names)) != len(task_names):
             raise ValueError("Each parallel external agent needs a unique task_name")
+        for item in agents:
+            self.runtime.resolve_worker_model(item["provider"], item.get("model"))
 
         # Keep the committed call ID available without holding a connection
         # while the batch awaits its workers.
@@ -4860,6 +4893,7 @@ class RootAgentEngine:
                         {
                             "success": False,
                             "provider": str(agent_arguments.get("provider") or ""),
+                            **({"model": agent_arguments["model"]} if agent_arguments.get("model") else {}),
                             "task_name": str(agent_arguments.get("task_name") or ""),
                             "error": _compact_text(
                                 redact_text(str(raw_result)), limit=4_000
@@ -5320,6 +5354,7 @@ class RootAgentEngine:
         retry_of: str | None = None,
         timeout_limit: int | None = None,
         resume_note: str | None = None,
+        selected_model: str | None = None,
     ) -> None:
         """Update the shared progress card from actual external CLI events."""
         def task_label(name: str) -> str:
@@ -5349,9 +5384,10 @@ class RootAgentEngine:
         if state is not None:
             display = worker_display(provider)
             profile = self.runtime.provider_profiles().get(provider, {})
-            model = worker_model(provider, profile, self.settings)
             execution_key = f"external:{agent_id}"
-            is_new_execution = execution_key not in state.agent_executions
+            existing = state.agent_executions.get(execution_key)
+            model = selected_model or (existing and existing.model) or worker_model(provider, profile, self.settings)
+            is_new_execution = existing is None
             running_before = any(
                 execution.status == "running"
                 for execution in state.agent_executions.values()

@@ -11,6 +11,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -434,11 +435,21 @@ class AgentRuntime(ABC):
         """Return model-visible, non-secret provider selection metadata."""
         return {provider: {} for provider in self.available_providers()}
 
+    def resolve_worker_model(self, provider: str, requested: str | None = None) -> str | None:
+        """Only accept a model advertised for this worker and its current route."""
+        profile = self.provider_profiles().get(provider, {})
+        if requested is None:
+            return profile.get("model") if profile.get("models") else None
+        if not isinstance(requested, str) or requested not in profile.get("models", ()):
+            raise ValueError("Model unavailable for this assignee. Choose an exact id from profile.models.")
+        return requested
+
 
 class _ProcessRuntime(AgentRuntime):
     """All worker instances share task IDs so a different instance can cancel a task."""
 
     _processes: dict[str, asyncio.subprocess.Process]
+    model: str | None = None
 
     def cancel(self, task_id: str) -> None:
         proc = self._processes.pop(task_id, None)
@@ -977,7 +988,14 @@ class RuntimeRouter(AgentRuntime):
         provider = preferred_provider or self.provider_for(agent_type)
         logger.info("runtime route agent_type=%s provider=%s", agent_type, provider)
         try:
-            result = await self.providers[provider].execute(agent_type, *args, **kwargs)
+            worker = self.providers[provider]
+            if (requested := kwargs.pop("model", None)) is not None:
+                model = self.resolve_worker_model(provider, requested)
+                # Bind this invocation only. Keep the shared process registry for cancellation.
+                if model != getattr(worker, "model", None):
+                    worker = copy(worker)
+                    worker.model = model
+            result = await worker.execute(agent_type, *args, **kwargs)
             self._attach_runtime_attempts(
                 result,
                 [self._runtime_attempt(provider, result)],
@@ -1009,6 +1027,7 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
     # at call time instead of module import time.
     from mac_system.agents.claude_worker import ClaudeCodeRuntime
     from mac_system.agents.codex_worker import CodexRuntime
+    from mac_system.agents.ds_models import ds_worker_alternative
     from mac_system.agents.kimi_worker import KimiCodeRuntime
     from mac_system.agents.pi_worker import PiRuntime
 
@@ -1064,7 +1083,7 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
             raise ValueError(
                 f"Configured runtime provider is unavailable for {agent}: {selected}"
             )
-    profile_fields = ("description", "mode", "model", "provider")
+    profile_fields = ("description", "mode", "provider")
     provider_profiles = {
         provider: {
             field: runtime_cfg.get(provider, {}).get(field)
@@ -1073,6 +1092,16 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
         }
         for provider in providers
     }
+    for name, worker in providers.items():
+        if not worker.model:
+            continue
+        alternate = runtime_cfg.get(name, {}).get("alternate_model") or ds_worker_alternative(
+            settings, name, worker.model
+        )
+        models = [worker.model]
+        if isinstance(alternate, str) and alternate.strip() and alternate.strip() != worker.model:
+            models.append(alternate.strip())
+        provider_profiles[name].update(model=worker.model, models=models)
     return RuntimeRouter(
         providers,
         assignments,

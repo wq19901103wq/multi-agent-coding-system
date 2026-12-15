@@ -199,6 +199,15 @@ def effective_channel(settings, provider: str, choice: str | None) -> str | None
     return _base_url_channel(base)
 
 
+def ds_worker_alternative(settings, provider: str, model: str) -> str | None:
+    """Offer Pro only on known DS routes. Do not change a worker's billing channel."""
+    if provider not in DS_PROVIDERS or model not in {"deepseek-flash", ds_model_name("flash")}:
+        return None
+    if effective_channel(settings, provider, None) or (provider == "dsh" and not settings.deepseek_base_url):
+        return ds_model_name("pro")
+    return None
+
+
 def alternate_channel(
     settings, provider: str, choice: str | None, *, exclude: set | frozenset = frozenset(),
 ) -> str | None:
