@@ -22,7 +22,7 @@ def test_configured_external_codex_uses_sol(tmp_path):
 
     command = runtime.build_command("read-only check", tmp_path, ["Read"])
 
-    assert command[command.index("--model") + 1] == "gpt-6.1-sol"
+    assert command[command.index("--model") + 1] == "gpt-6.2-sol"
 
 
 def test_optional_nulls_are_omitted_without_changing_required_values():

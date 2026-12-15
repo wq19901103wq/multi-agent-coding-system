@@ -455,7 +455,9 @@ MAC 派工默认使用独立会话。派工助手在 `list_agents` 里查看每�
 `profile.models`，每个助手最多列两个模型原名。`profile.model` 是默认值。
 用户指定模型时按指定项执行，否则派工助手可按任务需要在 `delegate_tasks`
 的单项任务中填写 `model`。省略时沿用默认模型，同助手重试省略时保留上次选择。
-例如 Codex 默认用 `gpt-6.1-sol`，也可选 `gpt-6.3-astra`。
+Codex 派工默认用 `gpt-6.2-sol`，需要更强推理能力时可选 `gpt-6.3-astra`。
+这两个原生模型 ID 由 `agent_config.json` 的 `runtimes.codex.model` 和
+`alternate_model` 指定，独立于 Codex 自身的默认模型。
 选择仅影响本次派工，不改变项目主助手、计费渠道和权限。模型不可用时报告错误。
 
 Codex 到 Kimi 的故障接管默认关闭。用户明确启用后，一个 Codex 执行周期可接管一次。

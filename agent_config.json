@@ -16,7 +16,7 @@
     "codex": {
       "enabled": true,
       "mode": "headless_cli",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "alternate_model": "gpt-6.3-astra",
       "description": "External ephemeral Codex CLI. Prefer native Codex subagents for ordinary delegation; use this only when isolated CLI execution adds value."
     },

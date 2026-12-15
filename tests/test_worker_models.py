@@ -14,7 +14,7 @@ from mac_system.models import AgentSession
 from tests.test_root_agent import _dispatch_fixture, _job, root_context
 
 
-SOL, ASTRA = "gpt-6.1-sol", "gpt-6.3-astra"
+SOL, ASTRA = "gpt-6.2-sol", "gpt-6.3-astra"
 FLASH, PRO = "deepseek-v4-flash", "deepseek-v4-pro"
 
 
@@ -88,7 +88,7 @@ async def test_models_isolated_parallel_rejected_before_reservation_and_visible(
     assert profiles["codex"]["model"] == SOL and profiles["codex"]["models"] == [SOL, ASTRA]
     first = _job("first", "codex")
     second = dict(_job("second", "codex"), model=ASTRA)
-    for invalid in (PRO, "high", "--model", "astra"):
+    for invalid in (PRO, "gpt-6.1-sol", "high", "--model", "astra"):
         with pytest.raises(ValueError, match="Model unavailable"):
             await send("bad", first, dict(second, model=invalid), action="start")
     assert not session.exec(select(AgentSession)).all()
