@@ -79,8 +79,10 @@ async def test_project_limit_spans_batches_and_releases_on_cancel(root_context, 
     try:
         await asyncio.wait_for(wait_for_queue(), 3)
         assert calls == ["codex"]
-        with pytest.raises(RuntimeError, match="设置未更改"):
-            await engine.multi_agent_mode(project.id, "8")
+        await engine.multi_agent_mode(project.id, "8")
+        await engine.multi_agent_mode(project.id, "native")
+        assert await engine.multi_agent_mode(project.id) == ("native", False)
+        assert cloud_limits.project_capacity(engine.settings, project) == {"limit": 1, "running": 1, "waiting": 1}
         other = Project(id="independent", workspace_path=project.workspace_path)
         async with cloud_limits.project_slot(engine.settings, other, nested=False, deadline=None, on_wait=None):
             assert cloud_limits.project_capacity(engine.settings, other)["running"] == 1
@@ -108,3 +110,77 @@ async def test_nested_project_limit_cannot_deadlock_or_bypass_parent(root_contex
     _, _, send = _dispatch_fixture(root_context, "dsh", run)
     result = await asyncio.wait_for(send("one", _job("outer", "claude_code")), 4)
     assert result["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_context", ["pooled"], indirect=True)
+async def test_turn_settings_survive_recovery_and_apply_once_on_next_turn(root_context, tmp_path):
+    from sqlmodel import Session
+    from mac_system.agents.root_runtime import ProjectLeadRuntimeRegistry, TurnResult
+    from mac_system.core.root_agent import RootAgentEngine
+
+    session, engine = root_context
+    project_id = "proj-root"
+    engine.settings.agent_config_path = tmp_path / "agents.json"
+    engine.settings.volcengine_api_key = "test-only-key"
+    engine.store.set_native_thread(project_id, "original")
+    engine.store.set_turn(project_id, turn_id="live", status="waiting_user")
+    with Session(session.get_bind()) as other:
+        commands = RootAgentEngine(other, engine.runtime, engine.settings)
+        await commands.multi_agent_mode(project_id, "8")
+        await commands.set_lead_provider(project_id, "dsh")
+        with pytest.raises(RuntimeError, match="执行助手已变化"):
+            await commands.set_lead_model(project_id, "old-card", expected_provider="codex")
+        await commands.set_lead_model(project_id, "volcengine-flash", expected_provider="dsh")
+        await commands.start_new_thread(project_id)
+        await commands.multi_agent_mode(project_id, "native")
+        await commands.multi_agent_mode(project_id, "6")
+        with pytest.raises(ValueError):
+            await commands.multi_agent_mode(project_id, "19")
+
+    # A write from the running session cannot overwrite settings saved by Feishu.
+    project = session.get(Project, project_id)
+    project.context = {**project.context, "unrelated": "preserved"}
+    row = engine.store.ensure(project_id)
+    assert (row.native_thread_id, row.active_turn_id) == ("original", "live")
+    row.last_user_request = "before shutdown"
+    engine.store.set_turn(project_id, turn_id=None, status="idle", restart_recovery_pending=True)
+    seen = []
+
+    class Lead:
+        thread_id = active_turn_id = active_model = None
+
+        def __init__(self, context):
+            self.context = context
+
+        async def resume_thread(self, thread_id):
+            self.thread_id = thread_id
+            return thread_id
+
+        async def create_thread(self, *, session_start_source=None):
+            assert session_start_source == "clear"
+            self.thread_id = "fresh"
+            return self.thread_id
+
+        async def run_turn(self, text):
+            seen.append((self.thread_id, engine.store.ensure(project_id).provider,
+                         self.context.lead_model, self.context.multi_agent_mode,
+                         cloud_limits.project_limit(project)))
+            return TurnResult(self.thread_id, text, "completed", None, ())
+
+        async def close(self):
+            pass
+
+        def update_bindings(self, **kwargs):
+            pass
+
+    engine._agent_config = {"codex_multi_agent_mode": "proactive"}
+    engine.lead_runtime_registry = ProjectLeadRuntimeRegistry({"codex": Lead, "dsh": Lead})
+    await engine.run(project_id, "recover", request_origin="system_recovery", recovery_thread_id="original")
+    assert seen == [("original", "codex", None, "proactive", 4)]
+    assert engine.store.ensure(project_id).next_turn_settings
+    await engine.run(project_id, "next")
+    assert seen[1] == ("fresh", "dsh", "volcengine-flash", "native", 6)
+    assert not engine.store.ensure(project_id).next_turn_settings
+    assert project.context["unrelated"] == "preserved"
+    assert "root_thread_reset_pending" not in project.context

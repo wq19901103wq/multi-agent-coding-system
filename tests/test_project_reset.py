@@ -287,14 +287,21 @@ async def test_reset_releases_real_project_lock_and_new_message_runs(root_contex
     await entered.wait()
     queued = asyncio.create_task(engine.run("proj-root", "old-queued"))
     await asyncio.sleep(0)
-    if emergency:
-        with pytest.raises(RuntimeError, match="/multi emergency"):
-            await engine.multi_agent_mode("proj-root", "native")
-        await asyncio.wait_for(engine.emergency_native("proj-root"), 1)
-        assert await engine.multi_agent_mode("proj-root") == ("native", False)
-    else:
-        await engine.reset_project_runtime("proj-root")
-    assert old.cancelled() and queued.cancelled()
+    try:
+        if emergency:
+            await engine.multi_agent_mode("proj-root", "proactive")
+            assert not old.done() and not queued.done()
+            await asyncio.wait_for(engine.emergency_native("proj-root"), 1)
+            assert await engine.multi_agent_mode("proj-root") == ("native", False)
+            assert "codex_multi_agent_mode" not in engine.store.ensure("proj-root").next_context({})
+        else:
+            await engine.reset_project_runtime("proj-root")
+        assert old.cancelled() and queued.cancelled()
+    finally:
+        # Also release the blocked lock waiter if the host witness check fails.
+        queued.cancel()
+        old.cancel()
+        await asyncio.gather(queued, old, return_exceptions=True)
     assert await asyncio.wait_for(engine.run("proj-root", "new"), 1) == "new-result"
     assert seen == ["old", "new"]
 
@@ -719,7 +726,7 @@ async def test_emergency_requires_direct_command_and_reports_unconfirmed_cleanup
 @pytest.mark.asyncio
 async def test_emergency_unsupported_provider_does_not_reset(root_context):
     session, engine = root_context
-    engine.store.switch_provider("proj-root", "kimi_code")
+    engine.store.switch_provider("proj-root", "unsupported")
     with pytest.raises(RuntimeError, match="暂未接入"):
         await engine.emergency_native("proj-root")
     assert not root._PROJECT_RESETTING

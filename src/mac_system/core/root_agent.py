@@ -54,7 +54,7 @@ from mac_system.agents.process_lifecycle import snapshot_host_execution, host_ex
 from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import Settings, load_agent_config
 from mac_system.core import cloud_limits
-from mac_system.core.lock_manager import get_default_lock_manager
+from mac_system.core.lock_manager import ProjectLockManager, get_default_lock_manager
 from mac_system.core.provider_status import record_backend_status, unusable_backend
 from mac_system.core.notification_service import (
     deliver_card,
@@ -259,6 +259,8 @@ class _TurnTiming:
 
 _ROOT_THREADS: dict[str, _RootHandle] = {}
 _ROOT_THREADS_GUARD = threading.Lock()
+# Serialize short command edits across Feishu loops, never wait for a whole turn.
+_SETTINGS_LOCKS = ProjectLockManager()
 _PENDING_USER_REQUESTS: dict[str, _PendingUserRequest] = {}
 _PENDING_USER_REQUESTS_GUARD = threading.Lock()
 _SERVICE_LOOP: asyncio.AbstractEventLoop | None = None
@@ -1516,9 +1518,82 @@ class RootAgentEngine:
             lambda: self.settings, lambda: self._agent_config,
         )
 
+    @asynccontextmanager
+    async def _edit_turn_settings(self, project_id: str):
+        """Edit the saved choices without taking ownership from a running turn."""
+        async with await _SETTINGS_LOCKS.acquire(project_id):
+            async with get_default_lock_manager().try_acquire(project_id) as idle:
+                self.session.expire_all()
+                project = self.service.require_project(project_id)
+                row = self.store.ensure(project_id, provider=(project.context or {}).get("execution_provider"))
+                if (project_id in _PROJECT_RESETTING or (project.context or {}).get("runtime_reset_required")
+                        or row.status == "resetting"):
+                    raise RuntimeError("清理尚未确认，设置未更改。请先用 /reset 确认停止。")
+                pending = dict(row.next_turn_settings or {})
+                current = project.context or {}
+                desired = row.next_context(current)
+                yield row, pending, desired
+                # Only persist keys changed by a command. The active turn can
+                # still change unrelated fields, e.g. during provider failover.
+                changes = {key: desired.get(key) for key in current.keys() | desired.keys()
+                           if current.get(key) != desired.get(key)}
+                if changes:
+                    pending["context"] = changes
+                else:
+                    pending.pop("context", None)
+                if pending.get("provider") == row.provider:
+                    pending.pop("provider")
+                if pending != (row.next_turn_settings or {}):
+                    row.next_turn_settings = pending
+                    row.updated_at = _now()
+                    self.session.commit()
+                if idle and not row.restart_recovery_pending:
+                    await self._apply_turn_settings(project, row)
+
+    async def _apply_turn_settings(self, project: Project, row: RootAgentSession) -> None:
+        """Called with both locks. Attach choices and clear the pending edit atomically."""
+        pending = row.next_turn_settings
+        if not pending or row.status != "idle" or row.active_turn_id is not None:
+            return
+        provider = row.next_provider
+        switching = provider != row.provider
+        old_model = selected_model(provider, project.context)
+        new_model = selected_model(provider, row.next_context(project.context))
+        fresh = pending.get("new_thread") or old_model != new_model
+        if switching or fresh:
+            with _ROOT_THREADS_GUARD:
+                handle = _ROOT_THREADS.get(project.id)
+            if handle is not None:
+                await self._release_root(project.id, handle.runtime)
+                # Closing a transport may yield to an emergency reset.
+                self.session.refresh(project)
+                self.session.refresh(row)
+                if (project.id in _PROJECT_RESETTING or (project.context or {}).get("runtime_reset_required")
+                        or row.status != "idle" or row.active_turn_id or row.next_turn_settings != pending):
+                    raise RuntimeError("会话状态已变化，已保存的设置将在下一轮应用。")
+        old_thread_id = row.native_thread_id
+        if switching:
+            self.store.switch_provider(project.id, provider, commit=False)
+        context = row.next_context(project.context)
+        if fresh:
+            row.native_thread_id = None
+            context["root_thread_reset_pending"] = True
+            meta = {"old_thread_id": old_thread_id, "new_thread_id": None, "replacement_pending": True}
+            message = "Native thread reset by explicit user command"
+            if old_model != new_model:
+                message = "Project default model changed by explicit user command"
+                meta.update(old_model=old_model, new_model=new_model, provider=provider)
+            self.session.add(EventLog(project_id=project.id, level="INFO", message=message, meta=meta))
+        project.context = context
+        project.updated_at = row.updated_at = _now()
+        row.next_turn_settings = {}
+        self.session.commit()
+
     def _project_multi_agent_mode(self, project: Project) -> tuple[str, bool]:
-        # Keep the existing key so project overrides survive provider changes.
-        override = (project.context or {}).get("codex_multi_agent_mode")
+        return self._mode_from_context(project.context or {})
+
+    def _mode_from_context(self, context: dict) -> tuple[str, bool]:
+        override = context.get("codex_multi_agent_mode")
         if override in ("native", "proactive"):
             return override, False
         default = self._agent_config.get("codex_multi_agent_mode")
@@ -1539,26 +1614,16 @@ class RootAgentEngine:
             raise ValueError(f"项目并发上限应为 1–{cloud_limits.MAX_PROJECT_LIMIT} 的整数，设置未更改。")
         if not setting and action not in ("status", "native", "proactive", "default"):
             raise ValueError("未知派工模式，设置未更改。")
-        async with get_default_lock_manager().try_acquire(project_id) as acquired:
+        if action == "status":
             self.session.expire_all()
             project = self.service.require_project(project_id)
-            durable = self.session.exec(
-                select(RootAgentSession).where(RootAgentSession.project_id == project_id)
-            ).first()
-            context = dict(project.context or {})
-            provider = durable.provider if durable else (
-                context.get("execution_provider") or self.store.default_provider
-            )
-            if not self.lead_runtime_registry.supports_mcp(provider):
+            row = self.store.settings_view(project)
+            if not self.lead_runtime_registry.supports_mcp(row.next_provider):
                 raise RuntimeError("当前助手暂未接入 MAC 派工工具，无法使用 `/multi`。")
-            if action == "status":
-                return self._project_multi_agent_mode(project)
-            if project_id in _PROJECT_RESETTING or context.get("runtime_reset_required"):
-                raise RuntimeError("清理尚未确认，设置未更改。请先用 /reset 确认停止。")
-            if not acquired or (durable and (
-                durable.status != "idle" or durable.active_turn_id or durable.restart_recovery_pending
-            )):
-                raise RuntimeError("当前项目仍在处理消息，设置未更改。可等本轮结束，或单独发送 /multi emergency 取消当前执行和排队任务并回退。")
+            return self._mode_from_context(row.next_context(project.context))
+        async with self._edit_turn_settings(project_id) as (row, _, context):
+            if not self.lead_runtime_registry.supports_mcp(row.next_provider):
+                raise RuntimeError("当前助手暂未接入 MAC 派工工具，无法使用 `/multi`。")
             if action == "default":
                 context.pop("codex_multi_agent_mode", None)
                 context.pop(cloud_limits.PROJECT_LIMIT_KEY, None)
@@ -1568,37 +1633,16 @@ class RootAgentEngine:
                 context[cloud_limits.PROJECT_LIMIT_KEY] = int(value)
             else:
                 context["codex_multi_agent_mode"] = action
-            if context != (project.context or {}):
-                project.context = context
-                project.updated_at = _now()
-                self.session.commit()
-            return self._project_multi_agent_mode(project)
+            return self._mode_from_context(context)
 
     async def set_lead_provider(
         self, project_id: str, provider: str
     ) -> tuple[str, str]:
-        """Apply an explicit provider switch only at an idle native boundary."""
-
         if provider not in self.lead_runtime_registry.available_providers():
             raise RuntimeError("该助手尚未接入项目主会话，不能安全切换。")
-        async with get_default_lock_manager().try_acquire(project_id) as acquired:
-            if not acquired:
-                raise RuntimeError(
-                    "当前项目仍在处理消息，本次未切换助手；请等本轮结束后再切换。"
-                )
-            self.session.expire_all()
-            durable = self.store.ensure(project_id)
-            if durable.status != "idle" or durable.active_turn_id is not None:
-                raise RuntimeError(
-                    "当前项目仍在处理消息，本次未切换助手；请等本轮结束后再切换。"
-                )
-            if durable.provider == provider:
-                return provider, provider
-            with _ROOT_THREADS_GUARD:
-                handle = _ROOT_THREADS.get(project_id)
-            if handle is not None:
-                await self._release_root(project_id, handle.runtime)
-            return self.store.switch_provider(project_id, provider)
+        async with self._edit_turn_settings(project_id) as (row, pending, _):
+            pending["provider"] = provider
+            return row.next_provider, provider
 
     async def run(self, project_id: str, trigger: str, **kwargs: Any) -> TurnResult | None:
         async with _project_work(project_id):
@@ -1645,6 +1689,12 @@ class RootAgentEngine:
                 recovery = self.store.get_restart_recovery(project_id)
                 if recovery is None or recovery[0] != recovery_thread_id:
                     return
+            # A recovery continues the interrupted work. A fresh turn consumes
+            # saved settings before checking any reply bound to the old thread.
+            if recovery_thread_id is None and request_origin != "system_recovery":
+                async with await _SETTINGS_LOCKS.acquire(project_id):
+                    self.session.expire_all()
+                    await self._apply_turn_settings(project, self.store.settings_view(project))
             if expected_thread_id and request_origin == "project_owner" and parent_decision_id:
                 decision = self.service.get_project_decision(parent_decision_id)
                 if not decision or decision.project_id != project_id or decision.status != "applied":
@@ -2091,6 +2141,13 @@ class RootAgentEngine:
     def _fence_native(self, project_id: str, witness: dict | None = None) -> None:
         # Update only the control keys. The running turn has a separate
         # Session and may still be recording unrelated project information.
+        self.session.execute(
+            update(RootAgentSession).where(RootAgentSession.project_id == project_id).values(
+                next_turn_settings=func.json_remove(
+                    RootAgentSession.next_turn_settings, "$.context.codex_multi_agent_mode"
+                )
+            ).execution_options(synchronize_session=False)
+        )
         context = func.json_set(
             func.json_remove(Project.context, "$.queued_user_request_ts", "$.auto_recovery_last_attempt_ts"),
             "$.codex_multi_agent_mode", "native",
@@ -2109,7 +2166,10 @@ class RootAgentEngine:
 
     async def emergency_native(self, project_id: str) -> None:
         """Disable MAC dispatch at ingress, even if the owner loop is wedged."""
-        await self.multi_agent_mode(project_id, "status")  # Nonblocking capability check.
+        self.session.expire_all()
+        live = self.store.settings_view(self.service.require_project(project_id))
+        if not self.lead_runtime_registry.supports_mcp(live.provider):
+            raise RuntimeError("当前助手暂未接入 MAC 派工工具，无法使用 `/multi`。")
         # If the owner loop cannot even begin cleanup, a later /reset still
         # needs evidence of which old host must have exited after a restart.
         try:
@@ -2313,114 +2373,28 @@ class RootAgentEngine:
     async def start_new_thread(
         self, project_id: str
     ) -> tuple[str | None, str | None]:
-        """Detach an idle project from its current native Codex thread.
-
-        The replacement ``thread/start`` is deliberately deferred until the next
-        user turn. Codex does not persist an empty rollout, while Feishu message
-        handling and background turns may run on different event loops. Creating
-        and then closing an empty app-server thread here would therefore leave a
-        thread id that the next transport cannot resume.
-        """
-
-        async with get_default_lock_manager().try_acquire(project_id) as acquired:
-            if not acquired:
-                raise RuntimeError("当前项目仍在处理消息，请等本轮结束后再新建会话。")
-            self.session.expire_all()
-            project = self.service.require_project(project_id)
-            durable = self.store.ensure(project_id)
-            if durable.status != "idle" or durable.active_turn_id is not None:
-                raise RuntimeError("当前项目仍在处理消息，请等本轮结束后再新建会话。")
-
-            old_thread_id = durable.native_thread_id
-            with _ROOT_THREADS_GUARD:
-                handle = _ROOT_THREADS.get(project_id)
-            if handle is not None:
-                await self._release_root(project_id, handle.runtime)
-
-            self.store.clear_native_thread(project_id)
-            project.context = {
-                **(project.context or {}),
-                "root_thread_reset_pending": True,
-            }
-            project.updated_at = _now()
-            self.session.add(project)
-            await self.service.log_event(
-                project_id,
-                "INFO",
-                "Native thread reset by explicit user command",
-                {
-                    "old_thread_id": old_thread_id,
-                    "new_thread_id": None,
-                    "replacement_pending": True,
-                },
-            )
-            self.session.commit()
-            return old_thread_id, None
+        """Detach at an idle boundary. Never create an empty native thread."""
+        async with self._edit_turn_settings(project_id) as (row, pending, _):
+            pending["new_thread"] = True
+            return row.native_thread_id, None
 
     async def list_lead_models(self, project_id: str) -> list[dict[str, Any]]:
         project = self.service.require_project(project_id)
-        provider = self.store.ensure(project_id).provider
+        provider = self.store.settings_view(project).next_provider
         return await lead_models(self.settings, provider, Path(project.workspace_path))
 
     async def set_lead_model(
         self, project_id: str, model: str | None, *, expected_provider: str | None = None
     ) -> tuple[str | None, str | None]:
-        """Persist a per-project default model (``/model`` project control).
-
-        A native thread fixes its model at ``thread/start``, so switching the
-        model detaches the current thread like an explicit ``/newthread``:
-        the cached runtime is released, the durable native id is cleared, and
-        the next user turn starts a fresh thread carrying the new model.
-        ``model=None`` restores the built-in default.
-        """
-
-        self.session.expire_all()
-        durable = self.store.ensure(project_id)
-        if durable.status != "idle" or durable.active_turn_id is not None:
-            raise RuntimeError("当前项目仍在处理消息，请等本轮结束后再切换模型。")
-        lock = await get_default_lock_manager().acquire(project_id)
-        async with lock:
-            self.session.expire_all()
-            project = self.service.require_project(project_id)
-            durable = self.store.ensure(project_id)
-            provider = durable.provider
+        """Validate against the selected assistant, including an earlier /agent edit."""
+        async with self._edit_turn_settings(project_id) as (row, _, context):
+            provider = row.next_provider
             if expected_provider is not None and provider != expected_provider:
                 raise RuntimeError("执行助手已变化，请重新发送 `/model`。")
-            if durable.status != "idle" or durable.active_turn_id is not None:
-                raise RuntimeError("当前项目仍在处理消息，请等本轮结束后再切换模型。")
-
-            old_model, next_context = changed_model_context(self.settings, provider, project.context, model)
-            if next_context is None:
-                # Already the effective choice: keep the current conversation
-                # and native thread intact instead of detaching them.
-                return old_model, model
-            old_thread_id = durable.native_thread_id
-            with _ROOT_THREADS_GUARD:
-                handle = _ROOT_THREADS.get(project_id)
-            if handle is not None:
-                await self._release_root(project_id, handle.runtime)
-
-            self.store.clear_native_thread(project_id)
-            project.context = {
-                **next_context,
-                "root_thread_reset_pending": True,
-            }
-            project.updated_at = _now()
-            self.session.add(project)
-            await self.service.log_event(
-                project_id,
-                "INFO",
-                "Project default model changed by explicit user command",
-                {
-                    "old_model": old_model,
-                    "new_model": model,
-                    "provider": provider,
-                    "old_thread_id": old_thread_id,
-                    "new_thread_id": None,
-                    "replacement_pending": True,
-                },
-            )
-            self.session.commit()
+            old_model, updated = changed_model_context(self.settings, provider, context, model)
+            if updated is not None:
+                context.clear()
+                context.update(updated)
             return old_model, model
 
     async def _run_with_failover(

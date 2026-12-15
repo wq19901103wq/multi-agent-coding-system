@@ -54,6 +54,16 @@ class RootSessionStore:
             )
         ).first() is not None
 
+    def settings_view(self, project: Project) -> RootAgentSession:
+        """Reading command state must not create a session or pin its provider."""
+        row = self.session.exec(select(RootAgentSession).where(
+            RootAgentSession.project_id == project.id
+        )).first()
+        return row or RootAgentSession(
+            project_id=project.id,
+            provider=(project.context or {}).get("execution_provider") or self.default_provider,
+        )
+
     def ensure(
         self, project_id: str, provider: str | None = None
     ) -> RootAgentSession:
@@ -101,12 +111,12 @@ class RootSessionStore:
         self.session.add(row)
         return self.set_turn(project_id, turn_id=None, status="idle")
 
-    def switch_provider(self, project_id: str, provider: str) -> tuple[str, str]:
-        """Commit an explicit idle-project provider choice without starting work."""
+    def switch_provider(self, project_id: str, provider: str, *, commit: bool = True) -> tuple[str, str]:
+        """Allow other next-turn settings to commit with the provider change."""
 
         row = self.ensure(project_id)
         if row.status != "idle" or row.active_turn_id is not None:
-            raise RuntimeError("当前项目仍在处理消息，请等本轮结束后再切换助手。")
+            raise RuntimeError("当前项目仍在处理消息，不能直接替换运行中的会话。")
         previous = row.provider
         if previous == provider:
             return previous, provider
@@ -144,7 +154,8 @@ class RootSessionStore:
             meta={"from_provider": previous, "to_provider": provider,
                   "old_thread_id": old_thread_id},
         ))
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return previous, provider
 
     def can_prepare_provider_handoff(

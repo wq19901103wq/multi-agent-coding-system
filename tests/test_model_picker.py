@@ -233,8 +233,10 @@ async def test_switch_while_busy_does_not_wait_for_execution_lock(root_context):
     engine.store.set_turn("proj-root", turn_id="active", status="running")
     lock = await root.get_default_lock_manager().acquire("proj-root")
     async with lock:
-        with pytest.raises(RuntimeError, match="仍在处理"):
-            await asyncio.wait_for(engine.set_lead_model("proj-root", "different"), 0.2)
+        await asyncio.wait_for(engine.set_lead_model("proj-root", "different"), 0.2)
+        row = engine.store.ensure("proj-root")
+        assert row.next_context({})["lead_model"] == "different"
+        assert row.active_turn_id == "active"
 
 
 @pytest.mark.asyncio
@@ -268,3 +270,55 @@ async def test_ds_picker_rejects_other_provider_even_with_same_current_model(ctx
     await handle_card_action(ctx, click(value))
     assert not ctx.orchestrator.models_set
     assert "执行助手已变化" in str(ctx.bridge.cards[-1][2])
+
+
+@pytest.mark.asyncio
+async def test_running_project_commands_and_card_share_saved_choices(ctx, monkeypatch):
+    from mac_system.agents.orchestrator import AgentOrchestrator
+
+    project = await ctx.service.create_project(
+        "busy", "feature", "task", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    store = RootSessionStore(ctx.service.session)
+    store.set_native_thread(project.id, "live-thread")
+    store.set_turn(project.id, turn_id="live-turn", status="running")
+    monkeypatch.setattr(root, "load_agent_config", lambda path: {"codex_multi_agent_mode": "proactive"})
+    control = AgentOrchestrator(ctx.service, runtime=None)
+    control.settings = ctx.service.settings
+    control.settings.volcengine_api_key = "test-only-key"
+    for name in ("root_multi_agent_mode", "set_root_provider", "start_new_root_thread", "set_root_model"):
+        setattr(ctx.orchestrator, name, getattr(control, name))
+
+    async def send(text):
+        count = len(ctx.bridge.cards)
+        await handle_text_message(ctx, message(text))
+        assert len(ctx.bridge.cards) == count + 1
+        return str(ctx.bridge.cards[-1][2])
+
+    await send("/model")
+    old_choice = choices(ctx.bridge.cards[-1][2])[1]
+    ack = await send("/multi 8")
+    assert "已保存，下一轮生效" in ack and "/multi emergency" not in ack
+    assert "并发上限 **8**" in ack and "并发上限 4" in ack
+    assert "下一轮使用助手原生策略" in await send("/multi native")
+    assert "并发上限 **8**" in await send("/multi")
+    assert "并发上限 **4**" in await send("/multi limit default")
+    assert "原生策略" in await send("/multi")
+    assert "跟随全局默认" in await send("/multi default")
+    assert "执行助手已保存" in await send("/agent dsh")
+    status = await send("/agent")
+    assert "下一轮" in status and "DeepSeek Harness" in status and "Codex" in status
+    await handle_card_action(ctx, click(old_choice))
+    assert "已失效" in str(ctx.bridge.cards[-1][2])
+    ctx.orchestrator.list_root_models = control.list_root_models
+    assert "DSH" in await send("/model")
+    choice = next(o for o in choices(ctx.bridge.cards[-1][2]) if o["model"] == "volcengine-flash")
+    await handle_card_action(ctx, click(choice))
+    assert "模型设置已保存，下一轮生效" in str(ctx.bridge.cards[-1][2])
+    await handle_card_action(ctx, click(choice))
+    assert "已失效" in str(ctx.bridge.cards[-1][2])
+    assert "新对话已安排" in await send("/n")
+    assert "新对话待开始" in await send("/info")
+    row = store.ensure(project.id)
+    assert (row.provider, row.native_thread_id, row.active_turn_id) == ("codex", "live-thread", "live-turn")
+    assert not ctx.orchestrator.steered and not ctx.orchestrator.scheduled

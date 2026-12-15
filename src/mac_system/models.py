@@ -95,8 +95,24 @@ class RootAgentSession(SQLModel, table=True):
     active_history_round_id: Optional[str] = SQLField(default=None, index=True)
     restart_recovery_pending: bool = SQLField(default=False, index=True)
     provider_handoff: dict = SQLField(default_factory=dict, sa_column=Column(JSON))
+    # Kept separate from live Project.context so a running turn (including
+    # restart recovery and its workers) never reads or overwrites future choices.
+    next_turn_settings: dict = SQLField(default_factory=dict, sa_column=Column(JSON))
     created_at: datetime = SQLField(default_factory=datetime.utcnow)
     updated_at: datetime = SQLField(default_factory=datetime.utcnow)
+
+    @property
+    def next_provider(self) -> str:
+        return (self.next_turn_settings or {}).get("provider", self.provider)
+
+    def next_context(self, context: dict | None) -> dict:
+        updated = dict(context or {})
+        for key, value in (self.next_turn_settings or {}).get("context", {}).items():
+            if value is None:
+                updated.pop(key, None)
+            else:
+                updated[key] = value
+        return updated
 
 
 class ProjectHistoryRound(SQLModel, table=True):

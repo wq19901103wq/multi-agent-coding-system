@@ -34,9 +34,8 @@ from mac_system.core.provider_status import status_lines
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
 from mac_system.core.root_agent import ProjectResetError, ProjectThreadChangedError
-from mac_system.agents.ds_models import (
-    DS_PROVIDERS, model_context_key, model_default, read_ds_selection, selection_to_choice,
-)
+from mac_system.agents.ds_models import model_default
+from mac_system.agents.lead_adapters import selected_model, worker_display
 from mac_system.core.workflow_links import build_mobile_workflow_url
 from mac_system.feishu.bridge import FeishuBridge, FeishuBridgeError
 from mac_system.feishu.card import (
@@ -53,7 +52,7 @@ from mac_system.feishu.menu import (
 )
 from mac_system.feishu.models import ButtonAction, TextMessage
 from mac_system.local_files import reader_command
-from mac_system.models import ASYNC_USER_INPUT_STAGE, Approval, Project, ProjectDecision
+from mac_system.models import ASYNC_USER_INPUT_STAGE, Approval, Project, ProjectDecision, RootAgentSession
 from mac_system.utils.redaction import redact_text
 
 
@@ -258,16 +257,22 @@ async def _send_card(
     return message_id or ""
 
 
-def _model_state(ctx: FeishuHandlerContext, project: Project) -> tuple[str, str]:
-    provider = RootSessionStore(
+def _project_session(ctx: FeishuHandlerContext, project: Project) -> RootAgentSession:
+    return RootSessionStore(
         ctx.service.session, default_provider=ctx.service.settings.project_lead_provider,
-    ).ensure(project.id).provider
-    context = project.context or {}
-    if provider in DS_PROVIDERS:
-        current = selection_to_choice(read_ds_selection(context, provider))
-    else:
-        current = context.get(model_context_key(provider))
-    return provider, current or model_default(provider)
+    ).settings_view(project)
+
+
+def _model_state(ctx: FeishuHandlerContext, project: Project) -> tuple[str, str | None]:
+    row = _project_session(ctx, project)
+    provider = row.next_provider
+    return provider, selected_model(provider, row.next_context(project.context)) or model_default(provider)
+
+
+def _model_pending(row: RootAgentSession, project: Project) -> bool:
+    return (row.provider != row.next_provider or
+            selected_model(row.provider, project.context) !=
+            selected_model(row.provider, row.next_context(project.context)))
 
 
 async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: Project, page: int = 0) -> None:
@@ -286,7 +291,7 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
     if not models:
         await _send_card(ctx, open_id, "暂无模型选项", "当前助手没有返回可选模型；请检查登录状态后重试 `/model`。", color="orange")
         return
-    ctx.service.session.refresh(project)
+    ctx.service.session.expire_all()
     current_provider, current = _model_state(ctx, project)
     if current_provider != provider:
         await _send_card(ctx, open_id, "模型选项已失效", "执行助手已变化，请重新发送 `/model`。", color="orange")
@@ -299,10 +304,15 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
     current_label = current if current and current != "default" else "助手默认配置"
     catalog_names = {item["model"] for item in models}
     page = max(0, min(page, (len(models) - 1) // 10))
+    row = _project_session(ctx, project)
+    active = ""
+    if _model_pending(row, project):
+        live = selected_model(row.provider, project.context) or model_default(row.provider) or "助手默认配置"
+        active = f"当前会话仍使用 {worker_display(row.provider)} `{live}`，下方为下一轮设置。\n"
     card = build_content_card("选择当前项目模型", (
-        f"**项目**：{project.name or project.id}\n**执行助手**：{assistant}\n**当前默认模型**：`{current_label}`\n\n"
-        f"点击下方模型即可切换。切换会在下一条消息开启新的 {assistant} 对话，"
-        "不携带旧对话上下文；项目文件不变，Owner 模型不变。运行中不能切换。\n"
+        f"{active}**项目**：{project.name or project.id}\n**执行助手**：{assistant}\n**当前默认模型**：`{current_label}`\n\n"
+        f"选择后立即保存。模型变更将在下一轮开启新的 {assistant} 对话，"
+        "不携带旧对话上下文。项目文件和 Owner 模型不变，本轮继续执行。\n"
         + ("选项来自当前 Codex 模型目录" if is_codex else "DS 渠道使用各自账户和额度；接口是否可用以实际请求为准")
         + f"（第 {page + 1}/{(len(models) - 1) // 10 + 1} 页）。"
     ))
@@ -624,8 +634,8 @@ async def _notify_message_queued_behind_question(
     await _send_card(
         ctx,
         actor_open_id or project.feishu_chat_id or ctx.chat_id or "",
-        "消息已收到，但有张问题卡待回答",
-        "你的消息已进入队列，会在问题答复后继续处理。要继续执行，请先处理项目"
+        "消息已排队，等待问题答复",
+        "问题答复后会自动继续处理，无需重发消息。请先处理项目"
         f"「{project.name}」的问题卡：点击卡片上的选项，或引用那张卡片回复你的选择。",
         color="orange",
     )
@@ -1267,7 +1277,7 @@ async def _handle_command(
                 open_id,
                 "MAC 使用帮助",
                 (
-                    "直接发送需求、问题或修改意见即可。\n\n"
+                    "命令只需发一次。能立即生效的操作立即执行，影响当前会话的设置会保存到下一轮。\n\n"
                     "- `/create` 或 `/c` 加需求：新建项目\n"
                     "- `/proj` 或 `/ls`：查看当前聊天项目和可打开的 Git 仓库\n"
                     "- `/use` 或 `/s` 加项目名 / 仓库名 / ID 前缀 / 绝对路径：切换或打开项目\n"
@@ -1357,12 +1367,15 @@ async def _handle_command(
         provider_names = {"codex": "Codex", "kimi_code": "Kimi", "claude_code": "Claude", "dsh": "DeepSeek Harness"}
         requested = argument.casefold()
         if not requested or requested in {"status", "list"}:
-            current = RootSessionStore(ctx.service.session).ensure(project.id).provider
+            row = _project_session(ctx, project)
+            current = row.provider
+            saved = (f"**下一轮**：{provider_names.get(row.next_provider, row.next_provider)}\n\n"
+                     if row.next_provider != current else "")
             backend_lines = status_lines(ctx.service.session, ctx.service.settings)
             await _send_card(
                 ctx, open_id, "当前项目执行助手",
                 f"**项目**：{project.name or project.id}\n\n"
-                f"**当前**：{provider_names.get(current, current)}\n\n"
+                f"**当前**：{provider_names.get(current, current)}\n\n{saved}"
                 "**后端状态**（额度/限流自动记录，约 30 分钟自动过期，成功即恢复）：\n"
                 + "\n".join(backend_lines)
                 + "\n\n发送 `/agent codex`、`/agent kimi` 、`/agent claude` 或 `/agent dsh` 切换后续消息。"
@@ -1385,22 +1398,29 @@ async def _handle_command(
         except RuntimeError as exc:
             await _send_card(ctx, open_id, "暂时无法切换助手", str(exc), color="orange")
             return
-        if previous == current:
+        row = _project_session(ctx, project)
+        if (row.next_turn_settings or {}).get("provider"):
             await _send_card(
-                ctx, open_id, "助手未变化",
-                f"当前项目已使用 {provider_names.get(current, current)}；原会话保持不变。",
+                ctx, open_id, "执行助手已保存",
+                f"本轮继续使用 {provider_names.get(row.provider, row.provider)}，下一轮使用 "
+                f"{provider_names.get(current, current)}。项目目录不变，旧对话历史不会迁移。",
                 color="green",
             )
-            return
-        await _send_card(
-            ctx, open_id, "执行助手已切换",
-            f"**项目**：{project.name or project.id}\n\n"
-            f"**助手**：{provider_names.get(previous, previous)} → "
-            f"{provider_names.get(current, current)}\n\n"
-            "当前任务不会重跑；下一条普通消息进入新助手的项目会话。"
-            "旧助手会话保留，但对话历史不会自动迁移；项目目录保持不变。",
-            color="green",
-        )
+        elif previous == current or row.active_turn_id:
+            await _send_card(
+                ctx, open_id, "执行助手设置已确认",
+                f"当前项目使用 {provider_names.get(current, current)}，原会话保持不变。",
+                color="green",
+            )
+        else:
+            await _send_card(
+                ctx, open_id, "执行助手已切换",
+                f"**项目**：{project.name or project.id}\n\n"
+                f"**助手**：{provider_names.get(previous, previous)} → "
+                f"{provider_names.get(current, current)}\n\n"
+                "下一条普通消息进入新助手的项目会话。保留旧会话和项目目录，对话历史不会迁移。",
+                color="green",
+            )
         return
 
     if command == "/multi":
@@ -1425,19 +1445,31 @@ async def _handle_command(
         label = "MAC 按需派工" if mode == "proactive" else "助手原生策略"
         source = "跟随全局默认" if inherited else "项目单独设置"
         capacity = project_capacity(ctx.service.settings, project)
-        origin = "项目设置" if PROJECT_LIMIT_KEY in (project.context or {}) else "默认"
-        summary = f"子助手并发上限 **{capacity['limit']}**（{origin}）"
-        if mode == "proactive":
-            summary += f" · 已占用 {capacity['running']} · 排队 {capacity['waiting']}"
-        else:
+        row = _project_session(ctx, project)
+        saved = row.next_context(project.context)
+        origin = "项目设置" if PROJECT_LIMIT_KEY in saved else "默认"
+        limit = saved.get(PROJECT_LIMIT_KEY, DEFAULT_PROJECT_LIMIT)
+        changes = (row.next_turn_settings or {}).get("context", {})
+        deferred = PROJECT_LIMIT_KEY in changes or "codex_multi_agent_mode" in changes
+        summary = f"子助手并发上限 **{limit}**（{origin}）"
+        usage_now = f"已占用 {capacity['running']} · 排队 {capacity['waiting']}"
+        if mode == "native":
             summary += " · 切回 MAC 按需派工后生效"
+        if deferred:
+            active = (project.context or {}).get("codex_multi_agent_mode", "全局默认")
+            summary += f"\n\n当前会话沿用 `{active}`，MAC 并发上限 {capacity['limit']} · {usage_now}"
+        elif mode == "proactive":
+            summary += f" · {usage_now}"
         if (project.context or {}).get("runtime_reset_required"):
             source += "，清理未确认，请用 /reset 重试"
+        title = "项目派工模式" if action == "status" else (
+            "派工设置已保存，下一轮生效" if deferred else "派工设置已生效"
+        )
         await _send_card(
-            ctx, open_id, "项目派工模式" if action == "status" else "派工设置已确认",
-            f"**{project.name or project.id}** · {label} `{mode}`（{source}）\n\n"
-            f"{summary}\n\n当前项目中支持 MAC 派工的助手共用此设置。项目空闲时可修改，"
-            f"下一轮生效，保留原会话。云账号并发限制仍然有效。\n\n{usage}",
+            ctx, open_id, title,
+            f"**{project.name or project.id}** · {'下一轮使用' if deferred else ''}{label} `{mode}`（{source}）\n\n"
+            f"{summary}\n\n支持 MAC 派工的助手共用项目设置。运行中也可修改，本轮不受影响。"
+            "云账号并发限制仍然有效。" + (f"\n\n{usage}" if action == "status" else ""),
         )
         return
 
@@ -1693,16 +1725,15 @@ async def _handle_command(
         except RuntimeError as exc:
             await _send_card(ctx, open_id, "暂时无法新建会话", str(exc), color="orange")
             return
+        row = _project_session(ctx, project)
+        deferred = (row.next_turn_settings or {}).get("new_thread")
         await _send_card(
-            ctx,
-            open_id,
-            "当前项目已清空对话",
-            (
-                f"**项目**：{project.name or project.id}\n\n"
-                f"**工作目录**：`{project.workspace_path}`\n\n"
-                "项目和目录保持不变；下一条普通消息会开始新的 Codex 对话，"
-                "不会携带旧对话历史。"
-            ),
+            ctx, open_id, "新对话已安排" if deferred else "当前项目已清空对话",
+            f"**项目**：{project.name or project.id}\n\n"
+            f"**工作目录**：`{project.workspace_path}`\n\n"
+            + ("当前会话继续执行，下一轮开始新对话。" if deferred else
+               f"下一条普通消息会开始新的 {worker_display(row.next_provider)} 对话。")
+            + "项目和目录保持不变，新对话不会携带旧对话历史。",
             color="green",
         )
         return
@@ -1749,7 +1780,16 @@ async def _handle_command(
         except RuntimeError as exc:
             await _send_card(ctx, open_id, "暂时无法切换模型", str(exc), color="orange")
             return
-        if (old_model or default_model) == (requested_model or default_model):
+        row = _project_session(ctx, project)
+        if _model_pending(row, project):
+            await _send_card(
+                ctx, open_id, "模型设置已保存，下一轮生效",
+                f"本轮继续执行。下一轮使用 {assistant} `{requested_label}` 开启新对话。"
+                "项目目录和 Owner 模型不变。",
+                color="green",
+            )
+            return
+        if (old_model or default_model) == (requested_model or default_model) or row.active_turn_id:
             await _send_card(
                 ctx,
                 open_id,
@@ -2026,7 +2066,9 @@ async def _show_current(ctx: FeishuHandlerContext, open_id: str) -> None:
         f"**工作目录**：`{project.workspace_path}`",
         f"**执行状态**：{ {'idle': '空闲', 'running': '执行中', 'owner_reviewing': 'AI 正在判断，你也可以直接选择', 'waiting_user': '等你决定', 'waiting_external': '等待外部结果'}.get(project.execution_status, project.execution_status) }",
     ]
-    reset_pending = bool((project.context or {}).get("root_thread_reset_pending"))
+    row = _project_session(ctx, project)
+    reset_pending = bool((project.context or {}).get("root_thread_reset_pending")
+                         or (row.next_turn_settings or {}).get("new_thread") or _model_pending(row, project))
     if reset_pending:
         lines.append("**对话**：新对话待开始（下一条普通消息创建）")
     profile = (

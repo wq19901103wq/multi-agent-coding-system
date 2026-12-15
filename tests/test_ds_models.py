@@ -405,10 +405,13 @@ async def test_quota_failure_without_alternative_keeps_project_unchanged(root_co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["claude_code", "dsh"])
-async def test_ds_model_switch_rejects_busy_project(root_context, provider):
+async def test_ds_model_switch_saves_for_busy_project(root_context, provider):
     _, engine = root_context
     engine.settings = settings()
     engine.store.ensure("proj-root", provider=provider)
     engine.store.set_turn("proj-root", turn_id="active", status="running")
-    with pytest.raises(RuntimeError, match="仍在处理"):
-        await engine.set_lead_model("proj-root", "volcengine-flash")
+    await engine.set_lead_model("proj-root", "volcengine-flash")
+    row = engine.store.ensure("proj-root")
+    assert read_ds_selection(row.next_context({}), provider) == ("volcengine", "flash")
+    assert row.active_turn_id == "active"
+    assert read_ds_selection(engine.service.require_project("proj-root").context, provider) == (None, None)

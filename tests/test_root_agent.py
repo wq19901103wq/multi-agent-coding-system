@@ -489,7 +489,7 @@ async def test_explicit_project_lead_switch_is_idle_and_does_not_run_turn(root_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["idle", "running"])
-async def test_provider_switch_rejects_busy_lock_immediately(root_context, status):
+async def test_provider_switch_saves_without_waiting_for_turn(root_context, status):
     from mac_system.core.lock_manager import get_default_lock_manager
 
     session, engine = root_context
@@ -499,15 +499,19 @@ async def test_provider_switch_rejects_busy_lock_immediately(root_context, statu
     context = dict(session.get(Project, "proj-root").context)
     lock = await get_default_lock_manager().acquire("proj-root")
     async with lock:
-        with pytest.raises(RuntimeError, match="本次未切换助手"):
-            await asyncio.wait_for(engine.set_lead_provider("proj-root", "codex"), 0.5)
+        assert await asyncio.wait_for(engine.set_lead_provider("proj-root", "codex"), 0.5) == (
+            "kimi_code", "codex"
+        )
         durable = engine.store.ensure("proj-root")
+        assert durable.next_provider == "codex"
         assert durable.provider == "kimi_code"
         assert durable.native_thread_id == "kimi-thread"
         assert durable.status == status
         assert session.get(Project, "proj-root").context == context
     engine.store.set_turn("proj-root", turn_id=None, status="idle")
-    assert await engine.set_lead_provider("proj-root", "codex") == ("kimi_code", "codex")
+    await engine.multi_agent_mode("proj-root", "8")
+    assert engine.store.ensure("proj-root").provider == "codex"
+    assert not engine.store.ensure("proj-root").next_turn_settings
 
 
 @pytest.mark.asyncio
@@ -518,14 +522,15 @@ async def test_provider_switch_checks_durable_state_and_releases_lock(
     _session, engine = root_context
     engine.store.set_native_thread("proj-root", "codex-thread")
     engine.store.set_turn("proj-root", turn_id=turn_id, status=status)
-    with pytest.raises(RuntimeError, match="本次未切换助手"):
-        await engine.set_lead_provider("proj-root", "kimi_code")
+    assert await engine.set_lead_provider("proj-root", "kimi_code") == ("codex", "kimi_code")
     durable = engine.store.ensure("proj-root")
+    assert durable.next_provider == "kimi_code"
     assert durable.provider == "codex"
     assert durable.native_thread_id == "codex-thread"
     assert durable.active_turn_id == turn_id
-    engine.store.set_turn("proj-root", turn_id=None, status="idle")
-    assert await engine.set_lead_provider("proj-root", "kimi_code") == ("codex", "kimi_code")
+    assert await engine.set_lead_provider("proj-root", "codex") == ("kimi_code", "codex")
+    assert not durable.next_turn_settings
+    assert durable.native_thread_id == "codex-thread"
 
 
 @pytest.mark.asyncio
@@ -1895,7 +1900,7 @@ async def test_explicit_new_thread_replaces_history_without_changing_project(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["idle", "running", "waiting_user"])
-async def test_new_thread_rejects_busy_lock_immediately(root_context, status):
+async def test_new_thread_saves_without_waiting_for_turn(root_context, status):
     from mac_system.core.lock_manager import get_default_lock_manager
 
     session, engine = root_context
@@ -1905,9 +1910,9 @@ async def test_new_thread_rejects_busy_lock_immediately(root_context, status):
     context = dict(session.get(Project, "proj-root").context)
     lock = await get_default_lock_manager().acquire("proj-root")
     async with lock:
-        with pytest.raises(RuntimeError, match="当前项目仍在处理消息"):
-            await asyncio.wait_for(engine.start_new_thread("proj-root"), 0.5)
+        await asyncio.wait_for(engine.start_new_thread("proj-root"), 0.5)
         durable = engine.store.ensure("proj-root")
+        assert durable.next_turn_settings["new_thread"]
         assert (durable.native_thread_id, durable.active_turn_id, durable.status) == (
             "original-thread", turn_id, status,
         )
@@ -1915,14 +1920,14 @@ async def test_new_thread_rejects_busy_lock_immediately(root_context, status):
 
 
 @pytest.mark.asyncio
-async def test_explicit_new_thread_rejects_active_turn(root_context):
+async def test_explicit_new_thread_preserves_active_turn(root_context):
     session, engine = root_context
     engine.store.set_turn("proj-root", turn_id="turn-active", status="running")
 
     assert session.get(Project, "proj-root").execution_status == "running"
 
-    with pytest.raises(RuntimeError, match="当前项目仍在处理消息"):
-        await engine.start_new_thread("proj-root")
+    await engine.start_new_thread("proj-root")
+    assert engine.store.ensure("proj-root").next_turn_settings["new_thread"]
 
     assert session.exec(select(RootAgentSession)).one().active_turn_id == "turn-active"
 
@@ -1999,14 +2004,17 @@ async def test_set_lead_model_replaces_thread_and_applies_to_new_runtime(
 
 
 @pytest.mark.asyncio
-async def test_set_lead_model_rejects_active_turn(root_context):
+async def test_set_lead_model_can_revert_pending_choice_without_detaching(root_context):
     session, engine = root_context
     engine.store.set_turn("proj-root", turn_id="turn-active", status="running")
 
-    with pytest.raises(RuntimeError, match="当前项目仍在处理消息"):
-        await engine.set_lead_model("proj-root", "gpt-6-astra")
-
+    await engine.set_lead_model("proj-root", "gpt-6-astra")
+    row = engine.store.ensure("proj-root")
+    assert row.next_context({})["lead_model"] == "gpt-6-astra"
     assert "lead_model" not in (session.get(Project, "proj-root").context or {})
+    assert await engine.set_lead_model("proj-root", None) == ("gpt-6-astra", None)
+    assert not row.next_turn_settings
+    assert row.active_turn_id == "turn-active"
 
 
 @pytest.mark.asyncio
@@ -7205,12 +7213,11 @@ async def test_multi_mode_busy_can_query_but_cannot_interrupt(root_context):
     engine._agent_config = {}
     async with root_agent_module.get_default_lock_manager().try_acquire("proj-root") as held:
         assert held
-        with pytest.raises(RuntimeError, match="设置未更改"):
-            await engine.multi_agent_mode("proj-root", "proactive")
-    engine.store.set_turn("proj-root", turn_id="live", status="running")
-    assert await engine.multi_agent_mode("proj-root") == ("native", True)
-    with pytest.raises(RuntimeError, match="设置未更改"):
         await engine.multi_agent_mode("proj-root", "proactive")
+    engine.store.set_turn("proj-root", turn_id="live", status="running")
+    assert await engine.multi_agent_mode("proj-root") == ("proactive", False)
+    assert engine._project_multi_agent_mode(engine.service.require_project("proj-root")) == ("native", True)
+    await engine.multi_agent_mode("proj-root", "default")
     assert engine.store.ensure("proj-root").active_turn_id == "live"
     assert await engine.multi_agent_mode("proj-root") == ("native", True)
 
