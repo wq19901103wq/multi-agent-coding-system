@@ -865,9 +865,12 @@ def _provider_selection_guidance(
     return "\n".join(lines)
 
 
+_DEFAULT_BATCH_BUDGET = 8
+
+
 @dataclass
 class _DispatchBudget:
-    remaining: int = 8  # Per top-level batch, shared across all branches.
+    remaining: int = _DEFAULT_BATCH_BUDGET  # Shared across all branches of a top-level batch.
     batch_id: str = field(default_factory=lambda: uuid4().hex)
 
 
@@ -1525,7 +1528,16 @@ class RootAgentEngine:
         self, project_id: str, action: str = "status"
     ) -> tuple[str, bool]:
         """Return the project delegation mode and whether it follows the default."""
-        if action not in ("status", "native", "proactive", "default"):
+        if action.startswith("limit "):
+            value = action[6:].strip()
+        else:
+            value = action
+        setting = action == "limit default" or value.isdecimal()
+        if setting and value != "default" and (
+            not re.fullmatch(r"[1-9][0-9]?", value) or int(value) > cloud_limits.MAX_PROJECT_LIMIT
+        ):
+            raise ValueError(f"项目并发上限应为 1–{cloud_limits.MAX_PROJECT_LIMIT} 的整数，设置未更改。")
+        if not setting and action not in ("status", "native", "proactive", "default"):
             raise ValueError("未知派工模式，设置未更改。")
         async with get_default_lock_manager().try_acquire(project_id) as acquired:
             self.session.expire_all()
@@ -1549,6 +1561,11 @@ class RootAgentEngine:
                 raise RuntimeError("当前项目仍在处理消息，设置未更改。可等本轮结束，或单独发送 /multi emergency 取消当前执行和排队任务并回退。")
             if action == "default":
                 context.pop("codex_multi_agent_mode", None)
+                context.pop(cloud_limits.PROJECT_LIMIT_KEY, None)
+            elif action == "limit default":
+                context.pop(cloud_limits.PROJECT_LIMIT_KEY, None)
+            elif setting:
+                context[cloud_limits.PROJECT_LIMIT_KEY] = int(value)
             else:
                 context["codex_multi_agent_mode"] = action
             if context != (project.context or {}):
@@ -3666,6 +3683,11 @@ class RootAgentEngine:
     def _delegation_tools(self, project: Project, scope: _DispatchScope | None = None,
                           *, recovery: _DispatchRecovery | None = None) -> list[DynamicTool]:
         limit = max(10, self.settings.agent_timeout_seconds)
+        # A lower concurrency setting still accepts the usual batch of four,
+        # running excess top-level work in order as slots become available.
+        parallelism = cloud_limits.project_limit(project)
+        batch_size = max(cloud_limits.DEFAULT_PROJECT_LIMIT, parallelism)
+        budget = max(_DEFAULT_BATCH_BUDGET, batch_size)
         text = {"type": "string", "minLength": 1, "pattern": r"\S"}
         fields = {
             "assignee": {**text, "description": "Exact id you chose from list_agents."},
@@ -3713,13 +3735,13 @@ class RootAgentEngine:
                 "summary_only": {"type": "boolean", "description": "For result, omit diffs and baselines. "
                                  "Collect full result before applying."},
                 "task_names": {
-                    "type": "array", "items": text, "minItems": 1, "maxItems": 4, "uniqueItems": True,
+                    "type": "array", "items": text, "minItems": 1, "maxItems": batch_size, "uniqueItems": True,
                     "description": "For action=result alone. Collect ready results in order without waiting. "
                                    "Confirmed applied changes return short receipts. Use task_name for details.",
                 },
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 30},
                 "tasks": {
-                    "type": "array", "minItems": 1, "maxItems": 4,
+                    "type": "array", "minItems": 1, "maxItems": batch_size,
                     "items": {"type": "object", "additionalProperties": False,
                               "properties": fields, "required": required},
                 },
@@ -3727,7 +3749,7 @@ class RootAgentEngine:
         }
 
         def roster(arguments, context):
-            current = scope or _DispatchScope(_DispatchBudget())
+            current = scope or _DispatchScope(_DispatchBudget(budget))
             catalog = self._delegation_catalog(project.id, context, current)
             if not current.budget.remaining:
                 catalog = {}
@@ -3751,6 +3773,8 @@ class RootAgentEngine:
                 "parent_remaining_seconds": (None if current.deadline is None
                                              else max(0, int(current.deadline - monotonic()))),
                 "remaining_tasks_in_batch": current.budget.remaining,
+                "project_capacity": cloud_limits.project_capacity(self.settings, project),
+                "max_tasks_per_call": batch_size,
                 "selection_guidance": _CAPACITY_GUIDANCE,
                 "permitted_write_paths": current.write_paths,
                 **notices(context),
@@ -3991,7 +4015,7 @@ class RootAgentEngine:
 
         async def dispatch(arguments, context):
             jsonschema.validate(arguments, schema)
-            current = scope or _DispatchScope(_DispatchBudget())
+            current = scope or _DispatchScope(_DispatchBudget(budget))
             catalog = self._delegation_catalog(project.id, context, current)
             action = arguments.get("action")
             owner = (context.thread_id, context.turn_id)
@@ -4184,7 +4208,7 @@ class RootAgentEngine:
                     ).where(AgentSession.project_id == project.id,
                             AgentSession.result["batch_id"].as_string().in_({r.result["batch_id"] for r in rows})
                     ).group_by(AgentSession.result["batch_id"].as_string())):
-                        budgets[key] = _DispatchBudget(max(0, 8 - used), key)
+                        budgets[key] = _DispatchBudget(max(0, budget - used), key)
 
             def restore(context):
                 for index, row in enumerate(rows):
@@ -4284,7 +4308,9 @@ class RootAgentEngine:
                         "an available assignee before calling delegate_tasks.",
                         {"type": "object", "properties": {}, "additionalProperties": False},
                         roster, mcp_only=True),
-            DynamicTool("delegate_tasks", "Use action=start with 1–4 tasks to run in the background. "
+            DynamicTool("delegate_tasks", f"Use action=start with 1–{batch_size} tasks to run in the background. "
+                        f"This project shares {parallelism} worker slots across batches and descendants. "
+                        "Check project_capacity in list_agents. Top-level excess work queues within its deadline. "
                         "Completion notices arrive in the active turn or on the next MAC reply as indicated. "
                         "Work in parallel without polling. Group ready results with action=result and task_names. "
                         "Use action=status, result or cancel with one task_name from this caller. "
@@ -4612,13 +4638,18 @@ class RootAgentEngine:
                 if not ancestors and timing and timing.cloud_account:
                     ancestors = (timing.cloud_account,)
 
-                async def waiting():
+                async def waiting(label=account):
                     await self._project_external_agent_activity(
                         project.id, agent.id, provider, selection_reason,
-                        f"{display} 正在等待 {account} 并发名额", step_status="running", task_name=task_name,
+                        f"{display} 正在等待 {label} 并发名额", step_status="running", task_name=task_name,
                     )
 
                 async with AsyncExitStack() as stack:
+                    if delegated:
+                        await stack.enter_async_context(cloud_limits.project_slot(
+                            self.settings, project, nested=delegated.parent_id is not None,
+                            deadline=deadline, on_wait=lambda: waiting("项目"),
+                        ))
                     await stack.enter_async_context(cloud_limits.slot(
                         self.settings, account, ancestors=ancestors, deadline=deadline, on_wait=waiting,
                     ))
@@ -4874,7 +4905,11 @@ class RootAgentEngine:
         """Execute one native batch request as concurrent provider calls."""
 
         agents = arguments.get("agents")
-        if not isinstance(agents, list) or not (1 if delegated else 2) <= len(agents) <= 4:
+        maximum = (max(cloud_limits.DEFAULT_PROJECT_LIMIT, cloud_limits.project_limit(project))
+                   if delegated else 4)
+        if not isinstance(agents, list) or not (1 if delegated else 2) <= len(agents) <= maximum:
+            if delegated:
+                raise ValueError(f"delegate_tasks requires one to {maximum} tasks")
             raise ValueError("run_external_agents requires two to four agent tasks")
         task_names = [
             str(agent.get("task_name") or "")

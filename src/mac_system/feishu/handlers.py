@@ -26,7 +26,10 @@ from mac_system.core.agent_work_items import (
     confirm_item,
     dismiss_item,
 )
-from mac_system.core.cloud_limits import LimitCommandError, limit_command
+from mac_system.core.cloud_limits import (
+    DEFAULT_PROJECT_LIMIT, MAX_PROJECT_LIMIT, PROJECT_LIMIT_KEY, LimitCommandError,
+    limit_command, project_capacity,
+)
 from mac_system.core.provider_status import status_lines
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
@@ -1274,7 +1277,8 @@ async def _handle_command(
                     "- `/agent`：查看项目执行助手；`/agent codex`、`/agent kimi` 切换后续消息\n"
                     "- `/owner` 或 `/ow`：查看 Owner；加 `on` / `off` 可启用或关闭\n"
                     "- `/limit`：查看各计费账号的全局并发；`/limit kimi 1`、`/limit kimi 5` 设置并发，`/limit kimi off` 关闭（仅管理员私聊，全局生效）\n"
-                    "- `/multi` 查看本项目派工模式，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 跟随默认\n"
+                    "- `/multi` 查看本项目派工模式和并发，`/multi 8` 调整并发，`/multi limit default` 恢复默认并发\n"
+                    "- `/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式和并发\n"
                     "- 卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务\n"
                     "- `/new` 或 `/n`：清空当前项目对话（目录不变）\n"
                     "- `/model`：显示可点击的模型选项；也可 `/model 模型名`，`default` 恢复默认\n"
@@ -1405,10 +1409,12 @@ async def _handle_command(
             await _send_card(ctx, open_id, "项目派工模式", "请先创建或切换项目。", color="orange")
             return
         usage = (
+            f"`/multi 8` 设置本项目子助手并发上限（1–{MAX_PROJECT_LIMIT}）。\n"
+            f"`/multi limit default` 只恢复默认并发（{DEFAULT_PROJECT_LIMIT}）。\n"
             "`/multi native` 回退到助手原生策略，仍可使用子 Agent。\n"
             "卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务。\n"
             "`/multi proactive` 恢复 MAC 按需派工。\n"
-            "`/multi default` 跟随全局默认。"
+            "`/multi default` 恢复默认模式和并发。"
         )
         action = argument.casefold() or "status"
         try:
@@ -1418,12 +1424,20 @@ async def _handle_command(
             return
         label = "MAC 按需派工" if mode == "proactive" else "助手原生策略"
         source = "跟随全局默认" if inherited else "项目单独设置"
+        capacity = project_capacity(ctx.service.settings, project)
+        origin = "项目设置" if PROJECT_LIMIT_KEY in (project.context or {}) else "默认"
+        summary = f"子助手并发上限 **{capacity['limit']}**（{origin}）"
+        if mode == "proactive":
+            summary += f" · 已占用 {capacity['running']} · 排队 {capacity['waiting']}"
+        else:
+            summary += " · 切回 MAC 按需派工后生效"
         if (project.context or {}).get("runtime_reset_required"):
             source += "，清理未确认，请用 /reset 重试"
         await _send_card(
             ctx, open_id, "项目派工模式" if action == "status" else "派工设置已确认",
             f"**{project.name or project.id}** · {label} `{mode}`（{source}）\n\n"
-            f"当前项目中支持 MAC 派工的助手共用此设置。更改模式从下一轮生效，保留原会话。\n\n{usage}",
+            f"{summary}\n\n当前项目中支持 MAC 派工的助手共用此设置。项目空闲时可修改，"
+            f"下一轮生效，保留原会话。云账号并发限制仍然有效。\n\n{usage}",
         )
         return
 

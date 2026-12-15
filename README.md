@@ -367,7 +367,8 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 | `/agents` | `/a` | 查看外部 coding-agent 的配置、可用性和能力 |
 | `/agent [codex或kimi或claude或dsh]` | — | 查看或切换项目执行助手；不是调用外部审阅任务 |
 | `/model [选项]` | — | 查看或设置当前项目的模型选项，`/model default` 恢复默认 |
-| `/multi` | — | 查看当前项目的派工模式，Codex、Claude Code、Kimi 和 DSH 共用。用 `/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 跟随全局默认 |
+| `/multi` | — | 查看本项目的派工模式、并发上限、占用和排队数。支持 MAC 派工的主助手共用设置，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式和并发 |
+| `/multi 8` | 1–16 | 项目空闲时调整子助手并发，下一轮生效。默认 4，`/multi limit default` 只恢复默认并发。主助手不占名额，原生模式不受此设置影响，云账号上限独立生效 |
 | `/multi emergency` | — | 卡住时单独发送，停用当前项目的 MAC 派工并取消当前执行和排队任务。保留文件和会话，清理未确认时用 `/reset` 重试 |
 | `/limit` | — | 管理员私聊查看本机各计费账号的使用数、并发上限和排队数。发送 `/limit kimi 1` 调整上限，`/limit kimi off` 取消本地限制 |
 | `/owner [on或off]` | `/ow` | 查看、开启或关闭当前项目 Owner |

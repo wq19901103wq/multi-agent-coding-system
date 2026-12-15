@@ -1,9 +1,10 @@
-"""Host-wide billing limits shared by MAC processes, event loops and projects."""
+"""Separate billing and project limits shared by MAC processes and event loops."""
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,17 @@ from time import monotonic, monotonic_ns
 from uuid import uuid4
 
 from mac_system.agents.billing import CLOUDS, billing_cloud
+
+DEFAULT_PROJECT_LIMIT = 4
+MAX_PROJECT_LIMIT = 16
+PROJECT_LIMIT_KEY = "delegation_concurrency"
+
+
+def project_limit(project) -> int:
+    value = (project.context or {}).get(PROJECT_LIMIT_KEY)
+    if type(value) is int and 1 <= value <= MAX_PROJECT_LIMIT:
+        return value
+    return DEFAULT_PROJECT_LIMIT
 
 
 class CapacityBusy(RuntimeError):
@@ -72,8 +84,8 @@ def account(settings, provider, *, project_context=None, profile=None):
 
 
 @contextmanager
-def _locked(path):
-    directory = path.parent / "cloud-slots"
+def _locked(path, *, project=False):
+    directory = path.parent / ("project-slots" if project else "cloud-slots")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     # No await, network calls or session access inside this short critical section.
     with (directory / ".lock").open("a") as guard:
@@ -114,6 +126,23 @@ def capacity(settings, name):
         return _status(directory, _read(path), name)
 
 
+def _project_key(project):
+    return hashlib.sha256(project.id.encode()).hexdigest()
+
+
+def project_capacity(settings, project):
+    with _locked(config_path(settings), project=True) as directory:
+        used, waiting = _usage(directory, _project_key(project))
+    return {"limit": project_limit(project), "running": used, "waiting": len(waiting)}
+
+
+def project_slot(settings, project, *, nested, deadline, on_wait):
+    # Never queue a child behind its own parent. The parent can be waiting
+    # for the child to finish before it releases its slot.
+    return slot(settings, _project_key(project), project_cap=project_limit(project),
+                wait=not nested, deadline=deadline, on_wait=on_wait)
+
+
 def limit_command(service, open_id: str, argument: str) -> str:
     """A private operator command. Never derive global authority from project membership."""
     path = config_path(service.settings)
@@ -150,7 +179,8 @@ def limit_command(service, open_id: str, argument: str) -> str:
 
 
 @asynccontextmanager
-async def slot(settings, name, *, ancestors=(), deadline=None, on_wait=None, wait=True, stop=None):
+async def slot(settings, name, *, ancestors=(), deadline=None, on_wait=None, wait=True, stop=None,
+               project_cap=None):
     """Acquire in arrival order. Keep counting active clients even while unlimited."""
     if not name:
         yield
@@ -163,18 +193,19 @@ async def slot(settings, name, *, ancestors=(), deadline=None, on_wait=None, wai
                 raise QueueStopped
             if deadline is not None and monotonic() >= deadline:
                 raise asyncio.TimeoutError
-            with _locked(path) as directory:
-                config = _read(path)
+            with _locked(path, project=project_cap is not None) as directory:
+                limit = project_cap if project_cap is not None else _read(path).get("limits", {}).get(name)
                 if handle is None:
                     ticket = directory / f"{name}.{monotonic_ns():022d}-{uuid4().hex}"
                     handle = ticket.open("xb", buffering=0)
                     fcntl.flock(handle, fcntl.LOCK_EX)
                 running, waiting = _usage(directory, name)
-                limit = config.get("limits", {}).get(name)
                 if limit is None or running + waiting.index(ticket) < limit:
                     handle.write(b"1")
                     break
                 if not wait or name in ancestors:
+                    if project_cap is not None:
+                        raise CapacityBusy("项目并发名额已占满，为避免子任务与父任务互相等待，本次未启动。")
                     raise CapacityBusy(f"{name} 并发名额已占满，为避免互相等待，本次未启动。")
             if on_wait:
                 await on_wait()
@@ -185,5 +216,5 @@ async def slot(settings, name, *, ancestors=(), deadline=None, on_wait=None, wai
         if handle is not None:
             # Closing always releases the kernel lease, even when cleanup fails.
             with handle:
-                with _locked(path):
+                with _locked(path, project=project_cap is not None):
                     ticket.unlink(missing_ok=True)

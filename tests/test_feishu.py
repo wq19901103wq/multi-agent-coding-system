@@ -2541,7 +2541,18 @@ async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch
     ctx.service.upsert_pending_intent("ou-user", None, "awaiting_description", chat_id="oc-chat")
     assert "跟随全局默认" in await send("/multi")
     assert ctx.service.get_pending_intent("ou-user", "oc-chat") is None
+    assert "并发上限 **4**（默认）" in await send("/multi status")
+    assert "并发上限 **8**（项目设置）" in await send("/multi 8")
+    assert "已占用 0 · 排队 0" in await send("/multi")
+    for invalid in ("0", "17", "-2", "1.5", "8 extra", "0005"):
+        assert "设置未更改" in await send("/multi " + invalid)
+    assert selected.context["delegation_concurrency"] == 8
+    assert "delegation_concurrency" not in other.context
     assert "原生策略 `native`" in await send("/multi native")
+    assert "切回 MAC 按需派工后生效" in await send("/multi")
+    assert "并发上限 **4**（默认）" in await send("/multi limit default")
+    assert "delegation_concurrency" not in selected.context
+    assert "并发上限 **16**" in await send("/multi 16")
     assert "设置未更改" in await send("/multi typo")
     assert "原生策略 `native`" in await send("/multi status")
     assert selected.context["codex_multi_agent_mode"] == "native"
@@ -2550,11 +2561,13 @@ async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch
     store.switch_provider(selected.id, "claude_code")
     status = await send("/multi")
     assert "原生策略 `native`" in status and "支持 MAC 派工" in status
+    assert "并发上限 **16**" in status
     assert "项目单独设置" in await send("/multi proactive")
     assert selected.context["codex_multi_agent_mode"] == "proactive"
     assert "原生策略 `native`" in await send("/multi native")
     assert "跟随全局默认" in await send("/multi default")
     assert "codex_multi_agent_mode" not in selected.context
+    assert "delegation_concurrency" not in selected.context
     store.switch_provider(selected.id, "dsh")
     assert "跟随全局默认" in await send("/multi")
     store.switch_provider(selected.id, "kimi_code")
