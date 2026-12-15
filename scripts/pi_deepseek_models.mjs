@@ -1,11 +1,14 @@
-// Resolve the account inside Pi. Only public model IDs leave this process.
-import { realpathSync } from "node:fs";
+// Return public model IDs and a host-local marker, never the Pi credential.
+import { createHmac } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const provider = "deepseek";
 const origins = new Set(["https://api.deepseek.com", "https://api.deepseek.com/v1"]);
 
 async function catalog(binary) {
+  const salt = readFileSync(0);
+  if (salt.length !== 32) throw Error("Invalid catalog scope key");
   const sdk = new URL("./index.js", pathToFileURL(realpathSync(binary)));
   const { AuthStorage, ModelRegistry } = await import(sdk.href);
   const auth = AuthStorage.create();
@@ -29,7 +32,8 @@ async function catalog(binary) {
     signal: AbortSignal.timeout(12000),
   });
   if (!response.ok) throw Error("Catalog unavailable");
-  return (await response.json()).data.map(row => row.id);
+  const scope = createHmac("sha256", salt).update("pi:deepseek\0").update(key).digest("hex").slice(0, 32);
+  return { models: (await response.json()).data.map(row => row.id), scope };
 }
 
 try {

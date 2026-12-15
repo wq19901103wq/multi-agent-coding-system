@@ -9,6 +9,11 @@ from scripts import check_worker_models as check
 from scripts.kimi_code_models import current_token
 
 
+@pytest.fixture(autouse=True)
+def private_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(check, "STATE", tmp_path)
+
+
 @pytest.mark.asyncio
 async def test_kimi_renews_only_expiring_credentials():
     expired = SimpleNamespace(expires_at=0, refresh_token="old")
@@ -102,6 +107,32 @@ def test_same_channel_shared_only_on_same_account(settings, monkeypatch):
     assert "fixture" not in json.dumps(second) and "separate" not in json.dumps(second)
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_replaced_account_starts_a_new_baseline_on_the_same_route(settings, monkeypatch, shared):
+    if not shared:
+        settings.anthropic_auth_token = "other"
+    profiles = {"claude_code": {}, "dsh": {}}
+    models = ["previous"]
+    monkeypatch.setattr(check, "ds_catalog", lambda base, key: models.copy())
+    first = check.snapshot(settings, profiles, {}, {}, "first")
+    route = first["workers"]["dsh"]["channel"]
+    models.append("added")
+    second = check.snapshot(settings, profiles, {}, first, "same")
+    assert second["channels"][route]["last_change"]["added"] == ["added"]
+    settings.deepseek_api_key = "replacement"
+    if shared:
+        settings.anthropic_auth_token = settings.deepseek_api_key
+    models.clear()
+    failed = check.snapshot(settings, profiles, {}, second, "offline")
+    assert failed["channels"][route]["status"] == "unverified"
+    models.append("different")
+    fresh = check.snapshot(settings, profiles, {}, failed, "changed")
+    assert fresh["channels"][route]["models"] == ["different"]
+    assert "last_change" not in fresh["channels"][route]
+    assert "replacement" not in json.dumps(fresh)
+    assert (check.STATE / ".scope-key").stat().st_mode & 0o077 == 0
+
+
 def test_pi_cloud_and_local_histories_are_independent(settings, monkeypatch):
     profiles = {"pi": {"provider": "deepseek", "models": ["local-id"]}}
     old = {"workers": {"pi": {"source": "local CLI", "models": ["local-id"]}}}
@@ -141,21 +172,25 @@ def test_pi_sdk_uses_only_its_verified_route(tmp_path, monkeypatch, endpoint, ex
         export const ModelRegistry = { create: () => ({
             getError: () => null,
             getAll: () => [{provider: 'deepseek', baseUrl: process.env.MODEL_BASE}],
-            getApiKeyForProvider: () => 'native',
+            getApiKeyForProvider: () => process.env.PI_TEST_KEY,
         }) };
         global.fetch = async (url, options) => {
             if (url !== 'https://api.deepseek.com/models' || options.redirect !== 'error' ||
                 process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '1' ||
-                options.headers.Authorization !== 'Bearer native') throw Error('wrong channel');
+                options.headers.Authorization !== 'Bearer ' + process.env.PI_TEST_KEY) throw Error('wrong channel');
             return {ok: true, json: async () => ({data: [{id: 'channel-model'}]})};
         };
     """)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unrelated")
+    monkeypatch.setenv("PI_TEST_KEY", "native")
     monkeypatch.setenv("MODEL_BASE", endpoint)
     monkeypatch.setenv("EXPLICIT", str(int(explicit)))
     monkeypatch.setenv("NODE_TLS_REJECT_UNAUTHORIZED", "0")
     if allowed:
-        assert check.pi_deepseek_catalog(binary) == ["channel-model"]
+        first = check.pi_deepseek_catalog(binary)
+        assert first.models == ["channel-model"]
+        monkeypatch.setenv("PI_TEST_KEY", "replacement")
+        assert check.pi_deepseek_catalog(binary).scope != first.scope
     else:
         with pytest.raises(check.subprocess.CalledProcessError):
             check.pi_deepseek_catalog(binary)

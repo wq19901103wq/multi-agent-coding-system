@@ -471,6 +471,8 @@ Claude Code 和 DSH 的 Flash 派工按各自的接口地址匹配 `worker_model
 结果保存在 `.mac/worker-models/latest.json`。按 `channels` 查看各云厂商渠道的
 目录和最近一次增删记录，按 `workers` 查看助手使用的渠道、候选和派工资格。
 Claude Code 和 DSH 共用相同的方舟接口和账号时只查一次。账号不同则分开记录。
+方舟和 DeepSeek 的 API 密钥变更后重新建立基线。报告只保存本机生成的比对标识，
+不记录原始凭据。首次从旧版迁移也会重新建立这些渠道的基线。
 Kimi 使用原生登录，短期凭据过期时通过官方接口续期。无法续期时保留上次的目录。
 
 Pi 使用本机 Pi SDK 的 DeepSeek 认证查询官方目录，独立保留 CLI 离线目录

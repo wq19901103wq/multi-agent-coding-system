@@ -1,6 +1,7 @@
 """Compare MAC worker choices with native catalogs, without starting a model turn."""
 import asyncio
 from functools import partial
+import hmac
 import json
 import os
 from datetime import datetime
@@ -8,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from typing import NamedTuple
 
 import httpx
 
@@ -22,6 +24,28 @@ from mac_system.config import get_agent_config, get_settings
 STATE = ROOT / ".mac" / "worker-models"
 ARK = "https://ark.cn-beijing.volces.com/api/coding"
 DEEPSEEK = "https://api.deepseek.com"
+
+
+class AccountCatalog(NamedTuple):
+    models: list[str]
+    scope: str
+
+
+def scope_key():
+    """Host-local HMAC key, kept out of catalog reports and CLI arguments."""
+    path = STATE / ".scope-key"
+    if not path.exists():
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            stream.write(os.urandom(32))
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise ValueError("Invalid scope key")
+    return key
+
+
+def scoped_ds_catalog(base, key):
+    scope = hmac.digest(scope_key(), f"{base}\0{key}".encode(), "sha256").hex()[:32]
+    return AccountCatalog(ds_catalog(base, key), scope)
 
 
 def ds_catalog(base, key):
@@ -66,9 +90,10 @@ def pi_deepseek_catalog(binary):
     env.pop("NODE_OPTIONS", None)
     result = subprocess.run(
         ["node", Path(__file__).with_name("pi_deepseek_models.mjs"), shutil.which(str(binary))],
-        cwd=Path.home(), env=env, check=True, capture_output=True, text=True, timeout=30,
+        cwd=Path.home(), env=env, input=scope_key(), check=True, capture_output=True, timeout=30,
     )
-    return json.loads(result.stdout)
+    payload = json.loads(result.stdout)
+    return AccountCatalog(payload["models"], payload["scope"])
 
 
 def channel_readers(settings, profiles):
@@ -89,7 +114,7 @@ def channel_readers(settings, profiles):
         elif name == "pi" and cloud == "deepseek":
             fetch = partial(pi_deepseek_catalog, settings.pi_bin)
         elif name in routes and cloud in {"volcengine", "deepseek"}:
-            fetch = partial(ds_catalog, *routes[name])
+            fetch = partial(scoped_ds_catalog, *routes[name])
             # Pi's credential stays inside Pi and cannot be compared to these keys.
             if routes["claude_code"] != routes["dsh"]:
                 cloud = f"{cloud}:{name}"
@@ -109,6 +134,11 @@ def compare(previous, choices, fetch, now):
     report = {"choices": choices}
     try:
         raw = fetch()
+        scope = None
+        if isinstance(raw, AccountCatalog):
+            raw, scope = raw
+            if not isinstance(scope, str) or len(scope) != 32:
+                raise ValueError("Invalid catalog scope")
         if not isinstance(raw, list):
             raise ValueError("Invalid catalog")
         models = sorted(set(raw))
@@ -118,8 +148,13 @@ def compare(previous, choices, fetch, now):
         error = type(exc).__name__
         if isinstance(exc, httpx.HTTPStatusError):
             error = f"HTTP {exc.response.status_code}"
-        retained = {k: previous[k] for k in ("models", "checked_at", "last_change") if k in previous}
+        retained = {k: previous[k] for k in ("scope", "models", "checked_at", "last_change") if k in previous}
         return {**retained, **report, "status": "unverified", "error": error}
+    # A new credential (or a pre-scope report) needs a fresh successful baseline.
+    if previous.get("scope") != scope:
+        previous = {}
+    if scope:
+        report["scope"] = scope
     report.update(status="ok", models=models, checked_at=now,
                   missing=sorted(set(choices) - set(models)))
     old = previous.get("models")
@@ -151,6 +186,7 @@ def snapshot(settings, profiles, delegation, previous, now):
         row = {**channels[channel], "choices": choices, "channel": channel,
                "delegation": name in delegation, "source": "provider"}
         del row["workers"]
+        row.pop("scope", None)
         if row["status"] == "ok":
             row["missing"] = sorted(set(choices) - set(row["models"]))
         if name == "pi":
