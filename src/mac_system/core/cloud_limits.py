@@ -136,11 +136,22 @@ def project_capacity(settings, project):
     return {"limit": project_limit(project), "running": used, "waiting": len(waiting)}
 
 
-def project_slot(settings, project, *, nested, deadline, on_wait):
+@asynccontextmanager
+async def project_slot(settings, project, *, nested, deadline, on_wait):
     # Never queue a child behind its own parent. The parent can be waiting
     # for the child to finish before it releases its slot.
-    return slot(settings, _project_key(project), project_cap=project_limit(project),
-                wait=not nested, deadline=deadline, on_wait=on_wait)
+    queued_at = None
+
+    async def queued():
+        nonlocal queued_at
+        queued_at = monotonic()
+        if on_wait:
+            await on_wait()
+
+    async with slot(settings, _project_key(project), project_cap=project_limit(project),
+                    wait=not nested, deadline=deadline, on_wait=queued):
+        # Exclude startup and subsequent billing-account waits.
+        yield 0 if queued_at is None else round(1000 * (monotonic() - queued_at))
 
 
 def limit_command(service, open_id: str, argument: str) -> str:

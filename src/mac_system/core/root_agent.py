@@ -4646,10 +4646,13 @@ class RootAgentEngine:
 
                 async with AsyncExitStack() as stack:
                     if delegated:
-                        await stack.enter_async_context(cloud_limits.project_slot(
+                        queue_ms = await stack.enter_async_context(cloud_limits.project_slot(
                             self.settings, project, nested=delegated.parent_id is not None,
                             deadline=deadline, on_wait=lambda: waiting("项目"),
                         ))
+                        lineage.update(project_queue_ms=queue_ms,
+                                       project_limit=cloud_limits.project_limit(project),
+                                       history_round_id=timing.history_round_id if timing else None)
                     await stack.enter_async_context(cloud_limits.slot(
                         self.settings, account, ancestors=ancestors, deadline=deadline, on_wait=waiting,
                     ))

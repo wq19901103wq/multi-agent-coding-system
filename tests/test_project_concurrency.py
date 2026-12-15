@@ -50,6 +50,9 @@ async def test_project_parallel_batch(root_context, tmp_path, limit):
     result = await dispatch.handler({"action": "result", "task_names": names}, context)
     assert [t["task_name"] for t in result["tasks"]] == names
     assert all(t["status"] == "completed" for t in result["tasks"])
+    first = engine.store.get_agent(project.id, names[0])
+    assert first.result["project_queue_ms"] == 0
+    assert first.result["project_limit"] == limit
     assert cloud_limits.project_capacity(engine.settings, project)["running"] == 0
 
 
@@ -86,6 +89,7 @@ async def test_project_limit_spans_batches_and_releases_on_cancel(root_context, 
         release.set()
     result = await send("collect", action="result", task_name="second", wait_seconds=5)
     assert result["status"] == "completed"
+    assert engine.store.get_agent(project.id, "second").result["project_queue_ms"] > 0
     assert calls == ["codex", "dsh"]
     assert cloud_limits.project_capacity(engine.settings, project) == {"limit": 1, "running": 0, "waiting": 0}
 
