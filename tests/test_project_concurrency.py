@@ -114,7 +114,8 @@ async def test_nested_project_limit_cannot_deadlock_or_bypass_parent(root_contex
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("root_context", ["pooled"], indirect=True)
-async def test_turn_settings_survive_recovery_and_apply_once_on_next_turn(root_context, tmp_path):
+@pytest.mark.parametrize("human_first", [False, True])
+async def test_turn_settings_survive_recovery_and_apply_once_on_next_turn(root_context, tmp_path, human_first):
     from sqlmodel import Session
     from mac_system.agents.root_runtime import ProjectLeadRuntimeRegistry, TurnResult
     from mac_system.core.root_agent import RootAgentEngine
@@ -146,6 +147,7 @@ async def test_turn_settings_survive_recovery_and_apply_once_on_next_turn(root_c
     row.last_user_request = "before shutdown"
     engine.store.set_turn(project_id, turn_id=None, status="idle", restart_recovery_pending=True)
     seen = []
+    inputs = []
 
     class Lead:
         thread_id = active_turn_id = active_model = None
@@ -163,6 +165,7 @@ async def test_turn_settings_survive_recovery_and_apply_once_on_next_turn(root_c
             return self.thread_id
 
         async def run_turn(self, text):
+            inputs.append(text)
             seen.append((self.thread_id, engine.store.ensure(project_id).provider,
                          self.context.lead_model, self.context.multi_agent_mode,
                          cloud_limits.project_limit(project)))
@@ -176,8 +179,19 @@ async def test_turn_settings_survive_recovery_and_apply_once_on_next_turn(root_c
 
     engine._agent_config = {"codex_multi_agent_mode": "proactive"}
     engine.lead_runtime_registry = ProjectLeadRuntimeRegistry({"codex": Lead, "dsh": Lead})
+    if human_first:
+        assert not engine.store.pend_queued_request(project_id, "new input")
+        assert engine.store.get_restart_recovery(project_id)[1] == "before shutdown"
+        with pytest.raises(RuntimeError):
+            engine.store.switch_provider(project_id, "dsh")
+        await engine.run(project_id, "new input", actor_open_id="actor")
+        assert "before shutdown" in inputs[0] and inputs[0].count("new input") == 1
+        history = engine.service.get_project_history_rounds(project_id)[-1]
+        assert history.user_instructions[-1]["text"] == "new input"
+        assert history.user_instructions[-1]["actor_open_id"] == "actor"
     await engine.run(project_id, "recover", request_origin="system_recovery", recovery_thread_id="original")
     assert seen == [("original", "codex", None, "proactive", 4)]
+    assert not engine.store.ensure(project_id).restart_recovery_pending
     assert engine.store.ensure(project_id).next_turn_settings
     await engine.run(project_id, "next")
     assert seen[1] == ("fresh", "dsh", "volcengine-flash", "native", 6)

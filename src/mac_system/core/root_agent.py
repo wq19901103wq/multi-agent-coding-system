@@ -1547,13 +1547,14 @@ class RootAgentEngine:
                     row.next_turn_settings = pending
                     row.updated_at = _now()
                     self.session.commit()
-                if idle and not row.restart_recovery_pending:
+                if idle:
                     await self._apply_turn_settings(project, row)
 
     async def _apply_turn_settings(self, project: Project, row: RootAgentSession) -> None:
         """Called with both locks. Attach choices and clear the pending edit atomically."""
         pending = row.next_turn_settings
-        if not pending or row.status != "idle" or row.active_turn_id is not None:
+        if (not pending or row.restart_recovery_pending
+                or row.status != "idle" or row.active_turn_id is not None):
             return
         provider = row.next_provider
         switching = provider != row.provider
@@ -1569,7 +1570,8 @@ class RootAgentEngine:
                 self.session.refresh(project)
                 self.session.refresh(row)
                 if (project.id in _PROJECT_RESETTING or (project.context or {}).get("runtime_reset_required")
-                        or row.status != "idle" or row.active_turn_id or row.next_turn_settings != pending):
+                        or row.restart_recovery_pending or row.status != "idle" or row.active_turn_id
+                        or row.next_turn_settings != pending):
                     raise RuntimeError("会话状态已变化，已保存的设置将在下一轮应用。")
         old_thread_id = row.native_thread_id
         if switching:
@@ -1685,10 +1687,25 @@ class RootAgentEngine:
                 or (scheduled_at and scheduled_at.isoformat() <= context.get("auto_recovery_cancelled_at", ""))
             ):
                 return
+            interrupted = None
             if recovery_thread_id is not None:
                 recovery = self.store.get_restart_recovery(project_id)
                 if recovery is None or recovery[0] != recovery_thread_id:
                     return
+            elif request_origin in {"human", "human_aligned"}:
+                # A human message can win the lock before the scheduled restart.
+                # Resume once on the original thread with that message included.
+                # The later startup job sees the consumed marker and exits.
+                interrupted = self.store.get_restart_recovery(project_id)
+                if interrupted:
+                    recovery_thread_id, previous_request, _, previous_parent = interrupted
+                    history = latest_project_human_context(
+                        self.service, project_id, parent_decision_id=previous_parent,
+                    )
+                    trigger = (
+                        build_restart_recovery_trigger(previous_request, history)
+                        + "\n\n用户最新消息（优先于上面的恢复请求）：\n" + trigger
+                    )
             # A recovery continues the interrupted work. A fresh turn consumes
             # saved settings before checking any reply bound to the old thread.
             if recovery_thread_id is None and request_origin != "system_recovery":
@@ -1748,14 +1765,24 @@ class RootAgentEngine:
                             "选择的全部结果边界。它们共同生效，不得只保留最后一项：]\n"
                             f"{settled_text}"
                         )
-                begun = self.store.begin_turn(
-                    project_id,
-                    user_request=current_user_request,
-                    actor_open_id=actor_open_id,
-                    request_origin=request_origin,
-                    parent_decision_id=parent_decision_id,
-                    reply_context=reply_context,
-                )
+                if interrupted:
+                    begun = self.store.begin_turn(
+                        project_id, user_request=previous_request, request_origin="system_recovery",
+                        parent_decision_id=previous_parent,
+                    )
+                    self.store.append_history_instruction(
+                        project_id, current_user_request, actor_open_id=actor_open_id,
+                        origin=request_origin, reply_context=reply_context,
+                    )
+                else:
+                    begun = self.store.begin_turn(
+                        project_id,
+                        user_request=current_user_request,
+                        actor_open_id=actor_open_id,
+                        request_origin=request_origin,
+                        parent_decision_id=parent_decision_id,
+                        reply_context=reply_context,
+                    )
                 timing = self._turn_timings[project_id]
                 timing.history_round_id = begun.active_history_round_id
                 if recovery_thread_id and begun.active_history_round_id:

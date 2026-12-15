@@ -115,7 +115,7 @@ class RootSessionStore:
         """Allow other next-turn settings to commit with the provider change."""
 
         row = self.ensure(project_id)
-        if row.status != "idle" or row.active_turn_id is not None:
+        if row.status != "idle" or row.active_turn_id is not None or row.restart_recovery_pending:
             raise RuntimeError("当前项目仍在处理消息，不能直接替换运行中的会话。")
         previous = row.provider
         if previous == provider:
@@ -450,7 +450,9 @@ class RootSessionStore:
         """
 
         row = self.ensure(project_id)
-        if row.status != "idle" or row.active_turn_id is not None:
+        # The interrupted request is still live until its continuation starts.
+        # Do not replace its text or authority with a later queued message.
+        if row.status != "idle" or row.active_turn_id is not None or row.restart_recovery_pending:
             return False
         request = str(user_request or "").strip()
         if not request:
