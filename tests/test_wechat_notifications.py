@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import httpx
@@ -366,3 +366,164 @@ async def test_owner_choice_superseded_before_delivery_is_not_sent(service, monk
     assert row.status == "terminal_failed"
     assert row.attempt_count == 0
     assert "resolved" in row.last_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["async", "advice", "changed", "ambiguous", "unbound", "approval"])
+async def test_bound_wechat_number_uses_original_action_once(service, monkeypatch, kind):
+    from unittest.mock import Mock
+    from mac_system.core.wechat_choices import binding_for, route_reply, submit_reply
+    from mac_system.core.wechat_notifications import _account
+    from mac_system.feishu.handlers import FeishuHandlerContext
+    from mac_system.models import EventLog, Question
+
+    account = _account(service)
+    human = service.get_human_id("ou-owner")
+    service.settings.wechat_choice_binding = binding_for(account, human if kind != "unbound" else "someone-else")
+    service.session.add(ProjectUser(project_id="p", open_id="ou-owner", role="owner"))
+    form = user_waiting(service)
+    form.stage = "native_approval" if kind == "approval" else ASYNC_USER_INPUT_STAGE
+    opts = [{"key": "keep", "label": "保留"}, {"key": "go", "label": "继续"}]
+    question = Question(id="q1", interaction_id="q", question_id="1", question="继续还是保留？", options=opts)
+    service.session.add(question)
+    service.session.commit()
+    RootSessionStore(service.session).set_native_thread("p", "native")
+    bridge = AsyncMock()
+    bridge._send_interactive.return_value = "om-original"
+    await deliver_card(service, bridge, dedupe_key="original", project_id="p", recipient_id="oc-demo",
+                       recipient_type="chat_id", intent_type="question", card={},
+                       projection_key="question:q", subject_type="question_interaction", subject_id="q")
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content)["msg"]["item_list"][0]["text_item"]["text"])
+        return httpx.Response(200, json={"ret": 0})
+
+    fake_api(monkeypatch, respond)
+    if kind != "advice":
+        notice = queue(service)
+        await retry_wechat_reminder(service, notice)
+        assert notice.status == "sent"
+        if kind in {"approval", "unbound"}:
+            assert "继续还是保留" not in requests[0]
+            assert "choice" not in notice.payload
+            return
+        assert "1. 保留" in requests[0] and "2. 继续" in requests[0]
+
+    if kind in {"advice", "ambiguous"}:
+        decision = owner_choice(service)
+        decision.options = opts
+        decision.card_message_id = "om-decision"
+        service.session.commit()
+        bridge._send_interactive.return_value = "om-decision"
+        await deliver_card(service, bridge, dedupe_key="advice", project_id="p", recipient_id="oc-demo",
+                           recipient_type="chat_id", intent_type="advice", card={},
+                           subject_id="choice", subject_type="project_decision", lifecycle_status="requires_user")
+        choice = queue_wechat_reminder(service, project_id="p", event_key="decision:choice", decision_id="choice")
+        await retry_wechat_reminder(service, choice)
+        assert "2. 继续" in requests[-1]
+    if kind == "changed":
+        question.options = list(reversed(opts))
+        service.session.commit()
+
+    orchestrator = Mock(rotate_root_progress_for_timeline_event=AsyncMock())
+    ctx = FeishuHandlerContext(bridge, service, orchestrator)
+    async def dispatch(account_id, project_id, payload):
+        assert (account_id, project_id) == ("default", "p")
+        await submit_reply(ctx, project_id, payload)
+
+    send = AsyncMock(side_effect=dispatch)
+    now = int(datetime.now(timezone.utc).timestamp() * 1000) + 100
+    await route_reply(service, account, send, "1", now - 5000, "2")
+    await route_reply(service, account, send, "2", now, "9")
+    send.assert_not_awaited()
+    await route_reply(service, account, send, "3", now, "2")
+    if kind == "changed":
+        send.assert_not_awaited()
+        return
+    if kind == "ambiguous":
+        send.assert_not_awaited()
+        await route_reply(service, account, send, "4", now, "#" + notice.payload["choice"][:6] + " 2")
+    await route_reply(service, account, send, "3", now, "2")
+    send.assert_awaited_once()
+    orchestrator.schedule_root_agent.assert_called_once()
+    if kind == "advice":
+        assert decision.user_override == "继续"
+        assert service.claim_owner_choice("choice", "保留", "ou-owner", "feishu") is None
+    else:
+        assert form.status == "answered"
+        assert service.get_question_answer("q1").answer == "go"
+        assert orchestrator.schedule_root_agent.call_args.kwargs["expected_thread_id"] == "native"
+    event = service.session.exec(select(EventLog).where(EventLog.message == "User choice recorded")).one()
+    assert event.meta["channel"] == "wechat"
+
+
+@pytest.mark.asyncio
+async def test_renewal_uses_last_private_contact_not_outgoing_or_stale_reminder(service, monkeypatch):
+    from mac_system.core.wechat_choices import HOUR, queue_window_warning
+    from mac_system.core.wechat_inbox import _path, _write
+    from mac_system.core.wechat_notifications import _account
+    from scripts import wechat_window
+
+    account = _account(service)
+    path = _path(service, account)
+    now = 1800000000000
+    last = now - 23 * HOUR
+    _write(path, {"context_time": last, "context": "first"})
+    assert queue_window_warning(service, account, now_ms=now - 1) is None
+    assert queue_window_warning(service, account, now_ms=now + HOUR) is None
+    notice = queue_window_warning(service, account, now_ms=now)
+    assert notice.id == queue_window_warning(service, account, now_ms=now + 1000).id
+    assert "续" in notice.payload["text"]
+    _write(path, {"context_time": now, "context": "new"})
+    fake_api(monkeypatch, lambda _: pytest.fail("a renewed window needs no warning"))
+    await retry_wechat_reminder(service, notice)
+    assert notice.status == "terminal_failed"
+    monkeypatch.setattr(wechat_window, "time", lambda: (now + 23 * HOUR) / 1000)
+    target = wechat_window.binding_for(account, "")
+    assert await wechat_window.check(service, "other") == "recipient_changed"
+    async def receive(*_):
+        _write(path, {"context_time": now + 23 * HOUR, "context": "renewed"})
+    monkeypatch.setattr(wechat_window, "receive_choices", receive)
+    assert await wechat_window.check(service, target) == "refreshed"
+    assert await wechat_window.check(service, target) == "not_due"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sent", "rejected", "expired", "unavailable"])
+async def test_window_notifier_sends_once_with_fresh_context(service, monkeypatch, mode):
+    from mac_system.core.wechat_inbox import _path, _write
+    from scripts import wechat_window
+
+    account = wechat_window._account(service)
+    expected = wechat_window.binding_for(account, "")
+    _write(_path(service, account), {"context_time": 1800000000000, "context": "new-context"})
+    now = 1800000000000 + 23.5 * wechat_window.HOUR
+    monkeypatch.setattr(wechat_window, "time", lambda: now / 1000)
+    monkeypatch.setattr("mac_system.core.wechat_notifications.time", lambda: now / 1000)
+    poll = AsyncMock(side_effect=wechat_window.InboxError if mode == "unavailable" else None)
+    monkeypatch.setattr(wechat_window, "receive_choices", poll)
+    desktop = []
+    monkeypatch.setattr(wechat_window.subprocess, "run", lambda args, **kw: desktop.append(args))
+    calls = []
+    def respond(request):
+        calls.append(json.loads(request.content)["msg"])
+        return httpx.Response(200, json={"ret": -2 if mode == "rejected" else 0})
+    fake_api(monkeypatch, respond)
+    if mode == "expired":
+        notice = wechat_window.queue_window_warning(service, account, now_ms=now)
+        now += wechat_window.HOUR
+        await retry_wechat_reminder(service, notice)
+        assert notice.status == "terminal_failed"
+        assert await wechat_window.check(service, expected) == "expired"
+        assert not desktop and not calls
+        return
+    if mode in ("rejected", "unavailable"):
+        for _ in range(2):
+            assert (await wechat_window.check(service, expected)).endswith("desktop_sent")
+        assert len(desktop) == 1 and len(calls) == int(mode == "rejected")
+        return
+    assert await wechat_window.check(service, expected) == "sent"
+    poll.side_effect = wechat_window.InboxError
+    assert await wechat_window.check(service, expected) == "sent"
+    assert not desktop and len(calls) == 1 and calls[0]["context_token"] == "new-context"

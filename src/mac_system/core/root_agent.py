@@ -1628,6 +1628,18 @@ class RootAgentEngine:
                 recovery = self.store.get_restart_recovery(project_id)
                 if recovery is None or recovery[0] != recovery_thread_id:
                     return
+            if expected_thread_id and request_origin == "project_owner" and parent_decision_id:
+                decision = self.service.get_project_decision(parent_decision_id)
+                if not decision or decision.project_id != project_id or decision.status != "applied":
+                    return
+                if (not self.service.is_project_owner_enabled(project_id)
+                        or project.status != "active"
+                        or not self.store.matches_async_card_thread(project_id, expected_thread_id)
+                        or _newer_external_human_round(self.service, project_id, after=decision.created_at)):
+                    self.service.update_project_decision(
+                        decision.id, status="superseded", execution_status="superseded",
+                    )
+                    return
             if expected_thread_id and not self.store.matches_async_card_thread(
                 project_id, expected_thread_id
             ):
@@ -5647,6 +5659,7 @@ class RootAgentEngine:
             {
                 "question_id": str(index),
                 "question": question["title"],
+                "sensitivity": "secret" if question.get("isSecret") else "internal",
                 "options": [
                     {"key": option, "label": option} for option in question["options"]
                 ],
@@ -5712,6 +5725,13 @@ class RootAgentEngine:
                         project_id, interaction_id, account_id, chat_id, event.turn_id,
                     ),
                 )
+            elif self.settings.wechat_choice_binding and not any(
+                q.get("isSecret") for q in item["questions"]
+            ):
+                queue_wechat_reminder(
+                    service, event_key=f"interaction:{interaction_id}",
+                    project_id=project_id, interaction_id=interaction_id,
+                )
 
     async def _review_async_question(
         self, project_id: str, interaction_id: str, account_id: str, chat_id: str,
@@ -5750,10 +5770,12 @@ class RootAgentEngine:
         history = self.session.get(ProjectHistoryRound, round_id) if round_id else None
         instructions = list(history.user_instructions or []) if history else []
 
-        def still_pending() -> bool:
+        def still_current(*, answered: bool = False) -> bool:
             self.session.expire_all()
             return (
-                interaction.status == "pending" and not interaction.selected_options
+                interaction.status == ("answered" if answered else "pending")
+                and (not answered or interaction.resolution_source == "project_owner")
+                and not interaction.selected_options
                 and project.status == "active" and project.feishu_chat_id == chat_id
                 and project.bot_account_id == self.service.bot_account_id
                 and not (project.context or {}).get("runtime_reset_required")
@@ -5764,16 +5786,23 @@ class RootAgentEngine:
                 and (not history or history.user_instructions == instructions)
             )
 
-        if not still_pending():
+        if not still_current():
             return
         questions = [q.model_dump() for q in self.service.get_questions_for_interaction(interaction_id)]
         if not questions or any(q["sensitivity"] == "secret" or not q["options"] for q in questions):
             return
         result = await self._project_owner_decide(project, questions)
-        if result.outcome != "decide" or not still_pending():
+        if not still_current():
+            return
+        if result.outcome != "decide":
+            if self.settings.wechat_choice_binding:
+                queue_wechat_reminder(
+                    self.service, event_key=f"interaction:{interaction_id}",
+                    project_id=project_id, interaction_id=interaction_id,
+                )
             return
         await self.rotate_progress_for_timeline_event(project_id)
-        if not still_pending():
+        if not still_current():
             return
         response = await self._apply_project_owner_decision(
             project, item_id, questions, result, interaction,
@@ -5784,13 +5813,26 @@ class RootAgentEngine:
         # to the same native thread, never as a new instruction from a human.
         lines = [f"{q['question']}\n答复：{result.answers[q['question_id']]}" for q in questions]
         text = "[AI Project Owner 代答，仅在已有授权内继续]\n" + "\n\n".join(lines)
-        self.session.expire_all()
-        if (project.status != "active" or not self.store.matches_async_card_thread(project_id, thread_id)
-                or (root.active_turn_id and root.active_turn_id != turn_id)):
-            return
-        if await self.steer(project_id, text, origin="project_owner", expected_thread_id=thread_id):
-            return
         decision = self.service.get_project_decision_by_request_item_id(project_id, item_id)
+        if not decision:
+            return
+
+        def superseded() -> bool:
+            if still_current(answered=True) and decision.status == "applied":
+                return False
+            if decision.status == "applied":
+                self.service.update_project_decision(
+                    decision.id, status="superseded", execution_status="superseded",
+                )
+            return True
+
+        # Recall, receipt delivery and a rejected steer all yield to human input.
+        if superseded() or await self.steer(
+            project_id, text, origin="project_owner", expected_thread_id=thread_id,
+        ):
+            return
+        if superseded():
+            return
         schedule_root_turn(
             self.bind, self.runtime, self.settings, project_id, text,
             request_origin="project_owner", parent_decision_id=decision.id,

@@ -1,0 +1,256 @@
+"""Route replies to already delivered choices, without interpreting ordinary chat."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import hashlib
+import json
+import logging
+import re
+from time import time
+
+from sqlalchemy.dialects.sqlite import insert
+from sqlmodel import select
+
+from mac_system.core.project_service import ProjectService
+from mac_system.core.wechat_inbox import StaleLoginError, inbox_lock, last_contact_ms, receive_choices
+from mac_system.core.wechat_notifications import _account, _pending_card
+from mac_system.database import session_scope
+from mac_system.feishu.models import ButtonAction
+from mac_system.models import NotificationOutbox, ProcessedEvent, ProjectUser
+from mac_system.utils.redaction import redact_text
+
+logger = logging.getLogger(__name__)
+HOUR = 3_600_000
+
+
+def binding_for(account: dict, human_id: str) -> str:
+    ids = [account["botId"], account["userId"], human_id]
+    return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Choice:
+    digest: str
+    text: str
+    actor: str
+    message_id: str
+    keys: tuple[str, ...]
+    question_id: str | None
+
+
+def choice_for(service, account, notice) -> Choice | None:
+    """Rebuild the exact displayed choice at send, receipt and claim time."""
+    if not notice.project_id or notice.recipient_id != account["userId"]:
+        return None
+    p = service.get_project(notice.project_id)
+    if (not p or p.bot_account_id != notice.bot_account_id or p.status != "active"
+            or p.feishu_chat_type != "p2p" or not p.feishu_chat_id
+            or (p.context or {}).get("runtime_reset_required")):
+        return None
+    owners = service.session.exec(select(ProjectUser.open_id).where(
+        ProjectUser.project_id == p.id, ProjectUser.role == "owner",
+    )).all()
+    if len(owners) != 1:
+        return None
+    actor = owners[0]
+    local = ProjectService(service.session, bot_account_id=p.bot_account_id)
+    binding = binding_for(account, local.get_human_id(actor))
+    if not service.settings.wechat_notifications_enabled or binding != service.settings.wechat_choice_binding:
+        return None
+    interaction_id = notice.payload.get("interaction_id")
+    decision_id = notice.payload.get("decision_id")
+    question_id = None
+    if interaction_id and not decision_id:
+        form = service.get_question_interaction(interaction_id)
+        if (not form or form.project_id != p.id or form.stage not in {"conversation", "async_user_input"}
+                or form.selected_options or form.approval_id):
+            return None
+        card = _pending_card(service, form)
+        questions = service.get_questions_for_interaction(interaction_id)
+        if not card or len(questions) != 1:
+            return None
+        q = questions[0]
+        if q.status != "pending" or q.multiple or q.sensitivity != "internal" or q.secret_env_var:
+            return None
+        question_id, prompt, options = q.question_id, q.question, q.options
+        message_id = card.provider_message_id
+    elif decision_id and not interaction_id:
+        decision = service.get_project_decision(decision_id)
+        if (not decision or decision.project_id != p.id or decision.status != "requires_user"
+                or decision.decision_type != "advice" or not decision.card_message_id
+                or (decision.answer_payload or {}).get("continue_execution")):
+            return None
+        message_id = decision.card_message_id
+        if not service.session.exec(select(NotificationOutbox.id).where(
+            NotificationOutbox.project_id == p.id, NotificationOutbox.status == "sent",
+            NotificationOutbox.recipient_id == p.feishu_chat_id,
+            NotificationOutbox.bot_account_id == p.bot_account_id,
+            NotificationOutbox.provider_message_id == message_id,
+        )).first():
+            return None
+        prompt = f"{decision.question}\n{decision.decision}"
+        options = decision.options
+    else:
+        return None
+    if not options or len(options) > 9 or not all(isinstance(o, dict) for o in options):
+        return None
+    labels = [str(o.get("label") or "").strip() for o in options]
+    keys = tuple(str(o.get("key") or label) if interaction_id else label for o, label in zip(options, labels))
+    if (not all(labels) or len(set(keys)) != len(keys) or len(set(labels)) != len(labels)
+            or any("\n" in label or "\r" in label for label in labels)):
+        return None
+    subject = [binding, p.id, p.bot_account_id, p.feishu_chat_id, actor, message_id,
+               interaction_id, decision_id, question_id, prompt, options]
+    digest = hashlib.sha256(json.dumps(subject, sort_keys=True).encode()).hexdigest()
+    code = digest[:6].upper()
+    lines = [f"MAC · {p.name or p.id}  #{code}", prompt]
+    for n, (label, option) in enumerate(zip(labels, options), 1):
+        detail = option.get("description")
+        lines.append(f"{n}. {label}" + (f"（{detail}）" if detail else ""))
+    lines.append(f"直接回数字。多题同时待答请带题号，如 #{code} 1。")
+    text = "\n".join(lines)
+    if len(text.encode()) > 1800 or redact_text(text) != text:
+        return None
+    return Choice(digest, text, actor, message_id, keys, question_id)
+
+
+def _recent(service, account, now):
+    return service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.channel == "wechat", NotificationOutbox.status == "sent",
+        NotificationOutbox.recipient_id == account["userId"],
+        NotificationOutbox.updated_at >= now - timedelta(hours=24),
+    ).order_by(NotificationOutbox.updated_at.desc())).all()
+
+
+def match_reply(service, account, created_ms: int, text: str, *, now: datetime):
+    parsed = re.fullmatch(r"(?:#?([0-9a-fA-F]{6})\s+)?([1-9])", text.strip())
+    if not parsed:
+        return None
+    code, digit = parsed.groups()
+    incoming = datetime.utcfromtimestamp(created_ms / 1000)
+    if incoming > now + timedelta(seconds=30) or incoming < now - timedelta(hours=24):
+        return None
+    matches = []
+    latest = None
+    for notice in _recent(service, account, now):
+        digest = notice.payload.get("choice")
+        if not digest:
+            continue
+        latest = latest or notice.id
+        if code and not digest.startswith(code.lower()):
+            continue
+        choice = choice_for(service, account, notice)
+        if choice and choice.digest == digest:
+            matches.append((notice, choice))
+    if len(matches) != 1:
+        return None
+    notice, choice = matches[0]
+    if (not code and latest != notice.id) or notice.updated_at >= incoming or int(digit) > len(choice.keys):
+        return None
+    return notice, choice, int(digit) - 1
+
+
+async def submit_reply(ctx, project_id: str, data: dict) -> None:
+    """Runs in the owning Feishu process so native futures and steer stay local."""
+    from mac_system.feishu.handlers import handle_card_action
+
+    service = ctx.service
+    account = _account(service)
+    found = match_reply(service, account, data["created_ms"], data["number"], now=datetime.utcnow())
+    if not found:
+        return
+    notice, choice, index = found
+    if (notice.id != data["notice_id"] or notice.project_id != project_id
+            or notice.bot_account_id != ctx.bot_account_id):
+        return
+    project = service.require_project(project_id)
+    interaction = notice.payload.get("interaction_id")
+    decision = notice.payload.get("decision_id")
+    ctx.choice_channel = "wechat"
+    await handle_card_action(ctx, ButtonAction(
+        open_id=choice.actor, approval_id=interaction or decision, decision_id=decision,
+        action="answer_question_option" if interaction else "select_owner_option",
+        option_key=choice.keys[index], state="ROOT_AGENT_WAITING_USER",
+        extras={"interaction_id": interaction, "question_id": choice.question_id},
+        chat_id=project.feishu_chat_id, chat_type="p2p", message_id=choice.message_id,
+    ))
+
+
+async def route_reply(service, account, dispatch, message_id, created_ms, text):
+    # Ordinary conversation never becomes a command and is never persisted.
+    if not re.fullmatch(r"(?:#?[0-9a-fA-F]{6}\s+)?[1-9]", text.strip()):
+        return
+    key = "wechat-choice:" + hashlib.sha256(
+        json.dumps([account["botId"], account["userId"], message_id]).encode()
+    ).hexdigest()
+    if service.session.get(ProcessedEvent, key):
+        return
+    found = match_reply(service, account, created_ms, text, now=datetime.utcnow())
+    if found:
+        notice, _, _ = found
+        data = {"notice_id": notice.id, "created_ms": created_ms, "number": text.strip()}
+        await dispatch(notice.bot_account_id, notice.project_id, data)
+    # An ambiguous number cannot become valid when another form later closes.
+    service.session.exec(insert(ProcessedEvent).values(
+        event_id=key, event_type="wechat_choice",
+    ).on_conflict_do_nothing())
+    service.session.commit()
+
+
+def queue_window_warning(service, account, *, now_ms: int, commit: bool = True) -> NotificationOutbox | None:
+    """Estimate the reply window from private inbound evidence, never our own sends."""
+    last = last_contact_ms(service, account)
+    if not service.settings.wechat_notifications_enabled or not last or not 23 * HOUR <= now_ms - last < 24 * HOUR:
+        return None
+    deadline = datetime.fromtimestamp((last + 24 * HOUR) / 1000)
+    return service.enqueue_notification(
+        channel="wechat", dedupe_key=f"wechat:renew:{binding_for(account, '')}:{last}", commit=commit,
+        recipient_id=account["userId"], recipient_type="ilink_user_id", intent_type="reminder",
+        payload={"renewal": last, "text": (
+            f"MAC · 微信回复窗口预计在 {deadline:%m-%d %H:%M} 到期。"
+            "请在这个微信对话里回复“续”保持联系。"
+        )},
+    )
+
+
+async def monitor_choices(settings, ws_clients):
+    while True:
+        try:
+            with inbox_lock(settings):
+                await _monitor_choices(settings, ws_clients)
+        except OSError:
+            await asyncio.sleep(30)
+
+
+async def _monitor_choices(settings, ws_clients):
+    from mac_system.feishu.accounts import get_feishu_bot_account
+    from mac_system.feishu.ws_client import _deliver_wechat_choice
+
+    async def dispatch(account_id, project_id, data):
+        if settings.feishu_transport == "websocket":
+            await ws_clients[account_id].submit_wechat_choice(project_id, data)
+        else:
+            await _deliver_wechat_choice(get_feishu_bot_account(settings, account_id), project_id, data)
+
+    while True:
+        delay = 1
+        try:
+            with session_scope() as session:
+                service = ProjectService(session)
+                account = _account(service)
+
+                async def reply(message_id, created_ms, text):
+                    if binding_for(_account(service), "") == binding_for(account, ""):
+                        await route_reply(service, account, dispatch, message_id, created_ms, text)
+
+                await receive_choices(service, reply)
+                queue_window_warning(service, account, now_ms=int(time() * 1000))
+        except StaleLoginError:
+            logger.warning("WeChat login expired, waiting for a renewed login")
+            delay = 3600
+        except Exception as exc:
+            logger.warning("WeChat receive failed (%s)", type(exc).__name__)
+            delay = 30
+        await asyncio.sleep(delay)

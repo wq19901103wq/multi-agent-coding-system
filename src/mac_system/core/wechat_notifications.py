@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import secrets
+from time import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode, urlparse
 
@@ -118,6 +119,14 @@ def _account(service: ProjectService) -> dict:
     return account
 
 
+def ilink_headers(account: dict) -> dict:
+    return {
+        "AuthorizationType": "ilink_bot_token",
+        "Authorization": "Bearer " + account["botToken"],
+        "X-WECHAT-UIN": base64.b64encode(str(secrets.randbits(32)).encode()).decode(),
+    }
+
+
 def queue_wechat_reminder(
     service: ProjectService,
     *,
@@ -127,10 +136,9 @@ def queue_wechat_reminder(
     decision_id: str | None = None,
     card_sent_at: datetime | None = None,
 ) -> NotificationOutbox | None:
-    """Commit a reminder after Owner review, or for a terminal turn failure.
+    """Stage a private reminder without copying question contents to the outbox.
 
-    Do not copy questions, commands, model output or credentials into reminders.
-    Notification errors must not change the native turn's outcome.
+    Numbered choices are rendered only after checking the recipient at delivery.
     """
     if not service.settings.wechat_notifications_enabled:
         return None
@@ -185,7 +193,7 @@ def queue_wechat_reminder(
 
 
 async def retry_wechat_reminder(
-    service: ProjectService, notification: NotificationOutbox
+    service: ProjectService, notification: NotificationOutbox, *, allow_retry: bool = True
 ) -> None:
     """Drain one intent; ambiguous POST results are never automatically resent."""
     if notification.status not in {"pending", "failed"}:
@@ -227,25 +235,37 @@ async def retry_wechat_reminder(
         account = _account(service)
         if account["userId"] != claimed.recipient_id:
             raise ValueError("WeChat recipient changed; refusing queued delivery")
-        state_path = service.settings.wechat_credentials_dir.expanduser() / "state.json"
-        state = json.loads(state_path.read_text())
-        context = (state.get("contextTokens") or {}).get(
-            f"{account['botId']}:{claimed.recipient_id}"
-        )
+        from mac_system.core.wechat_inbox import last_contact_ms, latest_context
+        if payload.get("renewal"):
+            from mac_system.core.wechat_choices import HOUR, binding_for
+            last = last_contact_ms(service, account)
+            if (last != payload["renewal"] or not 23 * HOUR <= int(time() * 1000) - last < 24 * HOUR
+                    or claimed.dedupe_key != f"wechat:renew:{binding_for(account, '')}:{last}"):
+                service.finish_notification(claimed.id, error="Window changed or expired", retryable=False)
+                return
+        context = latest_context(service, account)
+        if not context:
+            state_path = service.settings.wechat_credentials_dir.expanduser() / "state.json"
+            state = json.loads(state_path.read_text())
+            context = (state.get("contextTokens") or {}).get(
+                f"{account['botId']}:{claimed.recipient_id}"
+            )
         if not context:
             claimed.payload = {**payload, "context_rejected": True}
             raise ValueError("WeChat conversation context is unavailable")
         client_id = "mac-" + hashlib.sha256(claimed.id.encode()).hexdigest()[:32]
-        async with httpx.AsyncClient(timeout=15) as client:
+        text = payload["text"]
+        if service.settings.wechat_choice_binding and (decision_id or interaction_id):
+            from mac_system.core.wechat_choices import choice_for
+            choice = choice_for(service, account, claimed)
+            if choice:
+                text = choice.text
+                claimed.payload = {**payload, "choice": choice.digest}
+                service.session.commit()
+        async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
             response = await client.post(
                 account["baseUrl"] + "ilink/bot/sendmessage",
-                headers={
-                    "AuthorizationType": "ilink_bot_token",
-                    "Authorization": "Bearer " + account["botToken"],
-                    "X-WECHAT-UIN": base64.b64encode(
-                        str(secrets.randbits(32)).encode()
-                    ).decode(),
-                },
+                headers=ilink_headers(account),
                 json={
                     "msg": {
                         "from_user_id": "",
@@ -253,7 +273,7 @@ async def retry_wechat_reminder(
                         "client_id": client_id,
                         "message_type": 2,
                         "message_state": 2,
-                        "item_list": [{"type": 1, "text_item": {"text": payload["text"]}}],
+                        "item_list": [{"type": 1, "text_item": {"text": text}}],
                         "context_token": context,
                     },
                     "base_info": {"channel_version": "1.0.0"},
@@ -284,7 +304,7 @@ async def retry_wechat_reminder(
             error = str(exc)
         else:
             error = f"WeChat send failed ({type(exc).__name__}); delivery may be unknown"
-        service.finish_notification(claimed.id, error=error, retryable=retryable)
+        service.finish_notification(claimed.id, error=error, retryable=retryable and allow_retry)
         logger.warning("WeChat reminder failed id=%s: %s", claimed.id, error)
         return
     service.finish_notification(claimed.id, provider_message_id=confirmed_id or client_id)

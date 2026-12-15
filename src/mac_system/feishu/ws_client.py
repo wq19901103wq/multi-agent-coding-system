@@ -170,6 +170,13 @@ async def _deliver_project_message(
         await _deliver_to_root(ctx, project, content)
 
 
+async def _deliver_wechat_choice(account: FeishuBotAccount, project_id: str, data: dict) -> None:
+    from mac_system.core.wechat_choices import submit_reply
+
+    async with _WsHandlerContext(get_settings(), account) as ctx:
+        await submit_reply(ctx, project_id, data)
+
+
 async def _schedule_account_owner_review(
     account: FeishuBotAccount, project_id: str, review_id: str
 ) -> None:
@@ -205,6 +212,8 @@ def _serve_project_messages(
                     handler = _deliver_project_message(account, project_id, content)
                 elif operation == "owner_review":
                     handler = _schedule_account_owner_review(account, project_id, content)
+                elif operation == "wechat_choice":
+                    handler = _deliver_wechat_choice(account, project_id, content)
                 else:
                     raise ValueError("Unknown account process operation")
                 asyncio.run_coroutine_threadsafe(
@@ -359,8 +368,11 @@ class FeishuWebSocketClient:
             self._submit_project_message, project_id, review_id, "owner_review"
         )
 
+    async def submit_wechat_choice(self, project_id: str, data: dict) -> None:
+        await asyncio.to_thread(self._submit_project_message, project_id, data, "wechat_choice")
+
     def _submit_project_message(
-        self, project_id: str, content: str, operation: str = "message"
+        self, project_id: str, content: str | dict, operation: str = "message"
     ) -> None:
         with self._message_lock:
             connection = self._message_connection

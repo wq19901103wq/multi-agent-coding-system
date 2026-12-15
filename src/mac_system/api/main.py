@@ -875,6 +875,10 @@ async def lifespan(app: FastAPI):
         _remind_stale_questions(recovery_bind, settings),
         name="question-reminder",
     )
+    inbox_task = None
+    if settings.wechat_notifications_enabled and settings.wechat_choice_binding:
+        from mac_system.core.wechat_choices import monitor_choices
+        inbox_task = asyncio.create_task(monitor_choices(settings, ws_clients), name="wechat-choices")
     auto_delegation_task = asyncio.create_task(
         _drain_auto_delegations(),
         name="auto-delegation",
@@ -939,6 +943,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if inbox_task:
+            inbox_task.cancel()
+            await asyncio.gather(inbox_task, return_exceptions=True)
         try:
             unconfirmed = await pause_root_progress_for_restart()
             forecast_sent = await _send_shutdown_forecast_cards(unconfirmed)

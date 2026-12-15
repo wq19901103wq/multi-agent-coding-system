@@ -2116,11 +2116,17 @@ async def test_async_question_projects_once_and_retries_through_outbox(root_cont
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["steer", "idle", "defer", "draft", "submitted", "switched", "off", "correction"])
+@pytest.mark.parametrize("case", [
+    "steer", "idle", "defer", "draft", "submitted", "switched", "off", "correction",
+    "late_off", "late_correction",
+])
 async def test_async_question_owner_respects_original_form_and_thread(root_context, monkeypatch, case):
     from unittest.mock import AsyncMock, Mock
 
     session, engine = root_context
+    remind = Mock()
+    monkeypatch.setattr(root_agent_module, "queue_wechat_reminder", remind)
+    monkeypatch.setattr(engine.settings, "wechat_choice_binding", "configured")
     project = session.get(Project, "proj-root")
     project.feishu_chat_id = "oc-chat"
     session.commit()
@@ -2133,6 +2139,13 @@ async def test_async_question_owner_respects_original_form_and_thread(root_conte
     )
     bridge = Mock(_send_interactive=AsyncMock(side_effect=["om-card", "om-receipt", "om-progress"]),
                   delete_message=AsyncMock(), close=AsyncMock())
+    async def on_recall(_):
+        if case == "late_off":
+            engine.service.set_project_owner_enabled("proj-root", False)
+        if case == "late_correction":
+            engine.store.append_history_instruction("proj-root", "请等我决定")
+
+    bridge.delete_message.side_effect = on_recall
     engine.feishu_bridge = bridge
     monkeypatch.setattr("mac_system.feishu.accounts.create_feishu_bridge", lambda *_: bridge)
     schedule = Mock()
@@ -2171,6 +2184,11 @@ async def test_async_question_owner_respects_original_form_and_thread(root_conte
     await root_agent_module._OWNER_REVIEW_TASKS[interaction.id]
     session.expire_all()
     await engine._on_event(project.id, event)
+    if case == "defer":
+        assert remind.call_count == 1
+        assert remind.call_args.kwargs["interaction_id"] == interaction.id
+    else:
+        remind.assert_not_called()
     if case in ("steer", "idle"):
         assert interaction.resolution_source == "project_owner"
         assert session.exec(select(QuestionAnswer)).one().answer == "沿用"
@@ -2178,6 +2196,9 @@ async def test_async_question_owner_respects_original_form_and_thread(root_conte
         bridge.delete_message.assert_awaited_once_with("om-card")
         assert [n.intent_type for n in session.exec(select(NotificationOutbox)).all()
                 if n.intent_type != "progress"] == ["question", "decision"]
+    elif case.startswith("late_"):
+        decision = session.exec(select(ProjectDecision)).one()
+        assert decision.status == decision.execution_status == "superseded"
     else:
         assert interaction.status == ("answered" if case == "submitted" else "pending")
         assert not session.exec(select(ProjectDecision)).all()

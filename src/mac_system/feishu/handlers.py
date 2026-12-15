@@ -206,6 +206,7 @@ class FeishuHandlerContext:
     bot_account_id: str = "default"
     chat_id: str | None = None
     chat_type: str = "p2p"
+    choice_channel: str = "feishu"
 
 
 def _chat_id(ctx: FeishuHandlerContext, open_id: str) -> str:
@@ -2304,15 +2305,15 @@ async def handle_card_action(
                 color="orange",
             )
             return None
-        updated = ctx.service.update_project_decision(
-            decision.id,
-            status="resolved_by_user",
-            user_override=selected,
-            user_choice_actor=action.open_id,
+        updated = ctx.service.claim_owner_choice(
+            decision.id, selected, action.open_id, ctx.choice_channel,
         )
-        ctx.service.set_chat_user_context(
-            _chat_id(ctx, action.open_id), action.open_id, project.id
-        )
+        if updated is None:
+            return None
+        if ctx.choice_channel == "feishu":
+            ctx.service.set_chat_user_context(
+                _chat_id(ctx, action.open_id), action.open_id, project.id
+            )
         if bool((decision.answer_payload or {}).get("embedded_report")):
             # This is still the unresolved event represented by the current
             # result card, so resolving it in place preserves the timeline and
@@ -2859,6 +2860,7 @@ async def _handle_question_action(
                 skipped,
                 action.open_id,
                 commit=False,
+                choice_channel=ctx.choice_channel,
             )
         if approval is None and interaction.approval_id:
             approval = ctx.service.session.get(Approval, interaction.approval_id)

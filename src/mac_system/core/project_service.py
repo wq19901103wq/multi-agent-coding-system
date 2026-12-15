@@ -978,6 +978,21 @@ class ProjectService:
             ).all()
         )
 
+    def claim_owner_choice(self, decision_id: str, selected: str, actor: str, channel: str):
+        """A button and a WeChat number may race. Record exactly one choice."""
+        claimed = self.session.exec(
+            update(ProjectDecision).where(
+                ProjectDecision.id == decision_id, ProjectDecision.status == "requires_user",
+            ).values(status="resolved_by_user")
+        )
+        if not claimed.rowcount:
+            self.session.rollback()
+            return None
+        return self.update_project_decision(
+            decision_id, status="resolved_by_user", user_override=selected,
+            user_choice_actor=actor, choice_channel=channel,
+        )
+
     def update_project_decision(
         self,
         decision_id: str,
@@ -989,6 +1004,7 @@ class ProjectService:
         result_ref: str | None = None,
         increment_execution_rounds: bool = False,
         user_choice_actor: str | None = None,
+        choice_channel: str = "feishu",
         commit: bool = True,
     ) -> ProjectDecision:
         row = self.get_project_decision(decision_id)
@@ -1009,6 +1025,7 @@ class ProjectService:
                         meta={
                             "kind": "user_choice",
                             "source": "project_owner_decision",
+                            "channel": choice_channel,
                             "decision_id": row.id,
                             "source_ref": row.id,
                             "question": row.question,
@@ -3310,6 +3327,7 @@ class ProjectService:
         source_refs: list[str] | None = None,
         commit: bool = True,
         keep_pending: bool = False,
+        choice_channel: str = "feishu",
     ) -> QuestionAnswer:
         question = self.session.get(Question, question_db_id)
         if question is None:
@@ -3346,6 +3364,7 @@ class ProjectService:
                         meta={
                             "kind": "user_choice",
                             "source": "native_question",
+                            "channel": choice_channel,
                             "interaction_id": interaction.id,
                             "question_id": question.id,
                             "question": question.question,

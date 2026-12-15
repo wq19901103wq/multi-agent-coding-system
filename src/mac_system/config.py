@@ -111,6 +111,8 @@ class Settings(BaseSettings):
     wechat_credentials_dir: Path = Field(
         default=Path("~/.mcp-wechat-server"), alias="WECHAT_CREDENTIALS_DIR"
     )
+    # Local digest binds one verified MAC human to an exact iLink bot and recipient.
+    wechat_choice_binding: str = Field(default="", alias="WECHAT_CHOICE_BINDING")
 
     # Git
     git_remote_url: str | None = Field(default=None, alias="GIT_REMOTE_URL")
