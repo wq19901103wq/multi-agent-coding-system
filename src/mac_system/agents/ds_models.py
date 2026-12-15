@@ -199,13 +199,16 @@ def effective_channel(settings, provider: str, choice: str | None) -> str | None
     return _base_url_channel(base)
 
 
-def ds_worker_alternative(settings, provider: str, model: str) -> str | None:
-    """Offer Pro only on known DS routes. Do not change a worker's billing channel."""
-    if provider not in DS_PROVIDERS or model not in {"deepseek-flash", ds_model_name("flash")}:
-        return None
-    if effective_channel(settings, provider, None) or (provider == "dsh" and not settings.deepseek_base_url):
-        return ds_model_name("pro")
-    return None
+def ds_worker_models(settings, provider: str, model: str, by_endpoint: dict) -> tuple[str, str | None]:
+    """Apply a verified pair only to Flash workers on the matching endpoint."""
+    if provider not in DS_PROVIDERS:
+        return model, None
+    base = settings.anthropic_base_url if provider == "claude_code" else settings.deepseek_base_url
+    endpoint = (base or "").rstrip("/")
+    pair = by_endpoint.get(endpoint)
+    if pair and model in {"deepseek-flash", ds_model_name("flash"), pair["model"]}:
+        return pair["model"], pair.get("alternate_model")
+    return model, None
 
 
 def alternate_channel(

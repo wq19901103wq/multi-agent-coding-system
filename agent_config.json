@@ -1,6 +1,12 @@
 {
   "version": "2.0",
   "codex_multi_agent_mode": "proactive",
+  "worker_models_by_endpoint": {
+    "https://ark.cn-beijing.volces.com/api/coding": {
+      "model": "deepseek-v4-1-flash-economy-261017",
+      "alternate_model": "deepseek-v4-1-flash-261017"
+    }
+  },
   "runtimes": {
     "claude_code": {
       "enabled": true,
@@ -10,7 +16,7 @@
     "kimi_code": {
       "enabled": true,
       "mode": "headless_cli",
-      "model": "kimi-code/k3-256k",
+      "model": "kimi-code/k3.1-pro",
       "description": "External Kimi Code CLI. Runs on kimi-cli 1.17.0 (Kimi Code CLI), which replaced the deprecated 1.52.0 line whose wire session crashed at startup. Verified 2026-12-08: initialize, tool calls and complete turns succeed via the native Wire 1.3 protocol."
     },
     "codex": {
@@ -25,7 +31,6 @@
       "mode": "headless_cli",
       "provider": "deepseek",
       "model": "deepseek-v4-flash",
-      "alternate_model": "deepseek-v4-pro",
       "thinking": "high",
       "description": "External Pi CLI using its configured model. Treat it as an independent execution option and use recent measured results when choosing."
     },

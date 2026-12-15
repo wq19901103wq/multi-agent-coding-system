@@ -458,7 +458,21 @@ MAC 派工默认使用独立会话。派工助手在 `list_agents` 里查看每�
 Codex 派工默认用 `gpt-6.2-sol`，需要更强推理能力时可选 `gpt-6.3-astra`。
 这两个原生模型 ID 由 `agent_config.json` 的 `runtimes.codex.model` 和
 `alternate_model` 指定，独立于 Codex 自身的默认模型。
+只有一个合适的型号时省略 `alternate_model`。Kimi 派工使用 `kimi-code/k3.1-pro`，
+本机 Kimi CLI 需要先通过原生 `/model` 同步到这个型号。Pi 仅供外部任务使用，
+沿用本机 Pi 支持的 `deepseek-v4-flash`。
+
+Claude Code 和 DSH 的 Flash 派工按各自的接口地址匹配 `worker_models_by_endpoint`。
+火山方舟 Coding 接口共用 V4.1 Flash 的 Economy 和标准版，使用带版本号的模型 ID。
+未匹配的接口和自定义型号保留原值。项目主助手的 `/model` 选择独立生效。
 选择仅影响本次派工，不改变项目主助手、计费渠道和权限。模型不可用时报告错误。
+
+在仓库根目录执行 `.venv/bin/python -I scripts/check_worker_models.py` 可检查模型更新。
+脚本查询 Codex、Kimi Code 和火山方舟目录，Pi 只读本机 CLI 的离线目录。
+它将当前配置、派工资格、最近一次成功查询和最近一次增删记录保存在
+`.mac/worker-models/latest.json`。首次成功查询建立基线。查询失败时标为
+`unverified`，保留上次成功记录。目录可见性不能证明当前套餐有调用额度。
+巡检不消耗推理额度，也不修改模型选择。
 
 Codex 到 Kimi 的故障接管默认关闭。用户明确启用后，一个 Codex 执行周期可接管一次。
 MAC 先确认旧执行与子进程停止，再记录目标会话和本项目的近期公开进度，通过 outbox 通知用户。

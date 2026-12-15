@@ -1027,7 +1027,7 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
     # at call time instead of module import time.
     from mac_system.agents.claude_worker import ClaudeCodeRuntime
     from mac_system.agents.codex_worker import CodexRuntime
-    from mac_system.agents.ds_models import ds_worker_alternative
+    from mac_system.agents.ds_models import ds_worker_models
     from mac_system.agents.kimi_worker import KimiCodeRuntime
     from mac_system.agents.pi_worker import PiRuntime
 
@@ -1095,9 +1095,10 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
     for name, worker in providers.items():
         if not worker.model:
             continue
-        alternate = runtime_cfg.get(name, {}).get("alternate_model") or ds_worker_alternative(
-            settings, name, worker.model
+        worker.model, alternate = ds_worker_models(
+            settings, name, worker.model, agent_config.get("worker_models_by_endpoint", {})
         )
+        alternate = runtime_cfg.get(name, {}).get("alternate_model") or alternate
         models = [worker.model]
         if isinstance(alternate, str) and alternate.strip() and alternate.strip() != worker.model:
             models.append(alternate.strip())
