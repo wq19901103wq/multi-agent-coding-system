@@ -463,7 +463,7 @@ Codex 派工默认用 `gpt-6.2-sol`，需要更强推理能力时可选 `gpt-6.3
 沿用本机 Pi 支持的 `deepseek-v4-flash`。
 
 Claude Code 和 DSH 的 Flash 派工按各自的接口地址匹配 `worker_models_by_endpoint`。
-火山方舟 Coding 接口共用 V4.1 Flash 的 Economy 和标准版，使用带版本号的模型 ID。
+火山方舟 Coding 接口只提供一个派工候选 `deepseek-v4-1-flash-1214-261214`。
 未匹配的接口和自定义型号保留原值。项目主助手的 `/model` 选择独立生效。
 选择仅影响本次派工，不改变项目主助手、计费渠道和权限。模型不可用时报告错误。
 

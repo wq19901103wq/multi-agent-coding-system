@@ -3,8 +3,7 @@
   "codex_multi_agent_mode": "proactive",
   "worker_models_by_endpoint": {
     "https://ark.cn-beijing.volces.com/api/coding": {
-      "model": "deepseek-v4-1-flash-economy-261017",
-      "alternate_model": "deepseek-v4-1-flash-261017"
+      "model": "deepseek-v4-1-flash-1214-261214"
     }
   },
   "runtimes": {

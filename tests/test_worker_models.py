@@ -17,7 +17,7 @@ from tests.test_root_agent import _dispatch_fixture, _job, root_context
 SOL, ASTRA = "gpt-6.2-sol", "gpt-6.3-astra"
 FLASH, PRO = "deepseek-v4-flash", "deepseek-v4-pro"
 ARK = "https://ark.cn-beijing.volces.com/api/coding"
-ECONOMY, STANDARD = "deepseek-v4-1-flash-economy-261017", "deepseek-v4-1-flash-261017"
+ARK_FLASH = "deepseek-v4-1-flash-1214-261214"
 
 
 @pytest.fixture
@@ -41,9 +41,11 @@ async def test_worker_models_are_native_names_on_the_configured_route(router, tm
     assert profiles["kimi_code"]["models"] == ["kimi-code/k3.1-pro"]
     assert profiles["pi"]["models"] == [FLASH]
     for name in ("claude_code", "dsh"):
-        assert profiles[name]["models"] == [ECONOMY, STANDARD]
-        with pytest.raises(ValueError, match="Model unavailable"):
-            router.resolve_worker_model(name, PRO)
+        assert profiles[name]["models"] == [ARK_FLASH]
+        assert router.resolve_worker_model(name) == ARK_FLASH
+        for removed in (PRO, "deepseek-v4-1-flash-economy-261017", "deepseek-v4-1-flash-261017"):
+            with pytest.raises(ValueError, match="Model unavailable"):
+                router.resolve_worker_model(name, removed)
     for name, profile in profiles.items():
         assert profile["model"] == profile["models"][0]
         default = router.providers[name]
@@ -51,14 +53,14 @@ async def test_worker_models_are_native_names_on_the_configured_route(router, tm
         async def capture(self, agent_type):
             if name == "claude_code":
                 cmd = self._build_command(tmp_path / "instructions", ["Read"], [])
-                assert self._env()["ANTHROPIC_MODEL"] == STANDARD
+                assert self._env()["ANTHROPIC_MODEL"] == ARK_FLASH
                 assert self._env()["ANTHROPIC_BASE_URL"] == ARK + "/"
             else:
                 cmd = self.build_command("probe", tmp_path, ["Read"])
             if name == "dsh":
                 cfg = json.loads((tmp_path / "profiles/mac-worker/cordis.patch.yml").read_text())
                 model = next(x for x in cfg[0]["insert"] if x["id"] == "agent-default-model")["config"]
-                assert model == {"provider": "deepseek-official", "model": STANDARD}
+                assert model == {"provider": "deepseek-official", "model": ARK_FLASH}
                 assert self.base_url == ARK
             else:
                 assert cmd[cmd.index("--model") + 1] == profile["models"][-1]
@@ -76,8 +78,8 @@ def test_worker_models_follow_exact_endpoint_and_keep_custom_defaults():
     from mac_system.agents.ds_models import ds_worker_models
 
     settings = Settings(_env_file=None, ANTHROPIC_BASE_URL=ARK, DEEPSEEK_BASE_URL=ARK + "-other")
-    routes = {ARK: {"model": ECONOMY}}
-    assert ds_worker_models(settings, "claude_code", FLASH, routes) == (ECONOMY, None)
+    routes = {ARK: {"model": ARK_FLASH}}
+    assert ds_worker_models(settings, "claude_code", FLASH, routes) == (ARK_FLASH, None)
     assert ds_worker_models(settings, "claude_code", "custom", routes) == ("custom", None)
     assert ds_worker_models(settings, "dsh", FLASH, routes) == (FLASH, None)
     assert ds_worker_models(settings, "pi", FLASH, routes) == (FLASH, None)
