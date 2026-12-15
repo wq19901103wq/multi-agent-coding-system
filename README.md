@@ -468,11 +468,17 @@ Claude Code 和 DSH 的 Flash 派工按各自的接口地址匹配 `worker_model
 选择仅影响本次派工，不改变项目主助手、计费渠道和权限。模型不可用时报告错误。
 
 在仓库根目录执行 `.venv/bin/python -I scripts/check_worker_models.py` 可检查模型更新。
-脚本查询 Codex、Kimi Code 和火山方舟目录，Pi 只读本机 CLI 的离线目录。
-它将当前配置、派工资格、最近一次成功查询和最近一次增删记录保存在
-`.mac/worker-models/latest.json`。首次成功查询建立基线。查询失败时标为
-`unverified`，保留上次成功记录。目录可见性不能证明当前套餐有调用额度。
-巡检不消耗推理额度，也不修改模型选择。
+结果保存在 `.mac/worker-models/latest.json`。按 `channels` 查看各云厂商渠道的
+目录和最近一次增删记录，按 `workers` 查看助手使用的渠道、候选和派工资格。
+Claude Code 和 DSH 共用相同的方舟接口和账号时只查一次。账号不同则分开记录。
+Kimi 使用原生登录，短期凭据过期时通过官方接口续期。无法续期时保留上次的目录。
+
+Pi 使用本机 Pi SDK 的 DeepSeek 认证查询官方目录，独立保留 CLI 离线目录
+`workers.pi.local`。两边都查到时，`cloud_only` 和 `local_only` 分别列出
+只出现在云端和只出现在本机的原始型号。名称不同可能是别名差异。
+首次查询不会把本机旧目录当成云端历史。单侧失败时标为 `unverified`，
+保留该侧上次成功记录并暂停两边对比。目录可见性不能证明当前套餐有调用额度。
+巡检不发起推理、不修改模型，也不将 Pi 加入日常派工名单。
 
 Codex 到 Kimi 的故障接管默认关闭。用户明确启用后，一个 Codex 执行周期可接管一次。
 MAC 先确认旧执行与子进程停止，再记录目标会话和本项目的近期公开进度，通过 outbox 通知用户。

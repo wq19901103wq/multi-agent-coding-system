@@ -1,6 +1,6 @@
 """Compare MAC worker choices with native catalogs, without starting a model turn."""
 import asyncio
-from functools import lru_cache
+from functools import partial
 import json
 import os
 from datetime import datetime
@@ -14,48 +14,39 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from mac_system.agents.billing import billing_cloud
 from mac_system.agents.codex_adapter import codex_models
 from mac_system.agents.runtime import build_agent_runtime
 from mac_system.config import get_agent_config, get_settings
 
 STATE = ROOT / ".mac" / "worker-models"
 ARK = "https://ark.cn-beijing.volces.com/api/coding"
+DEEPSEEK = "https://api.deepseek.com"
 
 
-@lru_cache(maxsize=2)
-def ark_catalog(base, key):
+def ds_catalog(base, key):
     # Never forward a key to a URL supplied by the model choices or a redirect.
-    if (base or "").rstrip("/") != ARK or not key:
+    if not key:
         raise ValueError("Unsupported endpoint")
-    response = httpx.get(ARK + "/v1/models", headers={"Authorization": f"Bearer {key}"},
+    if base == ARK:
+        url = ARK + "/v1/models"
+    elif base in {DEEPSEEK, DEEPSEEK + "/anthropic"}:
+        url = DEEPSEEK + "/models"
+    else:
+        raise ValueError("Unsupported endpoint")
+    response = httpx.get(url, headers={"Authorization": f"Bearer {key}"},
                          follow_redirects=False, timeout=12)
     response.raise_for_status()
+    if base != ARK:
+        return [m["id"] for m in response.json()["data"]]
     return [m["id"] for m in response.json()["data"] if m["id"].startswith("deepseek-")
             and m.get("status") == "Published" and m.get("api_supported", {}).get("messages")]
 
 
 def kimi_catalog(binary):
-    # Use Kimi's installed auth library. No login, refresh, or token in argv/output.
     python = Path(shutil.which(str(binary))).resolve().with_name("python")
-    query = """
-import asyncio, json
-from kimi_cli.auth.oauth import load_tokens
-from kimi_cli.auth.platforms import get_platform_by_id, list_models
-from kimi_cli.config import get_config_file, load_config
-if not get_config_file().is_file():
-    raise SystemExit(1)
-provider = load_config().providers['managed:kimi-code']
-platform = get_platform_by_id('kimi-code')
-if not (provider.base_url.rstrip('/') == platform.base_url == 'https://api.kimi.com/coding/v1'):
-    raise SystemExit(1)
-if not provider.oauth or provider.oauth.storage != 'file':
-    raise SystemExit(1)
-token = load_tokens(provider.oauth)
-models = asyncio.run(list_models(platform, token.access_token))
-print(json.dumps(['kimi-code/' + m.id for m in models]))
-"""
-    result = subprocess.run([python, "-I", "-c", query], capture_output=True, text=True,
-                            check=True, timeout=18)
+    result = subprocess.run([python, "-I", Path(__file__).with_name("kimi_code_models.py")],
+                            capture_output=True, text=True, check=True, timeout=30)
     return json.loads(result.stdout)
 
 
@@ -70,11 +61,57 @@ def pi_catalog(binary, provider):
             if len(parts := line.split()) >= 2 and parts[0] == provider]
 
 
+def pi_deepseek_catalog(binary):
+    env = {**os.environ, "NODE_TLS_REJECT_UNAUTHORIZED": "1"}
+    env.pop("NODE_OPTIONS", None)
+    result = subprocess.run(
+        ["node", Path(__file__).with_name("pi_deepseek_models.mjs"), shutil.which(str(binary))],
+        cwd=Path.home(), env=env, check=True, capture_output=True, text=True, timeout=30,
+    )
+    return json.loads(result.stdout)
+
+
+def channel_readers(settings, profiles):
+    """Only share a lookup when the endpoint and the actual account agree."""
+    channels = {}
+    workers = {}
+    routes = {
+        "claude_code": ((settings.anthropic_base_url or "").rstrip("/"),
+                        settings.anthropic_auth_token or settings.anthropic_api_key),
+        "dsh": ((settings.deepseek_base_url or "").rstrip("/"), settings.deepseek_api_key),
+    }
+    for name, profile in profiles.items():
+        cloud = billing_cloud(settings, name, profile=profile)
+        if name == "codex":
+            fetch = lambda: [row["model"] for row in asyncio.run(codex_models(settings, ROOT))]
+        elif name == "kimi_code":
+            fetch = partial(kimi_catalog, settings.kimi_bin)
+        elif name == "pi" and cloud == "deepseek":
+            fetch = partial(pi_deepseek_catalog, settings.pi_bin)
+        elif name in routes and cloud in {"volcengine", "deepseek"}:
+            fetch = partial(ds_catalog, *routes[name])
+            # Pi's credential stays inside Pi and cannot be compared to these keys.
+            if routes["claude_code"] != routes["dsh"]:
+                cloud = f"{cloud}:{name}"
+            elif cloud == "deepseek":
+                cloud = "deepseek:api"
+        else:
+            # Never probe a custom endpoint or borrow another worker's credentials.
+            cloud = f"unverified:{name}"
+            fetch = lambda: []
+        workers[name] = cloud
+        channels.setdefault(cloud, fetch)
+    return channels, workers
+
+
 def compare(previous, choices, fetch, now):
     """An unavailable catalog is not evidence that a model disappeared."""
     report = {"choices": choices}
     try:
-        models = sorted(set(fetch()))
+        raw = fetch()
+        if not isinstance(raw, list):
+            raise ValueError("Invalid catalog")
+        models = sorted(set(raw))
         if not models or not all(isinstance(model, str) and model for model in models):
             raise ValueError("Empty or invalid catalog")
     except Exception as exc:
@@ -94,34 +131,59 @@ def compare(previous, choices, fetch, now):
     return report
 
 
+def snapshot(settings, profiles, delegation, previous, now):
+    readers, bindings = channel_readers(settings, profiles)
+    channels = {}
+    for channel, fetch in readers.items():
+        members = sorted(name for name, route in bindings.items() if route == channel)
+        choices = sorted({m for name in members for m in profiles[name].get("models", [])})
+        old = previous.get("channels", {}).get(channel, {})
+        if "channels" not in previous:
+            # Migrate only sources that the old monitor queried online.
+            prior = previous.get("workers", {}).get(members[0], {})
+            if prior.get("source") == "provider" and channel in {"openai", "kimi", "volcengine"}:
+                old = prior
+        channels[channel] = dict(compare(old, choices, fetch, now), workers=members)
+
+    workers = {}
+    for name, channel in bindings.items():
+        choices = profiles[name].get("models", [])
+        row = {**channels[channel], "choices": choices, "channel": channel,
+               "delegation": name in delegation, "source": "provider"}
+        del row["workers"]
+        if row["status"] == "ok":
+            row["missing"] = sorted(set(choices) - set(row["models"]))
+        if name == "pi":
+            prior = previous.get("workers", {}).get(name, {})
+            # Pre-channel reports contained only the offline Pi table.
+            local = prior if prior.get("source") == "local CLI" else prior.get("local", {})
+            read = partial(pi_catalog, settings.pi_bin, profiles[name].get("provider"))
+            row["local"] = compare(local, choices, read, now)
+            if row["status"] == row["local"]["status"] == "ok":
+                remote_ids, local_ids = set(row["models"]), set(row["local"]["models"])
+                row["cloud_only"] = sorted(remote_ids - local_ids)
+                row["local_only"] = sorted(local_ids - remote_ids)
+        workers[name] = row
+    return {"attempted_at": now, "channels": channels, "workers": workers}
+
+
 def main():
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
     target = STATE / "latest.json"
-    old = json.loads(target.read_text())["workers"] if target.exists() else {}
+    old = json.loads(target.read_text()) if target.exists() else {}
     settings = get_settings()
     runtime = build_agent_runtime(settings, get_agent_config())
-    profiles = runtime.provider_profiles()
     now = datetime.now().astimezone().isoformat(timespec="seconds")
-    readers = {
-        "codex": lambda: [row["model"] for row in asyncio.run(codex_models(settings, ROOT))
-                          if not row.get("hidden")],
-        "kimi_code": lambda: kimi_catalog(settings.kimi_bin),
-        "pi": lambda: pi_catalog(settings.pi_bin, profiles["pi"]["provider"]),
-        "claude_code": lambda: ark_catalog(settings.anthropic_base_url,
-                                         settings.anthropic_auth_token or settings.anthropic_api_key),
-        "dsh": lambda: ark_catalog(settings.deepseek_base_url, settings.deepseek_api_key),
-    }
-    workers = {}
-    for name, fetch in readers.items():
-        choices = profiles.get(name, {}).get("models", [])
-        row = compare(old.get(name, {}), choices, fetch, now)
-        row["source"] = "local CLI" if name == "pi" else "provider"
-        row["delegation"] = name in runtime.delegation_catalog()
-        workers[name] = row
-        print(now, name, row["status"], row.get("error", ""), "missing", row.get("missing", []))
+    report = snapshot(settings, runtime.provider_profiles(), runtime.delegation_catalog(), old, now)
+    for channel, row in report["channels"].items():
+        print(now, channel, row["workers"], row["status"], row.get("error", ""),
+              "unmatched IDs", row.get("missing", []))
+    if "pi" in report["workers"]:
+        pi = report["workers"]["pi"]
+        print(now, "pi local", pi["local"]["status"], "cloud only", pi.get("cloud_only"))
     temp = target.with_suffix(".tmp")
-    temp.write_text(json.dumps({"attempted_at": now, "workers": workers}, indent=2) + "\n")
+    temp.write_text(json.dumps(report, indent=2) + "\n")
     temp.replace(target)
 
 
