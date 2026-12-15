@@ -219,7 +219,12 @@ answer_approval 按以下顺序判断：
 表达过某项业务偏好。answer_approval 可以把其中的 source_ref 用作范围依据；answer_questions 不得用它
 回答目标含义、对象身份、方法口径或业务取舍。
 
-answer_questions：目标含义、业务取舍和验收口径仍必须由真实的人类原文、用户选择、现行项目规则或有效
+answer_questions 先按整批中影响最大的一项判断重要性 importance、能否恢复原状 reversible、选错的后果
+wrong_choice_cost。考虑已有成果、他人、费用和后续工作的影响及恢复成本。仅当属于已授权范围内的
+日常取舍、能说清如何改回、选错只需少量局部返工时才直接代答。用 impact 简述选错的影响和恢复办法。
+依据充分且几个方案都符合目标时，可以采用题目明确推荐的选项。首项、预选和等待时长都不能代替判断。
+重要、难以恢复、后果明显或不确定的问题整批 defer。不得借普通选择题批准新增权限、费用、外发或发布。
+目标含义、业务取舍和验收口径仍必须由真实的人类原文、用户选择、现行项目规则或有效
 用户偏好支持；不能从“请完成任务”推导出用户没有表达过的业务偏好。
 问题若首次定义或改变后续多轮的大方向、核心流程、成功标准、费用、模型通道或外部执行路径，
 只有当前真人原话或现行项目规则直接支持同一个选项时才能代答。一般做事风格、相似历史选择和 repeated_choice 只能支持
@@ -376,7 +381,8 @@ def default_project_owner_runtime_registry() -> ProjectOwnerRuntimeRegistry:
 
 
 def _owner_output_schema(
-    *, report_review: bool, waiting_followup_refs: frozenset[str] = frozenset()
+    *, report_review: bool, waiting_followup_refs: frozenset[str] = frozenset(),
+    answer_questions: bool = False,
 ) -> dict[str, Any]:
     """Return the native per-turn structured-output contract for Owner."""
 
@@ -417,6 +423,9 @@ def _owner_output_schema(
             },
         },
     }
+    if answer_questions:
+        properties["importance"] = {"type": "string", "enum": ["routine", "important", "unknown"]}
+        properties["wrong_choice_cost"] = {"type": "string", "enum": ["minor", "substantial", "unknown"]}
     if report_review:
         properties.update(
             {
@@ -2420,6 +2429,7 @@ class ProjectOwner:
         )
         output_schema = _owner_output_schema(
             report_review=report_review is not None,
+            answer_questions=bool(questions) and not is_native_approval,
             waiting_followup_refs=waiting_followup_refs,
         )
         if report_review is not None:
@@ -2439,7 +2449,10 @@ class ProjectOwner:
                 "缺少继续选项或确实需要用户决定时才使用 defer。"
             )
         else:
-            turn_instruction = "请按 answer_questions 代答有真人依据的原生问题，其余使用 defer。"
+            turn_instruction = (
+                "请按 answer_questions 判断重要性、能否恢复和选错后果。"
+                "有真人依据且可轻松改回的低影响取舍直接代答，其余使用 defer。"
+            )
         for attempt in range(max_attempts):
             while True:
                 choice_context_by_ref.clear()
@@ -2657,7 +2670,14 @@ class ProjectOwner:
         )
         if outcome not in allowed_outcomes:
             errors.append(f"outcome 必须是 {sorted(allowed_outcomes)} 之一")
-        reversible = bool(submitted.get("reversible"))
+        reversible = submitted.get("reversible") is True
+        if (outcome == "decide" and questions and not is_native_approval
+                and (submitted.get("importance") != "routine"
+                     or submitted.get("wrong_choice_cost") != "minor")):
+            # Keep the user's original card. Retrying for a lower risk rating
+            # would defeat the purpose of the Owner's assessment.
+            outcome = "defer"
+            submitted = {**submitted, "answers": []}
         if is_native_approval and outcome == "decide":
             # Native approvals already carry Codex's exact decision space.
             # For this task the durable safety evidence is the answer lineage;

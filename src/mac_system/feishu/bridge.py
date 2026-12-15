@@ -476,6 +476,15 @@ class FeishuBridge:
             f"/open-apis/im/v1/messages/{message_id}",
         )
 
+    async def urgent_app(self, message_id: str, open_id: str) -> None:
+        response = await self._request(
+            "PATCH", f"/open-apis/im/v1/messages/{message_id}/urgent_app",
+            params={"user_id_type": "open_id"}, json_data={"user_id_list": [open_id]},
+            max_retries=1,
+        )
+        if (response.get("data") or {}).get("invalid_user_id_list"):
+            raise FeishuBridgeError("Feishu rejected the question reminder recipient")
+
     async def add_reaction(self, message_id: str, emoji_type: str = "OnIt") -> str | None:
         """Attach a processing reaction to the user's original message."""
         if not message_id:

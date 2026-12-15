@@ -11,7 +11,7 @@ from sqlmodel import select, update
 
 from mac_system.core.project_service import ProjectService
 from mac_system.core.project_files import rewrite_card_project_file_links
-from mac_system.core.wechat_notifications import queue_wechat_reminder
+from mac_system.core.wechat_notifications import notify_original_card, queue_wechat_reminder
 from mac_system.models import NotificationOutbox, ProjectOwnerReview
 
 
@@ -246,6 +246,12 @@ async def deliver_card(
 async def retry_notification(service: ProjectService, bridge: Any, notification: Any) -> str | None:
     """Replay one persisted outbox intent through the normal idempotent boundary."""
     payload = dict(notification.payload or {})
+    if payload.get("subject_type") == "question_reminder":
+        service.finish_notification(notification.id, error="Legacy reminder retired", retryable=False)
+        return None
+    if notification.intent_type == "question_urgent":
+        await notify_original_card(service, bridge, notification)
+        return None
     page = payload.get("root_result_page", 1)
     if page > 1:
         prefix = notification.dedupe_key.rsplit(":", 1)[0]

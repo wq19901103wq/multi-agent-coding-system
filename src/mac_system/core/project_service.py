@@ -2616,12 +2616,13 @@ class ProjectService:
         a question the user resolved while the Owner was still thinking.
         """
 
+        conditions = [QuestionInteraction.id == interaction_id, QuestionInteraction.status == "pending"]
+        if resolution_source == "project_owner":
+            # Even a partially filled form belongs to the human responder.
+            conditions.append(QuestionInteraction.selected_options == {})
         result = self.session.exec(
             update(QuestionInteraction)
-            .where(
-                QuestionInteraction.id == interaction_id,
-                QuestionInteraction.status == "pending",
-            )
+            .where(*conditions)
             .values(status="resolving", resolution_source=resolution_source)
         )
         self.session.commit()

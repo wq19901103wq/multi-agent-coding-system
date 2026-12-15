@@ -126,6 +126,7 @@ from mac_system.models import (
     NotificationOutbox,
     Project,
     ProjectDecision,
+    ProjectHistoryRound,
     ProjectOwnerReview,
     QuestionInteraction,
     RootAgentSession,
@@ -749,6 +750,11 @@ def schedule_project_owner_review(
         async with _project_work(project_id, scheduled_epoch):
             await execute_inner()
 
+    _schedule_owner_job(review_id, execute)
+
+
+def _schedule_owner_job(review_id: str, execute: Callable[[], Any]) -> None:
+    """Run Owner work on the account loop without blocking native event delivery."""
     with _SERVICE_LOOP_GUARD:
         target = _SERVICE_LOOP
     try:
@@ -1862,6 +1868,7 @@ class RootAgentEngine:
         visible_request: str | None = None,
         reply_context: dict[str, Any] | None = None,
         expected_thread_id: str | None = None,
+        origin: str = "human_steer",
     ) -> bool:
         if project_id in _PROJECT_RESETTING or (
             self.service.require_project(project_id).context or {}
@@ -1908,6 +1915,7 @@ class RootAgentEngine:
                     visible_request if visible_request is not None else text,
                     actor_open_id=actor_open_id,
                     reply_context=reply_context,
+                    origin=origin,
                 )
 
         try:
@@ -1969,6 +1977,7 @@ class RootAgentEngine:
         *,
         actor_open_id: str | None = None,
         reply_context: dict[str, Any] | None = None,
+        origin: str = "human_steer",
     ) -> None:
         """Expose an accepted native steer on the owning turn's progress card.
 
@@ -1981,6 +1990,7 @@ class RootAgentEngine:
         self.store.append_history_instruction(
             project_id,
             visible_request,
+            origin=origin,
             actor_open_id=actor_open_id,
             reply_context=reply_context,
         )
@@ -5692,6 +5702,100 @@ class RootAgentEngine:
             interaction.card_message_id = message_id
             service.session.add(interaction)
             service.session.commit()
+            if (service.is_project_owner_enabled(project_id)
+                    and all(q["options"] for q in questions)
+                    and not any(q.get("isSecret") for q in item["questions"])):
+                account_id, chat_id = project.bot_account_id, project.feishu_chat_id
+                _schedule_owner_job(
+                    interaction_id,
+                    lambda: self._review_async_question(
+                        project_id, interaction_id, account_id, chat_id, event.turn_id,
+                    ),
+                )
+
+    async def _review_async_question(
+        self, project_id: str, interaction_id: str, account_id: str, chat_id: str,
+        turn_id: str | None,
+    ) -> None:
+        # The event session is short lived. Use the owning account's loop and
+        # a separate session and bridge, as for post-report Owner reviews.
+        from mac_system.feishu.accounts import create_feishu_bridge
+
+        async with _project_work(project_id):
+            bridge = create_feishu_bridge(self.settings, account_id)
+            if bridge is None:
+                return
+            try:
+                with Session(self.bind) as session:
+                    engine = RootAgentEngine(
+                        session, self.runtime, self.settings,
+                        bot_account_id=account_id, feishu_bridge=bridge,
+                    )
+                    await engine._answer_async_question(project_id, interaction_id, chat_id, turn_id)
+            finally:
+                await bridge.close()
+
+    async def _answer_async_question(
+        self, project_id: str, interaction_id: str, chat_id: str, turn_id: str | None,
+    ) -> None:
+        project = self.service.require_project(project_id)
+        interaction = self.service.get_question_interaction(interaction_id)
+        if (not interaction or interaction.project_id != project_id
+                or interaction.stage != ASYNC_USER_INPUT_STAGE or not interaction.request_item_id):
+            return
+        thread_id = interaction.batch_key
+        item_id = interaction.request_item_id
+        root = self.store.ensure(project_id)
+        round_id = root.active_history_round_id
+        history = self.session.get(ProjectHistoryRound, round_id) if round_id else None
+        instructions = list(history.user_instructions or []) if history else []
+
+        def still_pending() -> bool:
+            self.session.expire_all()
+            return (
+                interaction.status == "pending" and not interaction.selected_options
+                and project.status == "active" and project.feishu_chat_id == chat_id
+                and project.bot_account_id == self.service.bot_account_id
+                and not (project.context or {}).get("runtime_reset_required")
+                and self.service.is_project_owner_enabled(project_id)
+                and self.store.matches_async_card_thread(project_id, thread_id)
+                and (not root.active_turn_id or root.active_turn_id == turn_id)
+                and root.active_history_round_id in (round_id, None)
+                and (not history or history.user_instructions == instructions)
+            )
+
+        if not still_pending():
+            return
+        questions = [q.model_dump() for q in self.service.get_questions_for_interaction(interaction_id)]
+        if not questions or any(q["sensitivity"] == "secret" or not q["options"] for q in questions):
+            return
+        result = await self._project_owner_decide(project, questions)
+        if result.outcome != "decide" or not still_pending():
+            return
+        await self.rotate_progress_for_timeline_event(project_id)
+        if not still_pending():
+            return
+        response = await self._apply_project_owner_decision(
+            project, item_id, questions, result, interaction,
+        )
+        if response is None:
+            return
+        # Async cards have no outstanding server request. Return the answer
+        # to the same native thread, never as a new instruction from a human.
+        lines = [f"{q['question']}\n答复：{result.answers[q['question_id']]}" for q in questions]
+        text = "[AI Project Owner 代答，仅在已有授权内继续]\n" + "\n\n".join(lines)
+        self.session.expire_all()
+        if (project.status != "active" or not self.store.matches_async_card_thread(project_id, thread_id)
+                or (root.active_turn_id and root.active_turn_id != turn_id)):
+            return
+        if await self.steer(project_id, text, origin="project_owner", expected_thread_id=thread_id):
+            return
+        decision = self.service.get_project_decision_by_request_item_id(project_id, item_id)
+        schedule_root_turn(
+            self.bind, self.runtime, self.settings, project_id, text,
+            request_origin="project_owner", parent_decision_id=decision.id,
+            expected_thread_id=thread_id,
+        )
 
     async def _project_native_activity(self, project_id: str, event: AgentEvent) -> None:
         state = self._progress.get(project_id)
@@ -6042,6 +6146,8 @@ class RootAgentEngine:
         """
 
         if result.outcome != "decide" or not result.answers:
+            return None
+        if not self.service.is_project_owner_enabled(project.id):
             return None
         selected = {
             question["question_id"]: result.answers[question["question_id"]]

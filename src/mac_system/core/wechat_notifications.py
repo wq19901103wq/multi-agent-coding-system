@@ -7,14 +7,102 @@ import hashlib
 import json
 import logging
 import secrets
+from datetime import datetime, timezone
 from urllib.parse import urlencode, urlparse
 
 import httpx
+from sqlmodel import select
 
 from mac_system.core.project_service import ProjectService
-from mac_system.models import NotificationOutbox
+from mac_system.core.root_sessions import RootSessionStore
+from mac_system.models import ASYNC_USER_INPUT_STAGE, NotificationOutbox, QuestionInteraction
 
 logger = logging.getLogger(__name__)
+
+
+def _pending_card(service: ProjectService, interaction: QuestionInteraction) -> NotificationOutbox | None:
+    """Only the delivered question in its original account and thread is eligible."""
+    project = service.get_project(interaction.project_id)
+    if (not project or project.status != "active" or not project.feishu_chat_id
+            or interaction.status != "pending" or interaction.requested_to != "user"
+            or (project.context or {}).get("runtime_reset_required")):
+        return None
+    if interaction.stage == ASYNC_USER_INPUT_STAGE and not RootSessionStore(
+        service.session
+    ).matches_async_card_thread(project.id, interaction.batch_key):
+        return None
+    projection = service.get_card_projection(f"question:{interaction.id}")
+    if (not projection or projection.lifecycle_status != "pending"
+            or projection.subject_type != "question_interaction" or projection.subject_id != interaction.id
+            or projection.project_id != project.id or not projection.provider_message_id):
+        return None
+    return service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.provider_message_id == projection.provider_message_id,
+        NotificationOutbox.project_id == project.id,
+        NotificationOutbox.bot_account_id == project.bot_account_id,
+        NotificationOutbox.recipient_id == project.feishu_chat_id,
+        NotificationOutbox.intent_type == "question",
+        NotificationOutbox.status == "sent",
+    )).first()
+
+
+def queue_overdue_questions(service: ProjectService, *, cutoff: datetime) -> None:
+    if not service.settings.wechat_notifications_enabled:
+        return
+    for interaction in service.session.exec(select(QuestionInteraction).where(
+        QuestionInteraction.status == "pending", QuestionInteraction.created_at < cutoff,
+        QuestionInteraction.requested_to == "user",
+    )).all():
+        key = f"interaction:{interaction.id}"
+        if service.session.exec(select(NotificationOutbox.id).where(
+            NotificationOutbox.dedupe_key.in_([
+                f"question-reminder-{interaction.id}", f"urgent:{key}",
+            ])
+        )).first():
+            continue
+        card = _pending_card(service, interaction)
+        if not card:
+            continue
+        # Native questions may already have notified at escalation. Share that key.
+        notice = service.session.exec(select(NotificationOutbox).where(
+            NotificationOutbox.dedupe_key == f"wechat:{key}"
+        )).first()
+        if notice is None:
+            queue_wechat_reminder(service, event_key=key, project_id=interaction.project_id,
+                                  interaction_id=interaction.id, card_sent_at=card.updated_at)
+        elif notice.status == "terminal_failed" and notice.payload.get("context_rejected"):
+            project = service.require_project(interaction.project_id)
+            owner = service.get_project_owner_open_id(project.id)
+            if owner and project.feishu_chat_type == "p2p":
+                service.enqueue_notification(
+                    dedupe_key=f"urgent:{key}", project_id=project.id,
+                    recipient_id=owner, recipient_type="open_id", intent_type="question_urgent",
+                    payload={"interaction_id": interaction.id, "message_id": card.provider_message_id},
+                )
+
+
+async def notify_original_card(service: ProjectService, bridge, notice: NotificationOutbox) -> None:
+    """One in-app buzz on the original private card, never SMS or phone."""
+    if not service.claim_notification(notice.id):
+        return
+    interaction = service.get_question_interaction(notice.payload["interaction_id"])
+    project = service.get_project(notice.project_id)
+    card = _pending_card(service, interaction) if interaction else None
+    if (not service.settings.wechat_notifications_enabled or not card or not project
+            or card.project_id != project.id or card.bot_account_id != notice.bot_account_id
+            or project.feishu_chat_type != "p2p"
+            or service.get_project_owner_open_id(project.id) != notice.recipient_id
+            or card.provider_message_id != notice.payload["message_id"]):
+        service.finish_notification(notice.id, error="Reminder superseded", retryable=False)
+        return
+    try:
+        await bridge.urgent_app(card.provider_message_id, notice.recipient_id)
+    except Exception as exc:
+        service.finish_notification(notice.id, error=f"Feishu urgent app failed ({type(exc).__name__})",
+                                    retryable=False)
+        logger.warning("Could not alert original question id=%s", interaction.id)
+        return
+    service.finish_notification(notice.id, provider_message_id=card.provider_message_id)
 
 
 def _account(service: ProjectService) -> dict:
@@ -37,6 +125,7 @@ def queue_wechat_reminder(
     project_id: str,
     interaction_id: str | None = None,
     decision_id: str | None = None,
+    card_sent_at: datetime | None = None,
 ) -> NotificationOutbox | None:
     """Commit a reminder after Owner review, or for a terminal turn failure.
 
@@ -72,6 +161,9 @@ def queue_wechat_reminder(
         else:
             summary = "有问题需要你回答，请到飞书处理。"
         text = f"MAC · {project.name or project.id}\n{summary}"
+        if card_sent_at:
+            sent = card_sent_at.replace(tzinfo=timezone.utc).astimezone()
+            text += f"\n原卡发送时间 {sent:%m-%d %H:%M}"
         if project.feishu_chat_id:
             text += "\nhttps://applink.feishu.cn/client/chat/open?" + urlencode(
                 {"openChatId": project.feishu_chat_id}
@@ -109,6 +201,8 @@ async def retry_wechat_reminder(
         interaction = service.get_question_interaction(interaction_id)
         if (interaction is None or interaction.status != "pending"
                 or interaction.requested_to != "user"
+                or (interaction.stage == ASYNC_USER_INPUT_STAGE
+                    and not _pending_card(service, interaction))
                 or interaction.project_id != notification.project_id):
             service.finish_notification(
                 notification.id, error="Reminder superseded: interaction resolved",
@@ -139,6 +233,7 @@ async def retry_wechat_reminder(
             f"{account['botId']}:{claimed.recipient_id}"
         )
         if not context:
+            claimed.payload = {**payload, "context_rejected": True}
             raise ValueError("WeChat conversation context is unavailable")
         client_id = "mac-" + hashlib.sha256(claimed.id.encode()).hexdigest()[:32]
         async with httpx.AsyncClient(timeout=15) as client:
@@ -175,6 +270,8 @@ async def retry_wechat_reminder(
         # iLink may omit the default success code and return only message_id.
         if ((not codes and not confirmed_id)
                 or any(type(value) is not int or value != 0 for value in codes.values())):
+            if not confirmed_id and codes.get("ret") == -2:
+                claimed.payload = {**payload, "context_rejected": True}
             # Never persist an arbitrary provider message containing private data.
             safe_codes = {key: value for key, value in codes.items() if type(value) is int}
             raise ValueError(f"WeChat send rejected or unconfirmed: {safe_codes}")

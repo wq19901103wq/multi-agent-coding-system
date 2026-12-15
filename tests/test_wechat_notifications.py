@@ -8,10 +8,16 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from mac_system.config import Settings
-from mac_system.core.notification_service import deliver_card
+from mac_system.core.notification_service import deliver_card, retry_notification
 from mac_system.core.project_service import ProjectService
-from mac_system.core.wechat_notifications import queue_wechat_reminder, retry_wechat_reminder
-from mac_system.models import NotificationOutbox, Project, ProjectDecision, QuestionInteraction
+from mac_system.core.root_sessions import RootSessionStore
+from mac_system.core.wechat_notifications import (
+    queue_overdue_questions, queue_wechat_reminder, retry_wechat_reminder,
+)
+from mac_system.models import (
+    ASYNC_USER_INPUT_STAGE, NotificationOutbox, Project, ProjectDecision, ProjectUser,
+    QuestionInteraction,
+)
 
 
 @pytest.fixture
@@ -54,6 +60,87 @@ def fake_api(monkeypatch, handler):
     original = httpx.AsyncClient
     monkeypatch.setattr("mac_system.core.wechat_notifications.httpx.AsyncClient",
                         lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "sent", "rejected", "ambiguous", "answered", "switched", "group", "legacy", "off",
+])
+async def test_overdue_question_never_posts_another_card(service, monkeypatch, case):
+    interaction = user_waiting(service)
+    interaction.stage = ASYNC_USER_INPUT_STAGE
+    interaction.created_at = datetime.utcnow() - timedelta(minutes=31)
+    project = service.require_project("p")
+    if case == "group":
+        project.feishu_chat_type = "group"
+    service.session.add(ProjectUser(project_id="p", open_id="ou-owner", role="owner"))
+    service.session.commit()
+    store = RootSessionStore(service.session)
+    store.set_native_thread("p", "native")
+    bridge = AsyncMock()
+    bridge._send_interactive.return_value = "om-original"
+    await deliver_card(
+        service, bridge, dedupe_key="original", project_id="p", recipient_id="oc-demo",
+        recipient_type="chat_id", intent_type="question", card={"text": "private question"},
+        projection_key="question:q", subject_type="question_interaction", subject_id="q",
+    )
+    if case == "legacy":
+        notice = service.enqueue_notification(
+            project_id="p", recipient_id="oc-demo", recipient_type="chat_id",
+            dedupe_key="question-reminder-q", intent_type="progress",
+            payload={"card": {}, "subject_type": "question_reminder"},
+        )
+        await retry_notification(service, bridge, notice)
+        assert notice.status == "terminal_failed"
+    if case == "off":
+        service.settings.wechat_notifications_enabled = False
+
+    def scan(minutes=30):
+        queue_overdue_questions(service, cutoff=datetime.utcnow() - timedelta(minutes=minutes))
+
+    scan(32)
+    wechat = select(NotificationOutbox).where(NotificationOutbox.channel == "wechat")
+    assert not service.session.exec(wechat).all()
+    scan()
+    scan()
+    if case in {"legacy", "off"}:
+        assert not service.session.exec(wechat).all()
+        bridge._send_interactive.assert_awaited_once()
+        return
+    row = service.session.exec(wechat).one()
+    assert "private" not in row.payload["text"]
+    assert "原卡发送时间" in row.payload["text"]
+
+    def respond(request):
+        if case == "ambiguous":
+            raise httpx.ReadTimeout("unknown", request=request)
+        return httpx.Response(200, json={"ret": 0 if case == "sent" else -2})
+
+    fake_api(monkeypatch, respond)
+    await retry_wechat_reminder(service, row)
+    scan()
+    scan()
+    urgent = service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.intent_type == "question_urgent",
+    )).all()
+    if case in {"sent", "ambiguous", "group"}:
+        assert not urgent
+    else:
+        (fallback,) = urgent
+        if case == "answered":
+            await service.resolve_question_interaction("q")
+        if case == "switched":
+            store.set_native_thread("p", "another")
+        await retry_notification(service, bridge, fallback)
+        await retry_notification(service, bridge, fallback)
+        if case == "rejected":
+            bridge.urgent_app.assert_awaited_once_with("om-original", "ou-owner")
+            assert fallback.status == "sent"
+        else:
+            bridge.urgent_app.assert_not_called()
+            assert fallback.status == "terminal_failed"
+    bridge._send_interactive.assert_awaited_once()
+    bridge.update_card.assert_not_called()
 
 
 def test_reminders_require_user_waiting_and_dedupe_without_secrets(service):

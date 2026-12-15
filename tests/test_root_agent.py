@@ -2116,6 +2116,89 @@ async def test_async_question_projects_once_and_retries_through_outbox(root_cont
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["steer", "idle", "defer", "draft", "submitted", "switched", "off", "correction"])
+async def test_async_question_owner_respects_original_form_and_thread(root_context, monkeypatch, case):
+    from unittest.mock import AsyncMock, Mock
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    engine.store.set_native_thread(project.id, "thread-1")
+    engine.store.begin_turn(project.id, user_request="沿用现有样式")
+    engine.store.set_turn(project.id, turn_id="turn-1", status="running")
+    runtime = Mock(thread_id="thread-1", steer=AsyncMock())
+    root_agent_module._ROOT_THREADS[project.id] = root_agent_module._RootHandle(
+        runtime=runtime, loop=asyncio.get_running_loop(), provider="codex", engine=engine,
+    )
+    bridge = Mock(_send_interactive=AsyncMock(side_effect=["om-card", "om-receipt", "om-progress"]),
+                  delete_message=AsyncMock(), close=AsyncMock())
+    engine.feishu_bridge = bridge
+    monkeypatch.setattr("mac_system.feishu.accounts.create_feishu_bridge", lambda *_: bridge)
+    schedule = Mock()
+    monkeypatch.setattr(root_agent_module, "schedule_root_turn", schedule)
+
+    async def decide(self, project, questions):
+        assert bridge._send_interactive.await_count == 1
+        assert questions[0]["recommended_option"] is None
+        interaction = self.session.exec(select(QuestionInteraction)).one()
+        if case == "draft":
+            self.service.set_question_selections(interaction.id, {"1": "改版"})
+        if case == "submitted":
+            await self.service.resolve_question_interaction(interaction.id, resolution_source="user")
+        if case == "switched":
+            self.store.set_native_thread(project.id, "replacement")
+        if case == "off":
+            self.service.set_project_owner_enabled(project.id, False)
+        if case == "correction":
+            self.store.append_history_instruction(project.id, "先暂停，不决定样式")
+        if case == "idle":
+            self.store.set_turn(project.id, turn_id=None, status="idle")
+        return ProjectOwnerResult(
+            outcome="defer" if case == "defer" else "decide",
+            decision="沿用现有样式", rationale="已有明确要求", impact="随时可以改回",
+            reversible=True, confidence="high", answers={"1": "沿用"},
+            context_refs=("instruction",), answer_source_refs={"1": ("instruction",)},
+        )
+
+    monkeypatch.setattr(RootAgentEngine, "_project_owner_decide", decide)
+    event = AgentEvent("item/completed", "thread-1", "turn-1", {"item": {
+        "type": "agentMessage", "id": "ask", "delivery": "async",
+        "questions": [{"title": "使用哪种样式？", "options": ["改版", "沿用"]}],
+    }})
+    await engine._on_event(project.id, event)
+    interaction = session.exec(select(QuestionInteraction)).one()
+    await root_agent_module._OWNER_REVIEW_TASKS[interaction.id]
+    session.expire_all()
+    await engine._on_event(project.id, event)
+    if case in ("steer", "idle"):
+        assert interaction.resolution_source == "project_owner"
+        assert session.exec(select(QuestionAnswer)).one().answer == "沿用"
+        assert session.exec(select(ProjectDecision)).one().status == "applied"
+        bridge.delete_message.assert_awaited_once_with("om-card")
+        assert [n.intent_type for n in session.exec(select(NotificationOutbox)).all()
+                if n.intent_type != "progress"] == ["question", "decision"]
+    else:
+        assert interaction.status == ("answered" if case == "submitted" else "pending")
+        assert not session.exec(select(ProjectDecision)).all()
+        assert bridge._send_interactive.await_count == 1
+    if case == "steer":
+        runtime.steer.assert_awaited_once()
+        assert runtime.steer.await_args.args[0] == "turn-1"
+        assert "沿用" in runtime.steer.await_args.args[1]
+        history = engine.service.get_project_history_round(project.id)
+        assert history.user_instructions[-1]["origin"] == "project_owner"
+    else:
+        runtime.steer.assert_not_awaited()
+    if case == "idle":
+        schedule.assert_called_once()
+        assert schedule.call_args.kwargs["request_origin"] == "project_owner"
+        assert schedule.call_args.kwargs["expected_thread_id"] == "thread-1"
+    else:
+        schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_async_answer_never_runs_in_replacement_runtime(root_context, monkeypatch):
     session, engine = root_context
     project = session.get(Project, "proj-root")

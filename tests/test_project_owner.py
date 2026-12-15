@@ -62,6 +62,8 @@ def _submission(**overrides):
         "decision": "沿用现代简洁风格",
         "rationale": "用户可见的上一轮结果已经采用该风格。",
         "impact": "保持界面一致。",
+        "importance": "routine",
+        "wrong_choice_cost": "minor",
         "reversible": True,
         "confidence": "high",
         "answers": [{"question_id": "style", "answer": "现代简洁"}],
@@ -836,6 +838,20 @@ def test_project_owner_validation_rejects_unsafe_or_invalid_decisions(
         )
 
 
+@pytest.mark.parametrize("risk", [
+    {"importance": "important"}, {"importance": "unknown"},
+    {"wrong_choice_cost": "substantial"}, {"wrong_choice_cost": "unknown"},
+    {"wrong_choice_cost": None},
+])
+def test_owner_leaves_consequential_or_uncertain_choices_to_user(risk):
+    question = {**_question(), "recommended_option": "现代简洁"}
+    result = ProjectOwner._validated_result(
+        _submission(**risk), [question], context_refs=(), model="test",
+    )
+    assert result.outcome == "defer"
+    assert not result.answers
+
+
 def test_project_owner_validation_accepts_complete_reversible_option():
     result = ProjectOwner._validated_result(
         _submission(),
@@ -1051,7 +1067,9 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
 
     assert len(runtimes) == (2 if first_failure else 1)
     assert all(runtime.closed for runtime in runtimes)
-    assert deadlines == [600] * len(runtimes)
+    # The remaining budget excludes the time spent acquiring the provider slot.
+    assert len(deadlines) == len(runtimes)
+    assert all(599 < remaining <= 600 for remaining in deadlines)
     assert captured["task"]["kind"] == "answer_approval"
     owner_question = captured["task"]["current_questions"][0]
     assert len(owner_question["header"]) == 120

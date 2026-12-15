@@ -25,7 +25,10 @@ from mac_system.core.notification_service import (
     reconcile_retried_root_report,
     retry_notification,
 )
-from mac_system.core.wechat_notifications import retry_wechat_reminder
+from mac_system.core.wechat_notifications import (
+    queue_overdue_questions,
+    retry_wechat_reminder,
+)
 from mac_system.core.auto_delegation import (
     auto_confirm_and_delegate,
     auto_delegation_config,
@@ -65,7 +68,6 @@ from mac_system.feishu.models import ButtonAction, TextMessage
 from mac_system.feishu.ws_client import FeishuWebSocketClient
 from mac_system.feishu.accounts import create_feishu_bridge, get_feishu_bot_accounts
 from mac_system.models import (
-    ASYNC_USER_INPUT_STAGE,
     AgentWorkItem,
     FeishuEventLog,
     Project,
@@ -73,7 +75,6 @@ from mac_system.models import (
     ProjectOut,
     ProjectOwnerReview,
     ProjectUser,
-    QuestionInteraction,
     RootAgentSession,
 )
 
@@ -350,64 +351,17 @@ async def _reconcile_closed_interaction_projections() -> int:
 
 
 async def _remind_stale_questions(bind: Any, settings: Any) -> None:
-    """Nudge chats whose choice card has been pending past the threshold.
-
-    One reminder per interaction avoids spamming while it stays unanswered.
-    """
-
+    """Remind privately about unresolved questions without posting another card."""
     while True:
         await asyncio.sleep(60)
         if settings.question_reminder_after_minutes <= 0:
             continue
         try:
             with session_scope() as session:
-                service = ProjectService(session)
-                cutoff = datetime.utcnow() - timedelta(
-                    minutes=settings.question_reminder_after_minutes
+                queue_overdue_questions(
+                    ProjectService(session),
+                    cutoff=datetime.utcnow() - timedelta(minutes=settings.question_reminder_after_minutes),
                 )
-                rows = service.session.exec(
-                    select(QuestionInteraction).where(
-                        QuestionInteraction.status == "pending",
-                        QuestionInteraction.created_at < cutoff,
-                    )
-                ).all()
-                for interaction in rows:
-                    project = service.get_project(interaction.project_id)
-                    if project is None or not project.feishu_chat_id:
-                        continue
-                    if interaction.stage == ASYNC_USER_INPUT_STAGE:
-                        if not RootSessionStore(session).matches_async_card_thread(
-                            project.id, interaction.batch_key
-                        ):
-                            continue
-                        reminder = "请回到原确认卡提交你的答复。"
-                    else:
-                        reminder = (
-                            "对应任务暂时挂起。请回到上方卡片选择，"
-                            "或直接发消息说明取舍。"
-                        )
-                    key = f"question-reminder-{interaction.id}"
-                    service.enqueue_notification(
-                        dedupe_key=key,
-                        project_id=project.id,
-                        recipient_id=project.feishu_chat_id,
-                        recipient_type="chat_id",
-                        intent_type="progress",
-                        payload={
-                            "card": build_content_card(
-                                "等待你的选择",
-                                "有一条选择题已等待超过 "
-                                f"{settings.question_reminder_after_minutes} 分钟。"
-                                + reminder,
-                                color="orange",
-                            ),
-                            "projection_key": key,
-                            "subject_type": "question_reminder",
-                            "subject_id": interaction.id,
-                            "lifecycle_status": "published",
-                        },
-                    )
-                service.session.commit()
         except Exception:
             logger.warning("Question reminder scan failed", exc_info=True)
 
@@ -998,10 +952,11 @@ async def lifespan(app: FastAPI):
                 "Shutdown forecast card step failed; continuing shutdown",
                 exc_info=True,
             )
+        question_reminder_task.cancel()
         notification_task.cancel()
         auto_recovery_task.cancel()
         await asyncio.gather(
-            notification_task, auto_recovery_task, return_exceptions=True
+            question_reminder_task, notification_task, auto_recovery_task, return_exceptions=True
         )
         await close_root_threads()
         register_root_service_loop(None)
