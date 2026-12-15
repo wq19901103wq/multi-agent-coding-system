@@ -8,6 +8,7 @@ import pytest
 
 from mac_system.agents import dsh_runtime
 from mac_system.agents.dsh_runtime import DshACPThread, _MacMCP
+from mac_system.agents.approval_adapter import ApprovalRequest, UserInputRequest
 from mac_system.agents.root_runtime import DynamicTool, ProjectLeadRuntimeError
 
 
@@ -231,8 +232,8 @@ async def test_ordered_public_output_terminal_and_privacy(runtime):
                                              ('acceptForSession', None), ('cancel', None)])
 async def test_permission_exact_one_shot_choices(runtime, decision, expected):
     seen = []
-    async def handler(method, params):
-        seen.append((method, params))
+    async def handler(request):
+        seen.append(request)
         return {'decision': decision}
     runtime.server_request_handler = handler
     task, process = await start(runtime)
@@ -246,13 +247,42 @@ async def test_permission_exact_one_shot_choices(runtime, decision, expected):
     await asyncio.wait_for(replied(), 1)
     reply = next(m for m in process.writes if m.get('id') == 'approval')['result']['outcome']
     assert reply == ({'outcome': 'selected', 'optionId': expected} if expected else {'outcome': 'cancelled'})
-    assert seen[0][0] == 'item/commandExecution/requestApproval'
-    assert 'touch result' in seen[0][1]['command']
-    assert seen[0][1]['availableDecisions'] == ['accept', 'decline', 'cancel']
+    assert isinstance(seen[0], ApprovalRequest)
+    questions, respond = seen[0].describe(runtime.display_name, None)
+    assert 'touch result' in questions[0]['question']
+    assert [respond({'approval_decision': o['key']})['decision']
+            for o in questions[0]['options']] == ['accept', 'decline', 'cancel']
     process.update('tool_call_update', toolCallId='tool', status='completed')
     process.text('done')
     process.finish()
     assert (await task).status == 'completed'
+
+
+async def test_permission_does_not_invent_unavailable_one_shot_choices(runtime):
+    offered = []
+
+    def handler(request):
+        questions, respond = request.describe(runtime.display_name, None)
+        offered.extend(respond({"approval_decision": option["key"]})["decision"]
+                       for option in questions[0]["options"])
+        return {"decision": "cancel"}
+
+    runtime.server_request_handler = handler
+    task, process = await start(runtime)
+    process.update("tool_call", toolCallId="tool", title="bash")
+    process.feed({"id": "approval", "method": "session/request_permission", "params": {
+        "sessionId": runtime.thread_id, "toolCall": {"toolCallId": "tool"}, "options": [
+            {"optionId": "always", "kind": "allow_always"}]}})
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if offered:
+            break
+    assert offered == ["cancel"]
+    assert process.writes[-1]["result"]["outcome"] == {"outcome": "cancelled"}
+    process.update("tool_call_update", toolCallId="tool", status="completed")
+    process.text("done")
+    process.finish()
+    await task
 
 
 async def test_missing_or_foreign_permission_never_prompts_user(runtime):
@@ -386,8 +416,8 @@ async def test_stop_failure_still_closes_bridge_without_forgetting_writer(runtim
 async def test_mcp_extensions_use_live_bindings_and_question_handler(runtime):
     bridge = _MacMCP(runtime)
     seen = []
-    async def host(method, params):
-        seen.append((method, params))
+    async def host(request):
+        seen.append(request)
         return {'answers': {'choice': {'answers': ['Yes']}}}
     def handler(arguments, context):
         seen.append(context)
@@ -400,7 +430,7 @@ async def test_mcp_extensions_use_live_bindings_and_question_handler(runtime):
     assert seen[-1].thread_id == runtime.thread_id and seen[-1].turn_id == 'active'
     result = await bridge.call_tool(None, SimpleNamespace(name='request_user_input', arguments={
         'questions': [{'id': 'choice', 'header': 'Choose', 'question': 'Continue?'}]}))
-    assert seen[-1][0] == 'item/tool/requestUserInput'
+    assert isinstance(seen[-1], UserInputRequest)
     assert json.loads(result.content[0].text)['answers']['choice']['answers'] == ['Yes']
     runtime.update_bindings(tools=[], event_handler=None, server_request_handler=host)
     assert [t.name for t in (await bridge.list_tools(None, None)).tools] == ['request_user_input']

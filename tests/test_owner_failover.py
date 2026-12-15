@@ -5,10 +5,11 @@ from pathlib import Path
 import pytest
 from sqlmodel import select
 
-from mac_system.agents.root_runtime import AgentEvent, AppServerProtocolError, TurnResult
+from mac_system.agents.codex_runtime import AppServerProtocolError
+from mac_system.agents.root_runtime import AgentEvent, TurnResult
 from mac_system.config import Settings
 from mac_system.core.project_owner import (
-    ProjectOwner, ProjectOwnerRuntimeContext, ProjectOwnerRuntimeRegistry, _KimiOwnerThread,
+    ProjectOwner, ProjectOwnerRuntimeContext, ProjectOwnerRuntimeRegistry, default_project_owner_runtime_registry,
 )
 from mac_system.models import EventLog, NotificationOutbox
 from tests.test_project_owner import owner_context, _question
@@ -239,7 +240,7 @@ async def test_kimi_owner_uses_empty_native_tools_and_explicit_empty_mcp(tmp_pat
         return process
 
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
-    runtime = _KimiOwnerThread(ProjectOwnerRuntimeContext(
+    runtime = default_project_owner_runtime_registry().create("kimi_code", ProjectOwnerRuntimeContext(
         settings=Settings(), owner_dir=tmp_path, tools=[], event_handler=lambda event: None,
     ))
     spec_dir = Path(runtime.agent_file).parent

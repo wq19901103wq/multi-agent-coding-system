@@ -9,7 +9,10 @@ from typing import Any, Callable
 from sqlalchemy import delete, func, literal_column
 from sqlmodel import Session, select
 
-from mac_system.agents.root_runtime import AgentEvent, ToolContext
+from mac_system.agents.lead_adapters import (
+    ASYNC_CARD_PROVIDER, DEFAULT_LEAD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, worker_display,
+)
+from mac_system.agents.root_runtime import AgentEvent, EventKind, ToolContext
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.models import (
     ASYNC_USER_INPUT_STAGE,
@@ -29,6 +32,7 @@ def _now() -> datetime:
     return datetime.utcnow()
 
 
+# Persisted restart marker. Keep its original spelling for pending sessions.
 SHUTDOWN_INTERRUPTED_ERROR = (
     "MAC service shutdown interrupted the native Codex turn"
 )
@@ -37,15 +41,15 @@ SHUTDOWN_INTERRUPTED_ERROR = (
 class RootSessionStore:
     """Small transactional API; it does not decide project workflow."""
 
-    def __init__(self, session: Session, *, default_provider: str = "codex"):
+    def __init__(self, session: Session, *, default_provider: str = DEFAULT_LEAD_PROVIDER):
         self.session = session
-        self.default_provider = default_provider.strip() or "codex"
+        self.default_provider = default_provider.strip() or DEFAULT_LEAD_PROVIDER
 
-    def matches_codex_thread(self, project_id: str, thread_id: str) -> bool:
+    def matches_async_card_thread(self, project_id: str, thread_id: str) -> bool:
         return self.session.exec(
             select(RootAgentSession.id).where(
                 RootAgentSession.project_id == project_id,
-                RootAgentSession.provider == "codex",
+                RootAgentSession.provider == ASYNC_CARD_PROVIDER,
                 RootAgentSession.native_thread_id == thread_id,
             )
         ).first() is not None
@@ -86,10 +90,10 @@ class RootSessionStore:
         return self.set_turn(project_id, turn_id=None, status="idle")
 
     def clear_native_thread(self, project_id: str) -> RootAgentSession:
-        """Detach the project from its current Codex thread.
+        """Detach the project from its current native thread.
 
         This is only used by the explicit project-level ``/newthread`` control.
-        The old Codex rollout remains on disk; MAC simply stops resuming it.
+        The old native history remains on disk; MAC simply stops resuming it.
         """
 
         row = self.ensure(project_id)
@@ -151,13 +155,13 @@ class RootSessionStore:
         if not handoff:
             return True
         return (
-            row.provider == "codex"
-            and provider == "kimi_code"
+            row.provider == HANDOFF_SOURCE
+            and provider == HANDOFF_TARGET
             and (
-                handoff.get("to_provider") == "kimi_code"
+                handoff.get("to_provider") == HANDOFF_TARGET
                 or (
-                    handoff.get("from_provider") == "kimi_code"
-                    and handoff.get("to_provider") == "codex"
+                    handoff.get("from_provider") == HANDOFF_TARGET
+                    and handoff.get("to_provider") == HANDOFF_SOURCE
                     and handoff.get("status") == "completed"
                 )
             )
@@ -181,7 +185,7 @@ class RootSessionStore:
             # automatic retry loop. Preserve the previous cycle for audit.
             self.session.add(EventLog(
                 project_id=project_id, level="INFO",
-                message="Previous provider handoff archived after return to Codex",
+                message=f"Previous provider handoff archived after return to {worker_display(row.provider)}",
                 meta={"provider_handoff": dict(row.provider_handoff)},
             ))
         row.provider_handoff = {
@@ -229,7 +233,7 @@ class RootSessionStore:
 
         ``RootAgentSession`` is the execution source of truth.  The Project fields
         are a denormalized UI/API projection and must never be updated separately
-        for a native Codex turn.
+        for a native turn.
         """
 
         row = self.ensure(project_id)
@@ -744,7 +748,7 @@ class RootSessionStore:
 def recover_interrupted_native_turns(session: Session) -> list[str]:
     """Reconcile every native runtime projection after process startup.
 
-    Codex thread ids remain resumable, but an in-flight turn and its server
+    Native thread ids remain resumable, but an in-flight turn and its server
     requests belong to the app-server process that owned them. On MAC process
     startup there cannot be a live owner for rows marked running, waiting, or
     resolving. Project, session, approval, and question projections are all
@@ -797,7 +801,7 @@ def recover_interrupted_native_turns(session: Session) -> list[str]:
             row.status = "idle"
             row.active_turn_id = None
             row.last_error = (
-                "Previous native Codex turn was interrupted by service restart"
+                f"Previous native {worker_display(row.provider)} turn was interrupted by service restart"
             )
             row.updated_at = _now()
             session.add(row)
@@ -837,7 +841,7 @@ def recover_interrupted_native_turns(session: Session) -> list[str]:
         if interaction.stage == ASYNC_USER_INPUT_STAGE:
             if (
                 root is not None
-                and root.provider == "codex"
+                and root.provider == ASYNC_CARD_PROVIDER
                 and root.native_thread_id == interaction.batch_key
             ):
                 if interaction.status == "resolving":
@@ -923,7 +927,7 @@ def prune_redundant_native_event_snapshots(
     *,
     project_id: str | None = None,
 ) -> dict[str, int]:
-    """Compact MAC observability snapshots that Codex already persists.
+    """Compact MAC observability snapshots that the agent already persists.
 
     Native command output deltas and diff streams are transient UI input and
     must not become a second rollout store. For cumulative token counters only
@@ -944,7 +948,7 @@ def prune_redundant_native_event_snapshots(
     verbose_query = delete(EventLog).where(native_event, event_kind.in_(verbose_kinds))
     token_query = (
         select(EventLog.id, EventLog.project_id, thread_id)
-        .where(native_event, event_kind == "thread/tokenUsage/updated")
+        .where(native_event, event_kind == EventKind.USAGE)
         .order_by(EventLog.project_id, thread_id, EventLog.created_at.desc(), EventLog.id.desc())
     )
     if project_id is not None:

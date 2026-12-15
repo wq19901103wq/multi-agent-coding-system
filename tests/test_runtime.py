@@ -347,3 +347,122 @@ async def test_verification_shell_bounds_and_unavailable(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="unavailable"):
         await shell.verify_shell(tmp_path, "echo bad > bad", 1)
     assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize(("module", "name"), [
+    ("codex_worker", "CodexRuntime"),
+    ("claude_worker", "ClaudeCodeRuntime"),
+    ("pi_worker", "PiRuntime"),
+    ("kimi_worker", "KimiCodeRuntime"),
+])
+def test_worker_imports_before_runtime_and_keeps_legacy_import(module, name):
+    import subprocess
+    import sys
+
+    # Use fresh interpreters to exercise each possible first import.
+    code = (
+        f"from mac_system.agents.{module} import {name} as worker\n"
+        "from mac_system.agents import runtime\n"
+        f"assert runtime.{name} is worker\n"
+        "assert issubclass(worker, runtime.AgentRuntime)\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_shared_worker_result_helpers(tmp_path):
+    from mac_system.agents.runtime import parse_json_output, scan_output_files, strip_ansi
+
+    for text in ('{"ok": true}', 'noise\n{"ok": true}\n', '```json\n{"ok": true}\n```',
+                 json.dumps({"type": "result", "result": '{"ok": true}'})):
+        assert parse_json_output(text) == {"ok": True}
+    assert parse_json_output("not json") is None
+    assert strip_ansi("\x1b[31mmessage\x1b[0m") == "message"
+    for folder in (".git", ".mac", "output"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "report").touch()
+    assert scan_output_files(tmp_path) == [Path("output/report")]
+
+
+def test_claude_worker_helpers_are_compatible():
+    from mac_system.agents.claude_worker import (
+        api_failure_metadata, extract_api_error, extract_cost_info,
+    )
+
+    base = ClaudeCodeRuntime(Path("claude"), claude_model="model")
+    assert base.provider_for("external") == "claude_code"
+    env = base._env()
+    assert env["BASH_DEFAULT_TIMEOUT_MS"] == "180000"
+    assert env["MAC_TOOL_TOTAL_TIMEOUT_MS"] == "900000"
+    command = base.build_command(
+        task_prompt="objective",
+        system_prompt_file=Path("/tmp/system.md"),
+        worktree=Path("/tmp/workspace"),
+        output_schema=Path("/tmp/result.json"),
+        allowed_tools=["Read"],
+        readonly_dirs=[Path("/tmp/reference")],
+    )
+    assert command[0] == str(Path("claude"))
+    assert command[command.index("--setting-sources") + 1] == ""
+    assert command[command.index("--allowedTools") + 1] == "Read"
+    assert command[command.index("--json-schema") + 1] == "/tmp/result.json"
+
+    runtime = ClaudeCodeRuntime(Path("claude"))
+
+    # API error extraction, including the appended status and JSON unwrap.
+    event = {
+        "is_error": True,
+        "result": "API Error: 402 Insufficient Balance",
+        "api_error_status": 402,
+    }
+    # Status is already present in the message, so it must not be duplicated.
+    assert extract_api_error(event) == "API Error: 402 Insufficient Balance"
+    assert runtime._extract_api_error(event) == extract_api_error(event)
+
+    status_appended = {
+        "is_error": True,
+        "result": "API Error: rate limited",
+        "api_error_status": 429,
+    }
+    assert extract_api_error(status_appended) == "API Error: rate limited (status=429)"
+
+    wrapped = {"is_error": True, "result": json.dumps(
+        {"result": "API Error: 429 rate limit"})}
+    assert extract_api_error(wrapped) == "API Error: 429 rate limit"
+    assert extract_api_error({"is_error": False, "result": "ok"}) is None
+    assert extract_api_error(None) is None
+    assert extract_api_error("not a dict") is None
+
+    # Failure metadata classification without product-name routing.
+    assert api_failure_metadata({"api_error_status": 429}, "rate limited")["retryable"] is True
+    assert api_failure_metadata({"api_error_status": 402}, "Insufficient Balance")["retryable"] is False
+    assert api_failure_metadata({}, "API Error: 503 Service Unavailable") == {
+        "domain": "upstream_api",
+        "status_code": 503,
+        "retryable": True,
+        "suggested_resolver": "root_agent",
+    }
+    assert api_failure_metadata({}, "downstream")["retryable"] is True
+    assert runtime._api_failure_metadata({"api_error_status": 500}, "boom") == api_failure_metadata(
+        {"api_error_status": 500}, "boom"
+    )
+
+    # Cost extraction from a stream-json result event and legacy text.
+    cost_event = {
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "total_cost_usd": 0.03,
+        "modelUsage": {"id": "model"},
+    }
+    assert extract_cost_info(cost_event) == {
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "total_tokens": 15,
+        "estimated_cost_usd": 0.03,
+        "model_usage": {"id": "model"},
+    }
+    assert runtime._extract_cost_info(cost_event) == extract_cost_info(cost_event)
+    assert extract_cost_info("input tokens: 10 output tokens: 5 estimated cost: $0.02") == {
+        "input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+        "estimated_cost_usd": 0.02,
+    }
+    assert extract_cost_info(None) is None
+    assert extract_cost_info("no usage here") is None

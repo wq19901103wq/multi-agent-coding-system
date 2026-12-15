@@ -14,7 +14,7 @@ from mac_system.agents.proxy_recovery import (
     pick_best_node,
     recover_dead_proxy_nodes,
 )
-from mac_system.agents.root_runtime import _probe_https_reachable
+from mac_system.agents.codex_runtime import _probe_https_reachable
 
 _TARGETS = ("https://chatgpt.com", "https://auth.openai.com")
 

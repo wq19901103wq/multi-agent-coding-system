@@ -23,8 +23,9 @@ from claude_agent_sdk import (
     create_sdk_mcp_server, tool as sdk_tool,
 )
 
+from mac_system.agents.approval_adapter import UserInputRequest, operation_approval
 from mac_system.agents.root_runtime import (
-    AgentEvent, ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext, TurnResult,
+    ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext, TurnResult,
     _isolated_project_process_env, finish_cleanup,
 )
 
@@ -201,14 +202,6 @@ class ClaudeCodeThread(ProjectLeadRuntime):
             self._pending_inputs.discard(message_id)
             raise
 
-    async def _emit(self, kind, payload, events):
-        event = AgentEvent(kind, self.thread_id, self.active_turn_id, payload)
-        events.append(event)
-        if self.event_handler:
-            value = self.event_handler(event)
-            if inspect.isawaitable(value):
-                await value
-
     async def run_turn(self, text, *, output_schema=None):
         if output_schema is not None:
             raise ProjectLeadRuntimeError("Claude session output schema cannot change per turn")
@@ -242,23 +235,21 @@ class ClaudeCodeThread(ProjectLeadRuntime):
             async def complete_text(phase):
                 nonlocal pending_text
                 if pending_text:
-                    await self._emit("item/completed", {"item": {
+                    await self.report_activity(events, {
                         "id": pending_text[0], "type": "agentMessage",
-                        "text": pending_text[1], "phase": phase}}, events)
+                        "text": pending_text[1], "phase": phase}, completed=True)
                     pending_text = None
 
             async def begin_text(value):
                 nonlocal pending_text
                 await complete_text("commentary")
                 pending_text = (str(uuid4()), value)
-                await self._emit("item/started", {"item": {
-                    "id": pending_text[0], "type": "agentMessage", "text": ""}}, events)
-                await self._emit("item/agentMessage/delta", {
-                    "itemId": pending_text[0], "delta": value}, events)
+                await self.report_activity(events, {
+                    "id": pending_text[0], "type": "agentMessage", "text": ""}, completed=False)
+                await self.report_text(events, pending_text[0], value)
 
             try:
-                await self._emit("turn/started", {
-                    "turn": {"id": turn_id, "status": "inProgress"}}, events)
+                await self.report_turn(events)
                 async with self._input_lock:
                     await self._send_input(text)
                 while True:
@@ -296,9 +287,9 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                         elif message.subtype == "compact_boundary":
                             # The SDK reports a completed boundary, without
                             # a corresponding start time. Keep summaries private.
-                            await self._emit("item/completed", {"item": {
+                            await self.report_activity(events, {
                                 "id": str(uuid4()), "type": "contextCompaction",
-                            }}, events)
+                            }, completed=True)
                         elif message.subtype == "session_state_changed":
                             last_state = message.data.get("state")
                             native_idle = last_state == "idle"
@@ -318,7 +309,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                             for block in message.content:
                                 if isinstance(block, ToolResultBlock) and block.tool_use_id in tool_ids:
                                     item = tool_ids.pop(block.tool_use_id)
-                                    await self._emit("item/completed", {"item": item}, events)
+                                    await self.report_activity(events, item, completed=True)
                     elif isinstance(message, AssistantMessage) and not message.parent_tool_use_id:
                         native_idle = False
                         if result is not None:
@@ -331,7 +322,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                                 await complete_text("commentary")
                                 item = {"id": block.id, "type": "dynamicToolCall", "tool": block.name}
                                 tool_ids[block.id] = item
-                                await self._emit("item/started", {"item": item}, events)
+                                await self.report_activity(events, item, completed=False)
                     elif isinstance(message, ResultMessage):
                         if message.session_id != self.thread_id:
                             raise ProjectLeadRuntimeError("Claude result belongs to another session")
@@ -372,7 +363,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                         if status == "failed":
                             terminal["error"] = {"message": "; ".join(result.errors or [])
                                                  or result.result or result.subtype}
-                        await self._emit("turn/completed", {"turn": terminal}, events)
+                        await self.report_turn(events, terminal=terminal)
                         self.active_turn_id = None
                         return TurnResult(self.thread_id, turn_id, status,
                                           final if status == "completed" else None, tuple(events))
@@ -397,8 +388,6 @@ class ClaudeCodeThread(ProjectLeadRuntime):
             return PermissionResultAllow()
         if self.server_request_handler is None or self.active_turn_id is None:
             return PermissionResultDeny(message="No active MAC interaction handler")
-        common = {"threadId": self.thread_id, "turnId": self.active_turn_id,
-                  "itemId": context.tool_use_id, "provider": self.display_name}
         self._requests += 1
         try:
             if name == "AskUserQuestion":
@@ -415,8 +404,8 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                         options = None
                     questions.append({"id": str(index), "header": question.get("header", "选择"),
                                       "question": title, "options": options, "isOther": True})
-                response = await self.server_request_handler(
-                    "item/tool/requestUserInput", {**common, "questions": questions})
+                response = await self._host_request(
+                    UserInputRequest(context.tool_use_id, questions))
                 answers = response.get("answers", {})
                 if any(not answers.get(str(i), {}).get("answers") for i in range(len(questions))):
                     return PermissionResultDeny(message="Question was cancelled or unanswered")
@@ -425,13 +414,14 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                     for i, q in enumerate(native_questions)}})
             # Send the exact native operation; do not infer permission from its
             # name or replay another provider's approval policy.
-            response = await self.server_request_handler("item/commandExecution/requestApproval", {
-                **common, "cwd": str(self.cwd),
-                "reason": context.description or f"Claude Code 请求使用 {name}",
-                "command": arguments.get("command") if name == "Bash"
-                           else f"{name} {json.dumps(arguments, ensure_ascii=False)}",
-                "availableDecisions": ["accept", "decline", "cancel"],
-            })
+            response = await self._host_request(operation_approval(
+                provider=self.display_name, thread_id=self.thread_id, turn_id=self.active_turn_id,
+                item_id=context.tool_use_id, cwd=str(self.cwd),
+                reason=context.description or f"Claude Code 请求使用 {name}",
+                command=(arguments.get("command") or "未提供命令") if name == "Bash"
+                        else f"{name} {json.dumps(arguments, ensure_ascii=False)}",
+                choices=("accept", "decline", "cancel"),
+            ))
             decision = response.get("decision")
             return (PermissionResultAllow() if decision == "accept" else
                     PermissionResultDeny(message="MAC declined the operation", interrupt=decision == "cancel"))

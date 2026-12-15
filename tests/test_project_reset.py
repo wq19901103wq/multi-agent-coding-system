@@ -11,7 +11,12 @@ import pytest
 import mac_system.core.root_agent as root
 from mac_system.agents import process_lifecycle
 from mac_system.core import auto_recovery
-from mac_system.agents.root_runtime import CodexAppServerThread, ProjectLeadRuntimeError, ProjectLeadRuntimeRegistry, TurnResult
+from mac_system.agents.codex_runtime import CodexAppServerThread
+from mac_system.agents.root_runtime import (
+    ProjectLeadRuntimeError,
+    ProjectLeadRuntimeRegistry,
+    TurnResult,
+)
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.process_lifecycle import host_execution_has_exited
 from mac_system.core.root_sessions import recover_interrupted_native_turns

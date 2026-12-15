@@ -11,7 +11,7 @@ from sqlalchemy import and_, case, func, literal, text, union_all
 from sqlmodel import Session, select
 
 from mac_system.agents.lead_adapters import worker_display
-from mac_system.agents.root_runtime import AgentEvent
+from mac_system.agents.root_runtime import AgentEvent, EventKind
 from mac_system.models import AgentSession, AgentTurnRecord, EventLog, ProjectHistoryRound
 from mac_system.utils.redaction import redact_text
 from mac_system.utils.usage import canonical_usage
@@ -34,7 +34,7 @@ class NativeReceipts:
                event: AgentEvent, baselines: dict[str, dict[str, int]], *, provider: str) -> None:
         thread, turn = event.thread_id, event.turn_id
         item = event.payload.get("item")
-        if event.kind == "item/completed" and isinstance(item, dict):
+        if event.kind == EventKind.ACTIVITY_FINISHED and isinstance(item, dict):
             if item.get("type") == "subAgentActivity" and item.get("kind") == "started" and item.get("agentThreadId"):
                 self.names[item.get("agentThreadId")] = _brief(item.get("agentPath"), 100)
             if item.get("type") == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
@@ -43,7 +43,7 @@ class NativeReceipts:
         if not thread or thread == root_thread or not turn:
             return
         key = thread, turn
-        if event.kind == "turn/started":
+        if event.kind == EventKind.TURN_STARTED:
             self.turns.setdefault(key, AgentTurnRecord(
                 project_id=project_id, thread_id=thread, turn_id=turn, provider=provider,
                 started_at=datetime.utcnow(), status="running",
@@ -52,15 +52,15 @@ class NativeReceipts:
         row = self.turns.get(key)
         if row is None:
             return
-        if event.kind == "item/completed" and isinstance(item, dict) and item.get("type") == "agentMessage":
+        if event.kind == EventKind.ACTIVITY_FINISHED and isinstance(item, dict) and item.get("type") == "agentMessage":
             if item.get("phase") == "final_answer":
                 row.outcome = _brief(item.get("text"), 1000)
             elif item.get("phase") == "commentary" and not row.objective and item.get("text"):
                 row.objective = "首条进度 · " + _brief(item["text"])
-        elif event.kind == "thread/tokenUsage/updated":
+        elif event.kind == EventKind.USAGE:
             usage = event.payload.get("tokenUsage") or {}
             row.thread_tokens = canonical_usage(usage.get("total")).get("totalTokens")
-        elif event.kind == "turn/completed":
+        elif event.kind == EventKind.TURN_FINISHED:
             self.turns.pop(key)
             row.status = (event.payload.get("turn") or {}).get("status") or "unknown"
             row.finished_at = datetime.utcnow()

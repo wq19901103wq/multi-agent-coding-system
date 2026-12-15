@@ -4,7 +4,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 import mac_system.core.root_agent as root
-from mac_system.agents.root_runtime import CodexAppServerThread, AppServerProtocolError
+from mac_system.agents import codex_adapter
+from mac_system.agents.codex_runtime import CodexAppServerThread, AppServerProtocolError
 from mac_system.agents.ds_models import ds_model_catalog
 from mac_system.core.root_sessions import RootSessionStore
 from mac_system.feishu.handlers import handle_text_message, handle_card_action, _handle_command
@@ -153,7 +154,7 @@ async def test_engine_catalog_always_closes_connection(root_context, monkeypatch
     catalog = AsyncMock()
     catalog.list_models.side_effect = RuntimeError("failed") if failure else None
     catalog.list_models.return_value = [{"model": "real-model"}]
-    monkeypatch.setattr(root, "CodexAppServerThread", lambda **kw: catalog)
+    monkeypatch.setattr(codex_adapter, "CodexAppServerThread", lambda **kw: catalog)
     if failure:
         with pytest.raises(RuntimeError, match="failed"):
             await engine.list_lead_models("proj-root")
@@ -163,11 +164,15 @@ async def test_engine_catalog_always_closes_connection(root_context, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_engine_model_picker_rejects_other_provider(root_context):
+async def test_engine_model_picker_keeps_unsupported_provider_and_session(root_context):
     session, engine = root_context
-    engine.store.ensure("proj-root", provider="kimi_code")
-    with pytest.raises(RuntimeError, match="仅支持 Codex"):
+    row = engine.store.ensure("proj-root", provider="kimi_code")
+    row.native_thread_id = "kimi-session"
+    session.commit()
+    with pytest.raises(RuntimeError, match="不支持 /model"):
         await engine.list_lead_models("proj-root")
+    session.refresh(row)
+    assert (row.provider, row.native_thread_id) == ("kimi_code", "kimi-session")
 
 
 @pytest.mark.asyncio
@@ -183,7 +188,7 @@ async def test_catalog_timeout_cancels_query_and_closes(root_context, monkeypatc
 
     catalog = AsyncMock()
     catalog.list_models.side_effect = blocked
-    monkeypatch.setattr(root, "CodexAppServerThread", lambda **kw: catalog)
+    monkeypatch.setattr(codex_adapter, "CodexAppServerThread", lambda **kw: catalog)
     original_wait_for = asyncio.wait_for
 
     async def short_wait(awaitable, timeout):

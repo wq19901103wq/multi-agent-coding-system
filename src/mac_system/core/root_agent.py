@@ -30,6 +30,7 @@ from sqlmodel import Session, select
 import jsonschema
 
 from mac_system.agents.root_runtime import (
+    EventKind,
     AgentEvent,
     DynamicTool,
     ProjectLeadRuntime,
@@ -40,7 +41,7 @@ from mac_system.agents.root_runtime import (
     TurnResult,
 )
 from mac_system.agents.approval_adapter import (
-    _native_approval_resolution, _native_approval_spec, _request_user_input_response,
+    ApprovalRequest, UserInputRequest, _request_user_input_response,
 )
 from mac_system.agents.lead_adapters import (
     ASYNC_CARD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, QUOTA_FALLBACKS, VISION_TARGET,
@@ -1155,7 +1156,7 @@ def _durable_native_event(event: AgentEvent) -> AgentEvent | None:
 
     payload = dict(event.payload)
     item = payload.get("item")
-    if event.kind in {"item/started", "item/completed"} and isinstance(item, dict):
+    if event.kind in {EventKind.ACTIVITY_STARTED, EventKind.ACTIVITY_FINISHED} and isinstance(item, dict):
         item_type = str(item.get("type") or "")
         compact_item = {
             key: item[key]
@@ -1185,7 +1186,7 @@ def _durable_native_event(event: AgentEvent) -> AgentEvent | None:
             if key in item
         }
         if (
-            event.kind == "item/completed"
+            event.kind == EventKind.ACTIVITY_FINISHED
             and item_type == "agentMessage"
             and item.get("delivery") == "async"
             and isinstance(item.get("questions"), list)
@@ -1250,17 +1251,17 @@ def _native_activity_card(
 
     item_type = str(item.get("type") or "")
     status = str(item.get("status") or "")
-    started = event_kind == "item/started" or status == "inProgress"
+    started = event_kind == EventKind.ACTIVITY_STARTED or status == "inProgress"
     failed = status in {"failed", "declined"}
 
     if item_type == "agentMessage":
         text = str(item.get("text") or "").strip()
-        if event_kind != "item/completed" or not text:
+        if event_kind != EventKind.ACTIVITY_FINISHED or not text:
             return None
         return text[:1_200], "blue", "running"
 
     if item_type == "subAgentActivity":
-        if event_kind != "item/completed":
+        if event_kind != EventKind.ACTIVITY_FINISHED:
             return None
         label = {
             "started": "已启动子 Agent",
@@ -1392,9 +1393,9 @@ def _native_status_card(
 ) -> tuple[str, str, str] | None:
     """Translate official non-item turn status into the shared progress card."""
 
-    if event_kind == "turn/started":
+    if event_kind == EventKind.TURN_STARTED:
         return f"{provider} 已开始处理本轮消息。", "purple", "running"
-    if event_kind == "mac/continuationRetry":
+    if event_kind == EventKind.RETRY:
         phase = payload.get("phase")
         color = "green" if phase == "recovered" else "orange"
         return _continuation_retry_summary(payload), color, "running"
@@ -1434,7 +1435,7 @@ def _turn_failure_detail(result: TurnResult) -> str | None:
 
     for event in reversed(result.events):
         error: Any = None
-        if event.kind == "turn/completed":
+        if event.kind == EventKind.TURN_FINISHED:
             turn = event.payload.get("turn")
             if isinstance(turn, dict):
                 error = turn.get("error")
@@ -1601,7 +1602,7 @@ class RootAgentEngine:
                 recovery = self.store.get_restart_recovery(project_id)
                 if recovery is None or recovery[0] != recovery_thread_id:
                     return
-            if expected_thread_id and not self.store.matches_codex_thread(
+            if expected_thread_id and not self.store.matches_async_card_thread(
                 project_id, expected_thread_id
             ):
                 raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
@@ -1870,7 +1871,7 @@ class RootAgentEngine:
         async def apply_steer() -> None:
             if expected_thread_id:
                 with Session(self.bind) as session:
-                    if not RootSessionStore(session).matches_codex_thread(
+                    if not RootSessionStore(session).matches_async_card_thread(
                         project_id, expected_thread_id
                     ):
                         raise ProjectThreadChangedError(
@@ -2999,9 +3000,7 @@ class RootAgentEngine:
             cwd=Path(project.workspace_path),
             tools=tuple(extension_tools),
             event_handler=lambda event: self._on_event(project.id, event),
-            server_request_handler=lambda method, params: self._on_server_request(
-                project.id, method, params
-            ),
+            server_request_handler=lambda request: self._on_server_request(project.id, request),
             lead_model=selected_model(provider, project.context),
             multi_agent_mode=mode,
         )
@@ -5020,7 +5019,7 @@ class RootAgentEngine:
 
         for row in self.service.get_project_events(project_id, limit=500):
             meta = row.meta if isinstance(row.meta, dict) else {}
-            if meta.get("kind") != "thread/tokenUsage/updated":
+            if meta.get("kind") != EventKind.USAGE:
                 continue
             if thread_id is not None and meta.get("thread_id") != thread_id:
                 continue
@@ -5351,13 +5350,13 @@ class RootAgentEngine:
             and durable.thread_id == timing.root_thread_id
         )
         if timing is not None and is_root_event:
-            if durable.kind == "turn/started":
+            if durable.kind == EventKind.TURN_STARTED:
                 timing.mark_once("turn_started")
-            elif durable.kind in {"item/started", "item/completed"}:
+            elif durable.kind in {EventKind.ACTIVITY_STARTED, EventKind.ACTIVITY_FINISHED}:
                 timing.mark_once("first_item")
                 item = durable.payload.get("item")
                 if (
-                    durable.kind == "item/completed"
+                    durable.kind == EventKind.ACTIVITY_FINISHED
                     and isinstance(item, dict)
                     and item.get("type") == "contextCompaction"
                 ):
@@ -5374,14 +5373,14 @@ class RootAgentEngine:
                     "imageGeneration",
                 }:
                     timing.mark_once("first_tool")
-            elif durable.kind == "turn/completed":
+            elif durable.kind == EventKind.TURN_FINISHED:
                 timing.mark_once("turn_completed")
                 turn = durable.payload.get("turn")
                 if isinstance(turn, dict):
                     duration = turn.get("durationMs")
                     if isinstance(duration, int):
                         timing.protocol_duration_ms = max(0, duration)
-            elif durable.kind == "thread/tokenUsage/updated":
+            elif durable.kind == EventKind.USAGE:
                 usage = durable.payload.get("tokenUsage")
                 usage = usage if isinstance(usage, dict) else {}
                 total = usage.get("total")
@@ -5398,7 +5397,7 @@ class RootAgentEngine:
                     timing.context_input_tokens = context_input
         if state is not None and timing is not None and timing.root_thread_id and not is_root_event:
             child_thread_id = str(durable.thread_id or "").strip()
-            if child_thread_id and durable.kind == "thread/tokenUsage/updated":
+            if child_thread_id and durable.kind == EventKind.USAGE:
                 if child_thread_id not in state.native_child_baselines:
                     state.native_child_baselines[child_thread_id] = (
                         self._latest_token_totals(project_id, child_thread_id) or {}
@@ -5417,7 +5416,7 @@ class RootAgentEngine:
             state is not None
             and timing is not None
             and timing.root_thread_id
-            and durable.kind in {"item/started", "item/completed"}
+            and durable.kind in {EventKind.ACTIVITY_STARTED, EventKind.ACTIVITY_FINISHED}
         ):
             item = durable.payload.get("item")
             if isinstance(item, dict):
@@ -5435,7 +5434,7 @@ class RootAgentEngine:
                             for child_id, value in states.items()
                             if isinstance(value, dict) and value.get("status")
                         )
-                elif item_type == "subAgentActivity" and durable.kind == "item/completed":
+                elif item_type == "subAgentActivity" and durable.kind == EventKind.ACTIVITY_FINISHED:
                     child_id = str(item.get("agentThreadId") or "").strip()
                     kind = item.get("kind")
                     if child_id and kind in {"started", "completed", "interrupted"}:
@@ -5462,7 +5461,7 @@ class RootAgentEngine:
                 if (
                     durable.turn_id
                     and durable.thread_id == native.native_thread_id
-                    and durable.kind == "turn/started"
+                    and durable.kind == EventKind.TURN_STARTED
                 ):
                     # Only the native lifecycle start may open a turn. Tool,
                     # token and process notifications can arrive after
@@ -5474,7 +5473,7 @@ class RootAgentEngine:
                     if timing and timing.dispatch_recovery and timing.history_round_id == native.active_history_round_id:
                         timing.dispatch_recovery.start(durable.thread_id, durable.turn_id)
                 if (
-                    durable.kind == "item/completed"
+                    durable.kind == EventKind.ACTIVITY_FINISHED
                     and durable.thread_id
                     and native.provider == ASYNC_CARD_PROVIDER
                     and durable.thread_id == native.native_thread_id
@@ -5533,7 +5532,7 @@ class RootAgentEngine:
         if (
             project.status == "cancelled"
             or not project.feishu_chat_id
-            or not RootSessionStore(service.session).matches_codex_thread(project_id, event.thread_id)
+            or not RootSessionStore(service.session).matches_async_card_thread(project_id, event.thread_id)
             or service.get_question_interaction_by_request_item_id(project_id, request_key)
         ):
             return
@@ -5592,7 +5591,7 @@ class RootAgentEngine:
 
         provider = state.root_provider_name if state else "Agent"
         item = event.payload.get("item")
-        if event.kind in {"item/started", "item/completed"} and isinstance(item, dict):
+        if event.kind in {EventKind.ACTIVITY_STARTED, EventKind.ACTIVITY_FINISHED} and isinstance(item, dict):
             activity = _native_activity_card(event.kind, item, provider)
             event_identity = str(item.get("id") or "item")
         else:
@@ -5600,7 +5599,7 @@ class RootAgentEngine:
             error = event.payload.get("error")
             message = error.get("message") if isinstance(error, dict) else "status"
             event_identity = f"{event.turn_id or 'turn'}:{message}"
-            if event.kind == "mac/continuationRetry":
+            if event.kind == EventKind.RETRY:
                 event_identity += (
                     f":{event.payload.get('phase')}:{event.payload.get('attempt')}"
                 )
@@ -5614,7 +5613,7 @@ class RootAgentEngine:
         if isinstance(item, dict) and str(item.get("type") or "") == "agentMessage":
             phase = str(item.get("phase") or "")
             text = " ".join(redact_text(str(item.get("text") or "")).split())
-            if event.kind == "item/completed" and text and phase == "commentary":
+            if event.kind == EventKind.ACTIVITY_FINISHED and text and phase == "commentary":
                 # Commentary is Codex's public, user-facing progress text. Keep
                 # the latest one visible while later tool events update the
                 # current activity; do not expose private reasoning content.
@@ -5631,7 +5630,7 @@ class RootAgentEngine:
         )
         state = self._progress.get(project_id)
         if state is not None:
-            if event.kind == "mac/continuationRetry":
+            if event.kind == EventKind.RETRY:
                 state.continuation_retry = dict(event.payload)
                 state.continuation_retry_due_monotonic = None
                 retry_at = event.payload.get("retryAt")
@@ -5653,7 +5652,7 @@ class RootAgentEngine:
                     model=observed_model,
                 )
             elif item_type and item_type != "agentMessage":
-                if item_type == "dynamicToolCall" and event.kind == "item/completed":
+                if item_type == "dynamicToolCall" and event.kind == EventKind.ACTIVITY_FINISHED:
                     state.external_agent_id = None
                     _start_progress_big_step(
                         state,
@@ -5665,7 +5664,7 @@ class RootAgentEngine:
                     state.executor = f"{provider} Root"
                     state.model = observed_model
                     state.selection_reason = None
-                status = "running" if event.kind == "item/started" else "completed"
+                status = "running" if event.kind == EventKind.ACTIVITY_STARTED else "completed"
                 if str(item.get("status") or "") in {"failed", "declined"}:
                     status = "failed"
                 _record_progress_small_step(
@@ -5675,7 +5674,7 @@ class RootAgentEngine:
                     status=status,
                     detail=detail or None,
                 )
-            elif not item_type and event.kind != "turn/started":
+            elif not item_type and event.kind != EventKind.TURN_STARTED:
                 _record_progress_small_step(
                     state,
                     key=event_identity,
@@ -5697,13 +5696,13 @@ class RootAgentEngine:
         self, project_id: str, state: _ProgressState, thread_id: str, event: AgentEvent
     ) -> None:
         existing = state.agent_executions.get(f"native:{thread_id}")
-        if event.kind == "turn/started" and event.turn_id:
+        if event.kind == EventKind.TURN_STARTED and event.turn_id:
             if existing and existing.native_turn_id == event.turn_id:
                 return
             execution = _upsert_native_child(state, thread_id, status="running")
             execution.native_turn_id = event.turn_id
             execution.activity = execution.public_update = None
-        elif event.kind == "turn/completed":
+        elif event.kind == EventKind.TURN_FINISHED:
             turn = event.payload.get("turn")
             status = turn.get("status") if isinstance(turn, dict) else None
             if status not in {"completed", "failed", "interrupted"}:
@@ -5713,7 +5712,7 @@ class RootAgentEngine:
             execution = _upsert_native_child(state, thread_id, status=status)
             execution.native_turn_id = event.turn_id
             execution.activity = None
-        elif event.kind in {"item/started", "item/completed"}:
+        elif event.kind in {EventKind.ACTIVITY_STARTED, EventKind.ACTIVITY_FINISHED}:
             item = event.payload.get("item")
             if not isinstance(item, dict):
                 return
@@ -5724,7 +5723,7 @@ class RootAgentEngine:
                 return
             item_type = item.get("type")
             if item_type == "agentMessage":
-                if event.kind != "item/completed" or item.get("phase") != "commentary":
+                if event.kind != EventKind.ACTIVITY_FINISHED or item.get("phase") != "commentary":
                     return
                 public_update = _progress_text(str(item.get("text") or ""), 120)
                 if not public_update:
@@ -5752,7 +5751,7 @@ class RootAgentEngine:
         retry_payload = next(
             (
                 event.payload for event in reversed(result.events)
-                if event.kind == "mac/continuationRetry"
+                if event.kind == EventKind.RETRY
             ),
             None,
         )
@@ -5879,18 +5878,13 @@ class RootAgentEngine:
                 )
 
     async def _on_server_request(
-        self, project_id: str, method: str, params: dict[str, Any]
+        self, project_id: str, request: UserInputRequest | ApprovalRequest
     ) -> dict[str, Any]:
-        if method == "item/tool/requestUserInput":
-            return await self._request_user_input(project_id, params)
-        if method in {
-            "item/commandExecution/requestApproval",
-            "item/fileChange/requestApproval",
-            "item/permissions/requestApproval",
-            "mcpServer/elicitation/request",
-        }:
-            return await self._request_native_approval(project_id, method, params)
-        raise RuntimeError(f"Unsupported Agent server request: {method}")
+        if isinstance(request, UserInputRequest):
+            return await self._request_user_input(project_id, request)
+        if isinstance(request, ApprovalRequest):
+            return await self._request_native_approval(project_id, request)
+        raise RuntimeError("Unsupported coding agent request")
 
     async def _project_owner_decide(
         self,
@@ -5920,6 +5914,7 @@ class RootAgentEngine:
         result: ProjectOwnerResult,
         interaction: QuestionInteraction,
         response_builder: Callable[[dict[str, str]], dict[str, Any]] = _request_user_input_response,
+        approval: ApprovalRequest | None = None,
     ) -> dict[str, Any] | None:
         """Apply an isolated Owner answer to the original interaction.
 
@@ -5944,7 +5939,7 @@ class RootAgentEngine:
             # isolated Owner was thinking. The first durable response wins.
             return None
         response = response_builder(selected)
-        _resolution_note, resulting_state = _native_approval_resolution(response)
+        resulting_state = approval.resolution(response)[1] if approval else "running"
         existing = self.service.get_project_decision_by_request_item_id(
             project.id, item_id
         )
@@ -6132,7 +6127,7 @@ class RootAgentEngine:
             message_id = await deliver_card(
                 self.service,
                 self.feishu_bridge,
-                dedupe_key=f"project-owner:{item_id}",
+                dedupe_key=f"project-owner:{project.id}:{item_id}",
                 recipient_id=project.feishu_chat_id,
                 recipient_type="chat_id",
                 intent_type="decision",
@@ -6239,7 +6234,7 @@ class RootAgentEngine:
             message_id = await deliver_card(
                 self.service,
                 self.feishu_bridge,
-                dedupe_key=f"project-owner-needs-user:{request_item_id}",
+                dedupe_key=f"project-owner-needs-user:{project.id}:{request_item_id}",
                 recipient_id=project.feishu_chat_id,
                 recipient_type="chat_id",
                 intent_type=("advice" if presentation_status == "advice" else "decision"),
@@ -7118,7 +7113,7 @@ class RootAgentEngine:
             await deliver_card(
                 self.service,
                 self.feishu_bridge,
-                dedupe_key=f"root-native-approval-escalated:{request_key}",
+                dedupe_key=f"root-native-approval-escalated:{project.id}:{request_key}",
                 recipient_id=project.feishu_chat_id,
                 recipient_type="chat_id",
                 intent_type="question",
@@ -7137,30 +7132,24 @@ class RootAgentEngine:
                 exc_info=True,
             )
 
-    def _approval_provider(self, project_id, params):
-        return str(params.get("provider") or self.lead_runtime_registry.display_name(
-            self.store.ensure(project_id).provider
-        ))
+    def _approval_provider(self, project_id: str) -> str:
+        return self.lead_runtime_registry.display_name(self.store.ensure(project_id).provider)
 
     def _native_file_changes(
-        self, project_id: str, params: dict[str, Any]
+        self, project_id: str, scope: tuple[str, str, str],
     ) -> list[dict[str, Any]]:
-        """Recover public scope from the matching native item, never its diff.
-
-        Codex v2 sends paths/kinds in item/started, not in the subsequent
-        fileChange/requestApproval. Match the full identity, including child
-        threads, so a reused item ID cannot borrow another request's scope.
-        """
-        if not all(params.get(key) for key in ("threadId", "turnId", "itemId")):
+        """Only return the public paths/kinds of this exact thread, turn and item."""
+        if not all(scope):
             return []
+        thread_id, turn_id, item_id = scope
         meta = self.session.exec(
             select(EventLog.meta).where(
                 EventLog.project_id == project_id,
                 EventLog.meta["profile_type"].as_string() == "root_agent_event",
-                EventLog.meta["kind"].as_string() == "item/started",
-                EventLog.meta["thread_id"].as_string() == params["threadId"],
-                EventLog.meta["turn_id"].as_string() == params["turnId"],
-                EventLog.meta["payload"]["item"]["id"].as_string() == params["itemId"],
+                EventLog.meta["kind"].as_string() == EventKind.ACTIVITY_STARTED,
+                EventLog.meta["thread_id"].as_string() == thread_id,
+                EventLog.meta["turn_id"].as_string() == turn_id,
+                EventLog.meta["payload"]["item"]["id"].as_string() == item_id,
                 EventLog.meta["payload"]["item"]["type"].as_string() == "fileChange",
             ).order_by(EventLog.id.desc()).limit(1)
         ).first()
@@ -7239,7 +7228,7 @@ class RootAgentEngine:
         request_key: str,
         questions: list[dict[str, Any]],
         response_builder: Callable[[dict[str, str]], dict[str, Any]],
-        params: dict[str, Any],
+        request: ApprovalRequest,
     ) -> dict[str, Any]:
         question = questions[0]
         question_id = question["question_id"]
@@ -7248,17 +7237,7 @@ class RootAgentEngine:
             option["key"]: response_builder({question_id: option["key"]})
             for option in options
         }
-        # Prefer an approval for this request or turn. Never select a
-        # session cache or an amendment to native execution/network rules.
-        turn_grant = responses.get("允许本轮")
-        if turn_grant is not None:
-            choice = "允许本轮" if turn_grant["permissions"] else "拒绝"
-        else:
-            choices = {
-                response["decision"]: key for key, response in responses.items()
-                if isinstance(response["decision"], str)
-            }
-            choice = choices.get("accept") or choices.get("decline") or choices.get("cancel")
+        choice = request.automatic(responses) if request.automatic else None
         if choice is None:
             raise RuntimeError("Native approval has no supported one-time response")
 
@@ -7273,10 +7252,10 @@ class RootAgentEngine:
 
         source = "approval_policy"
         response = responses[choice]
-        note, resulting_state = _native_approval_resolution(
+        note, resulting_state = request.resolution(
             response, actor="已按项目设置自动处理"
         )
-        turn_id = params.get("turnId") or self.store.ensure(project.id).active_turn_id
+        turn_id = request.turn_id or self.store.ensure(project.id).active_turn_id
         authority_ref = (project.approval_config or {}).get("authority_ref")
         authority_refs = [authority_ref] if isinstance(authority_ref, str) else []
         try:
@@ -7305,7 +7284,7 @@ class RootAgentEngine:
             if self.feishu_bridge is not None and chat_id:
                 card = build_question_batch_card(
                     interaction.id, interaction.id, questions,
-                    self._approval_provider(project.id, params), "native_approval",
+                    self._approval_provider(project.id), "native_approval",
                     state="ROOT_AGENT_WAITING_USER",
                     project_name=self._project_display_name(project),
                     chat_id=chat_id, chat_type=project.feishu_chat_type,
@@ -7340,47 +7319,23 @@ class RootAgentEngine:
         return response
 
     async def _request_native_approval(
-        self,
-        project_id: str,
-        method: str,
-        params: dict[str, Any],
+        self, project_id: str, request: ApprovalRequest,
     ) -> dict[str, Any]:
-        """Project a Codex v2 approval and return its native response shape."""
-
+        """Use the same policy, receipt and delivery path for every adapter."""
         project = self.service.require_project(project_id)
-        item_id = str(params.get("itemId") or "").strip()
-        if method == "mcpServer/elicitation/request":
-            # The official MCP params have no itemId. Each live RPC gets a
-            # host-only interaction identity; never reuse another tool's answer.
-            item_id = f"mcp-elicitation:{uuid4().hex}"
-        callback_id = str(params.get("approvalId") or item_id).strip()
-        if not item_id or not callback_id:
+        request_key = request.request_key
+        if not request_key:
             raise RuntimeError("Native approval request is incomplete")
-        request_key = f"native-approval:{method}:{callback_id}"
-        existing = self.service.get_project_decision_by_request_item_id(
-            project.id, request_key
-        )
+        existing = self.service.get_project_decision_by_request_item_id(project.id, request_key)
         if existing is not None and existing.status == "applied":
             return dict(existing.answer_payload or {})
-        questions, response_builder = _native_approval_spec(
-            method,
-            {**params, "provider": self._approval_provider(project.id, params)},
-            file_changes=(
-                self._native_file_changes(project_id, params)
-                if method == "item/fileChange/requestApproval"
-                else None
-            ),
-        )
-        questions = [
-            {**question, "request_kind": "approval"} for question in questions
-        ]
+        changes = self._native_file_changes(project_id, request.file_scope) if request.file_scope else None
+        questions, response_builder = request.describe(self._approval_provider(project.id), changes)
+        questions = [{**question, "request_kind": "approval"} for question in questions]
 
-        if (
-            (project.approval_config or {}).get("mode") == "auto"
-            and method != "mcpServer/elicitation/request"
-        ):
+        if (project.approval_config or {}).get("mode") == "auto" and request.automatic is not None:
             return await self._apply_automatic_native_approval(
-                project, request_key, questions, response_builder, params,
+                project, request_key, questions, response_builder, request,
             )
         owner_first = bool(
             self.feishu_bridge is not None
@@ -7411,7 +7366,7 @@ class RootAgentEngine:
             response_builder,
         )
         with _PENDING_USER_REQUESTS_GUARD:
-            _PENDING_USER_REQUESTS[request_key] = pending
+            _PENDING_USER_REQUESTS[interaction.id] = pending
         durable = self.store.ensure(project.id)
         self.store.set_turn(
             project.id,
@@ -7430,7 +7385,7 @@ class RootAgentEngine:
                 interaction.id,
                 interaction.id,
                 questions,
-                self._approval_provider(project.id, params),
+                self._approval_provider(project.id),
                 "native_approval",
                 state="ROOT_AGENT_WAITING_USER",
                 project_name=self._project_display_name(project),
@@ -7442,7 +7397,7 @@ class RootAgentEngine:
                 await self._deliver_native_interaction_card(
                     interaction=interaction,
                     delivery={
-                        "dedupe_key": f"root-native-approval:{request_key}",
+                        "dedupe_key": f"root-native-approval:{project.id}:{request_key}",
                         "recipient_id": project.feishu_chat_id,
                         "recipient_type": "chat_id",
                         "intent_type": "question",
@@ -7467,8 +7422,8 @@ class RootAgentEngine:
                     self.session.add(interaction)
                     self.session.commit()
                 with _PENDING_USER_REQUESTS_GUARD:
-                    if _PENDING_USER_REQUESTS.get(request_key) is pending:
-                        _PENDING_USER_REQUESTS.pop(request_key, None)
+                    if _PENDING_USER_REQUESTS.get(interaction.id) is pending:
+                        _PENDING_USER_REQUESTS.pop(interaction.id, None)
                 raise
             else:
                 card_delivered = True
@@ -7495,6 +7450,7 @@ class RootAgentEngine:
                         owner_result,
                         interaction,
                         response_builder,
+                        approval=request,
                     )
                     if owner_response is not None:
                         durable = self.store.ensure(project.id)
@@ -7554,16 +7510,16 @@ class RootAgentEngine:
                 ):
                     self._resume_progress_after_interaction(project.id)
             with _PENDING_USER_REQUESTS_GUARD:
-                current = _PENDING_USER_REQUESTS.get(request_key)
+                current = _PENDING_USER_REQUESTS.get(interaction.id)
                 if current is pending:
-                    _PENDING_USER_REQUESTS.pop(request_key, None)
+                    _PENDING_USER_REQUESTS.pop(interaction.id, None)
 
     async def _request_user_input(
-        self, project_id: str, params: dict[str, Any]
+        self, project_id: str, request: UserInputRequest
     ) -> dict[str, Any]:
         project = self.service.require_project(project_id)
-        item_id = str(params.get("itemId") or "").strip()
-        raw_questions = params.get("questions") or []
+        item_id = request.item_id
+        raw_questions = request.questions
         if not item_id or not raw_questions:
             raise RuntimeError("Native request_user_input request is incomplete")
 
@@ -7622,7 +7578,7 @@ class RootAgentEngine:
             _request_user_input_response,
         )
         with _PENDING_USER_REQUESTS_GUARD:
-            _PENDING_USER_REQUESTS[item_id] = pending
+            _PENDING_USER_REQUESTS[interaction.id] = pending
         durable = self.store.ensure(project.id)
         self.store.set_turn(
             project.id,
@@ -7655,7 +7611,7 @@ class RootAgentEngine:
                 await self._deliver_native_interaction_card(
                     interaction=interaction,
                     delivery={
-                        "dedupe_key": f"root-question:{item_id}",
+                        "dedupe_key": f"root-question:{project.id}:{item_id}",
                         "recipient_id": project.feishu_chat_id,
                         "recipient_type": "chat_id",
                         "intent_type": "question",
@@ -7680,8 +7636,8 @@ class RootAgentEngine:
                     self.session.add(interaction)
                     self.session.commit()
                 with _PENDING_USER_REQUESTS_GUARD:
-                    if _PENDING_USER_REQUESTS.get(item_id) is pending:
-                        _PENDING_USER_REQUESTS.pop(item_id, None)
+                    if _PENDING_USER_REQUESTS.get(interaction.id) is pending:
+                        _PENDING_USER_REQUESTS.pop(interaction.id, None)
                 raise
             else:
                 question_card_delivered = True
@@ -7746,7 +7702,7 @@ class RootAgentEngine:
                     self.service, event_key=f"interaction:{interaction.id}",
                     project_id=project.id, interaction_id=interaction.id,
                 )
-            auto_resolution_ms = params.get("autoResolutionMs")
+            auto_resolution_ms = request.timeout_ms
             if isinstance(auto_resolution_ms, (int, float)):
                 try:
                     return await asyncio.wait_for(
@@ -7763,7 +7719,7 @@ class RootAgentEngine:
                                 None,
                                 None,
                                 True,
-                                "codex_auto_resolution",
+                                request.timeout_actor,
                                 answer_source="auto_resolution",
                                 commit=False,
                             )
@@ -7776,7 +7732,7 @@ class RootAgentEngine:
                         await self.service.respond_approval(
                             interaction.approval_id,
                             "auto_resolution",
-                            "codex_auto_resolution",
+                            request.timeout_actor,
                             commit=False,
                         )
                     self.session.commit()
@@ -7810,13 +7766,13 @@ class RootAgentEngine:
                                 "recalled" if recalled else "closed_unrecalled"
                             ),
                             selected_action="auto_resolution",
-                            resolved_by="codex_auto_resolution",
+                            resolved_by=request.timeout_actor,
                             resulting_state="running",
                         )
                         await deliver_card(
                             self.service,
                             self.feishu_bridge,
-                            dedupe_key=f"root-question-timeout:{item_id}",
+                            dedupe_key=f"root-question-timeout:{project.id}:{item_id}",
                             recipient_id=project.feishu_chat_id,
                             recipient_type="chat_id",
                             intent_type="question",
@@ -7830,7 +7786,7 @@ class RootAgentEngine:
                             subject_type="question_resolution",
                             subject_id=interaction.id,
                             lifecycle_status="auto_resolved",
-                            resolved_by="codex_auto_resolution",
+                            resolved_by=request.timeout_actor,
                             resulting_state="running",
                         )
                     return {"answers": {}}
@@ -7846,9 +7802,9 @@ class RootAgentEngine:
                 ):
                     self._resume_progress_after_interaction(project.id)
             with _PENDING_USER_REQUESTS_GUARD:
-                current = _PENDING_USER_REQUESTS.get(item_id)
+                current = _PENDING_USER_REQUESTS.get(interaction.id)
                 if current is pending:
-                    _PENDING_USER_REQUESTS.pop(item_id, None)
+                    _PENDING_USER_REQUESTS.pop(interaction.id, None)
 
     def _stage_turn_report(
         self,
@@ -8211,8 +8167,8 @@ def resolve_root_user_input(
     if not item_id:
         return False
     with _PENDING_USER_REQUESTS_GUARD:
-        pending = _PENDING_USER_REQUESTS.get(item_id)
-    if pending is None or pending.project_id != interaction.project_id:
+        pending = _PENDING_USER_REQUESTS.get(interaction.id)
+    if pending is None or pending.project_id != interaction.project_id or pending.item_id != item_id:
         return False
 
     selected: dict[str, str] = {}

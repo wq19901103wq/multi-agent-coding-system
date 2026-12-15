@@ -1,3 +1,5 @@
+from mac_system.agents import owner_adapters
+
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -253,7 +255,7 @@ async def test_next_owner_review_reads_saved_choice_context(
         async def close(self):
             return None
 
-    monkeypatch.setattr(project_owner_module, "CodexAppServerThread", ChoiceOwnerThread)
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", ChoiceOwnerThread)
     settings = Settings(
         PROJECTS_DIR=tmp_path / "projects",
         PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=pilot_project_id,
@@ -346,7 +348,7 @@ async def test_owner_retries_one_fresh_ephemeral_turn_after_empty_failure(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", FlakyOwnerThread
+        owner_adapters, "CodexAppServerThread", FlakyOwnerThread
     )
 
     result = await ProjectOwner(
@@ -402,7 +404,7 @@ async def test_owner_report_review_uses_full_execution_budget_not_180s_cap(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", DeadlineOwnerThread
+        owner_adapters, "CodexAppServerThread", DeadlineOwnerThread
     )
     await ProjectOwner(
         service,
@@ -463,7 +465,7 @@ async def test_owner_review_accepts_prose_before_json_in_final_message(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ProseThenJsonOwnerThread
+        owner_adapters, "CodexAppServerThread", ProseThenJsonOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -535,7 +537,7 @@ async def test_owner_review_accepts_authority_refs_visible_in_history_snapshot(
         return ["report:turn-prior"]
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", QuotingOwnerThread
+        owner_adapters, "CodexAppServerThread", QuotingOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -595,7 +597,7 @@ async def test_owner_review_still_rejects_hallucinated_authority_refs(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", HallucinatingOwnerThread
+        owner_adapters, "CodexAppServerThread", HallucinatingOwnerThread
     )
     with pytest.raises(RuntimeError, match="不可回查"):
         await ProjectOwner(
@@ -656,7 +658,7 @@ async def test_owner_empty_structured_output_gets_feedback_and_retries(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", EmptyThenValidOwnerThread
+        owner_adapters, "CodexAppServerThread", EmptyThenValidOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -723,7 +725,7 @@ async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", CorrectingOwnerThread
+        owner_adapters, "CodexAppServerThread", CorrectingOwnerThread
     )
 
     result = await ProjectOwner(
@@ -1021,7 +1023,7 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
             self.closed = True
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ApprovalOwnerThread
+        owner_adapters, "CodexAppServerThread", ApprovalOwnerThread
     )
     question = {
         "question_id": "approval_decision",
@@ -1151,7 +1153,7 @@ async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
                 raise OSError("previous runtime has not stopped")
             self.closed = True
 
-    monkeypatch.setattr(project_owner_module, "CodexAppServerThread", FailingOwnerThread)
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", FailingOwnerThread)
     owner = ProjectOwner(service, Settings(
         PROJECTS_DIR=tmp_path / "projects", PROJECT_LEAD_FAILOVER_PROVIDER="",
     ))
@@ -1325,7 +1327,7 @@ async def test_owner_continuation_keeps_parent_human_context_for_approval_scope(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ApprovalOwnerThread
+        owner_adapters, "CodexAppServerThread", ApprovalOwnerThread
     )
     question = {
         "question_id": "approval_decision",
@@ -1452,7 +1454,7 @@ async def test_owner_review_treats_same_turn_human_steer_as_current_authority(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ReviewOwnerThread
+        owner_adapters, "CodexAppServerThread", ReviewOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -1562,7 +1564,7 @@ async def test_owner_continuation_keeps_later_human_correction_ahead_of_parent(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ReviewOwnerThread
+        owner_adapters, "CodexAppServerThread", ReviewOwnerThread
     )
     await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -1816,7 +1818,7 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
         async def close(self):
             return None
 
-    monkeypatch.setattr(project_owner_module, "CodexAppServerThread", FollowupOwnerThread)
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", FollowupOwnerThread)
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
     ).review_report(
@@ -2213,8 +2215,8 @@ async def test_claude_owner_appends_structured_output_contract(tmp_path, monkeyp
         captured["schema"] = output_schema
         return "ok"
 
-    monkeypatch.setattr(project_owner_module.ClaudeCodeThread, "run_turn", fake_run)
-    owner = project_owner_module._ClaudeOwnerThread(
+    monkeypatch.setattr(owner_adapters.ClaudeCodeThread, "run_turn", fake_run)
+    owner = owner_adapters._ClaudeOwnerThread(
         claude_bin="claude", cwd=tmp_path, tools=[],
     )
     result = await owner.run_turn("PROMPT", output_schema={"type": "object"})
@@ -2593,7 +2595,7 @@ async def test_project_owner_runtime_receives_public_aliases_not_backend_ids(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", FakeOwnerThread
+        owner_adapters, "CodexAppServerThread", FakeOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -2852,7 +2854,7 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", FakeOwnerThread
+        owner_adapters, "CodexAppServerThread", FakeOwnerThread
     )
 
     result = await ProjectOwner(
@@ -3050,7 +3052,7 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", HistoryOwnerThread
+        owner_adapters, "CodexAppServerThread", HistoryOwnerThread
     )
 
     await ProjectOwner(

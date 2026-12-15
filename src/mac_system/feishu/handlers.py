@@ -2727,7 +2727,7 @@ async def _handle_question_action(
         project.status == "cancelled"
         or project.bot_account_id != ctx.bot_account_id
         or project.feishu_chat_id != _chat_id(ctx, action.open_id)
-        or not RootSessionStore(ctx.service.session).matches_codex_thread(
+        or not RootSessionStore(ctx.service.session).matches_async_card_thread(
             project.id, interaction.batch_key
         )
     ):

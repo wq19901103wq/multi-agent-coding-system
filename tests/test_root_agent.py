@@ -11,14 +11,17 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import mac_system.core.root_agent as root_agent_module
+from mac_system.agents.approval_adapter import UserInputRequest
+from mac_system.agents.codex_approvals import (
+    _native_approval_spec, _native_approval_resolution, codex_request,
+)
 from mac_system.agents.claude_runtime import ClaudeCodeThread
 from mac_system.agents.codex_adapter import _codex_role_overrides
+from mac_system.agents.codex_runtime import AppServerProtocolError, CodexAppServerThread
 from mac_system.agents.root_runtime import (
     LeadCapabilities,
     _DELEGATION_GUIDANCE,
     AgentEvent,
-    AppServerProtocolError,
-    CodexAppServerThread,
     DynamicTool,
     ProjectLeadRuntimeContext,
     ProjectLeadRuntimeRegistry,
@@ -49,7 +52,6 @@ from mac_system.core.root_agent import (
     _native_activity_card,
     _native_activity_detail,
     _native_child_summary,
-    _native_approval_spec,
     _native_status_card,
     _record_progress_small_step,
     _progress_card_body,
@@ -229,7 +231,7 @@ async def test_native_answer_preserves_legacy_option_whitespace(root_context, mo
         "proj-root", interaction.id, "legacy-approval", asyncio.get_running_loop(),
         future, respond,
     )
-    monkeypatch.setitem(root_agent_module._PENDING_USER_REQUESTS, "legacy-approval", pending)
+    monkeypatch.setitem(root_agent_module._PENDING_USER_REQUESTS, interaction.id, pending)
     assert resolve_root_user_input(engine.service, interaction.id)
     assert await asyncio.wait_for(future, 1) == {"decision": decision}
     assert engine.store.ensure("proj-root").active_turn_id == "turn-original"
@@ -294,11 +296,14 @@ def test_file_approval_scope_uses_exact_native_identity(root_context, mismatch):
         level="INFO", message="native item", meta=wrong,
     ))
     session.commit()
-    assert engine._native_file_changes("proj-root", params) == [
+    def scope(raw):
+        return codex_request("item/fileChange/requestApproval", raw).file_scope
+
+    assert engine._native_file_changes("proj-root", scope(params)) == [
         {"path": "/tmp/correct.patch", "kind": {"type": "add"}}
     ]
-    assert engine._native_file_changes("proj-root", {**params, "itemId": "missing"}) == []
-    assert engine._native_file_changes("proj-root", {"itemId": "patch-1"}) == []
+    assert engine._native_file_changes("proj-root", scope({**params, "itemId": "missing"})) == []
+    assert engine._native_file_changes("proj-root", scope({"itemId": "patch-1"})) == []
 
 
 def test_restart_recovery_trigger_keeps_exact_human_reply_context():
@@ -348,16 +353,16 @@ def test_resume_recent_instructions_and_public_reports_keep_distinct_windows(roo
 
 
 def test_native_approval_resolution_matches_native_outcome():
-    assert root_agent_module._native_approval_resolution(
+    assert _native_approval_resolution(
         {"decision": "cancel"}
     ) == ("✅ AI Project Owner 已代你选择，当前轮次已停止", "stopping")
-    assert root_agent_module._native_approval_resolution(
+    assert _native_approval_resolution(
         {"decision": "decline"}
     ) == (
         "✅ AI Project Owner 已代你选择，已拒绝本次操作并继续处理",
         "running",
     )
-    assert root_agent_module._native_approval_resolution(
+    assert _native_approval_resolution(
         {
             "decision": {
                 "acceptWithExecpolicyAmendment": {
@@ -420,7 +425,7 @@ def test_adapter_identity_for_progress_and_approval(root_context, provider, name
     engine._update_progress("proj-root", label="接续")
     state = engine._progress["proj-root"]
     assert (state.root_provider_name, state.executor) == (name, f"{name} Root")
-    assert engine._approval_provider("proj-root", {}) == name
+    assert engine._approval_provider("proj-root") == name
 
 
 def test_continuation_settings_apply_only_to_codex_lead(root_context):
@@ -767,7 +772,7 @@ async def test_stop_during_continuation_wait_preserves_thread_and_history(
 
     monkeypatch.setattr(runtime, "_run_turn_locked", failed_turn)
     monkeypatch.setattr(runtime, "_request", native_request)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", long_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", long_wait)
     engine.store.set_native_thread("proj-root", runtime.thread_id)
     row = engine.store.begin_turn("proj-root", user_request="继续原任务")
     history_id = row.active_history_round_id
@@ -1785,7 +1790,7 @@ async def test_native_recovered_answer_is_persisted_and_delivered_once(
     engine.feishu_bridge = RecordingBridge()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
         root_agent_module, "schedule_project_owner_review", lambda *a, **kw: None
@@ -5701,12 +5706,47 @@ async def test_failed_turn_releases_transport_and_resumes_same_thread(
 
 
 @pytest.mark.asyncio
+async def test_same_request_id_is_isolated_across_projects(root_context, tmp_path):
+    session, engine = root_context
+    session.add(Project(
+        id="proj-second", name="Second", task_type="feature", description="Second",
+        current_state="ACTIVE", execution_status="idle", workspace_path=str(tmp_path / "second"),
+        context={"orchestration_mode": "root_agent"},
+    ))
+    session.commit()
+    engine.store.ensure("proj-second", provider="kimi_code")
+    request = UserInputRequest("item-1", [{
+        "id": "pick", "question": "Pick?", "options": [{"label": "A"}, {"label": "B"}],
+    }])
+    tasks = {project: asyncio.create_task(engine._on_server_request(project, request))
+             for project in ("proj-root", "proj-second")}
+    try:
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            interactions = session.exec(select(QuestionInteraction)).all()
+            if len(interactions) == 2:
+                break
+        assert len(interactions) == 2
+        for project, choice in (("proj-second", "B"), ("proj-root", "A")):
+            interaction = next(i for i in interactions if i.project_id == project)
+            question, = engine.service.get_questions_for_interaction(interaction.id)
+            await engine.service.submit_question_answer(question.id, choice, choice, False, "human")
+            await engine.service.resolve_question_interaction(interaction.id)
+            assert resolve_root_user_input(engine.service, interaction.id)
+            assert await asyncio.wait_for(tasks[project], 1) == {"answers": {"pick": {"answers": [choice]}}}
+    finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_native_request_user_input_waits_for_durable_feishu_answer(root_context):
     session, engine = root_context
     request_task = asyncio.create_task(
         engine._request_user_input(
             "proj-root",
-            {
+            codex_request("item/tool/requestUserInput", {
                 "itemId": "request-1",
                 "questions": [
                     {
@@ -5721,7 +5761,7 @@ async def test_native_request_user_input_waits_for_durable_feishu_answer(root_co
                         ],
                     }
                 ],
-            },
+            }),
         )
     )
 
@@ -5763,7 +5803,7 @@ async def test_native_nonblocking_question_auto_resolves(root_context):
     session, engine = root_context
     response = await engine._request_user_input(
         "proj-root",
-        {
+        codex_request("item/tool/requestUserInput", {
             "itemId": "request-auto",
             "autoResolutionMs": 10,
             "questions": [
@@ -5779,7 +5819,7 @@ async def test_native_nonblocking_question_auto_resolves(root_context):
                     ],
                 }
             ],
-        },
+        }),
     )
 
     assert response == {"answers": {}}
@@ -5850,7 +5890,7 @@ async def test_project_owner_answers_native_question_and_publishes_decision_card
     monkeypatch.setattr(engine, "_project_owner_decide", decide)
     response = await engine._request_user_input(
         project.id,
-        {
+        codex_request("item/tool/requestUserInput", {
             "itemId": "request-owner-style",
             "questions": [{
                 "id": "style",
@@ -5863,7 +5903,7 @@ async def test_project_owner_answers_native_question_and_publishes_decision_card
                     {"label": "未来科技", "description": "整体重做"},
                 ],
             }],
-        },
+        }),
     )
 
     assert response == {"answers": {"style": {"answers": ["现代简洁"]}}}
@@ -5937,7 +5977,7 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
     }
     for _ in range(2):
         response = await asyncio.wait_for(
-            engine._request_native_approval(project.id, method, params), timeout=1,
+            engine._request_native_approval(project.id, codex_request(method, params)), timeout=1,
         )
         assert response == expected_response
 
@@ -6076,9 +6116,9 @@ async def test_project_owner_can_resolve_native_approvals(
     request_task = asyncio.create_task(
         engine._request_native_approval(
             project.id,
-            "mcpServer/elicitation/request" if approval_kind == "mcp"
+            codex_request("mcpServer/elicitation/request" if approval_kind == "mcp"
             else f"item/{approval_kind}/requestApproval",
-            params,
+            params),
         )
     )
     await asyncio.wait_for(owner_started.wait(), timeout=1)
@@ -6165,7 +6205,7 @@ async def test_native_approval_resumes_after_outbox_sends_initially_failed_card(
     request_task = asyncio.create_task(
         engine._request_native_approval(
             project.id,
-            "item/commandExecution/requestApproval",
+            codex_request("item/commandExecution/requestApproval",
             {
                 "threadId": "thread-1",
                 "turnId": "turn-1",
@@ -6173,7 +6213,7 @@ async def test_native_approval_resumes_after_outbox_sends_initially_failed_card(
                 "command": "ps aux",
                 "cwd": project.workspace_path,
                 "availableDecisions": ["accept", "cancel"],
-            },
+            }),
         )
     )
     await asyncio.wait_for(first_send_failed.wait(), timeout=1)
@@ -6219,7 +6259,7 @@ async def test_native_approval_stops_if_outbox_marks_card_delivery_terminal(
     request_task = asyncio.create_task(
         engine._request_native_approval(
             project.id,
-            "item/commandExecution/requestApproval",
+            codex_request("item/commandExecution/requestApproval",
             {
                 "threadId": "thread-1",
                 "turnId": "turn-1",
@@ -6227,7 +6267,7 @@ async def test_native_approval_stops_if_outbox_marks_card_delivery_terminal(
                 "command": "ps aux",
                 "cwd": project.workspace_path,
                 "availableDecisions": ["accept", "cancel"],
-            },
+            }),
         )
     )
     await asyncio.wait_for(first_send_failed.wait(), timeout=1)
@@ -6290,7 +6330,7 @@ async def test_native_approval_becomes_user_task_only_after_owner_defers(
     request_task = asyncio.create_task(
         engine._request_native_approval(
             project.id,
-            "item/commandExecution/requestApproval",
+            codex_request("item/commandExecution/requestApproval",
             {
                 "threadId": "thread-1",
                 "turnId": "turn-1",
@@ -6299,7 +6339,7 @@ async def test_native_approval_becomes_user_task_only_after_owner_defers(
                 "cwd": project.workspace_path,
                 "reason": "启用项目日报的定时外发",
                 "availableDecisions": ["accept", "cancel"],
-            },
+            }),
         )
     )
     await asyncio.wait_for(card_updated.wait(), timeout=1)
@@ -6403,7 +6443,7 @@ async def test_project_owner_can_apply_native_execpolicy_amendment(
     monkeypatch.setattr(engine, "_project_owner_decide", decide)
     response = await engine._request_native_approval(
         project.id,
-        "item/commandExecution/requestApproval",
+        codex_request("item/commandExecution/requestApproval",
         {
             "threadId": "thread-1",
             "turnId": "turn-1",
@@ -6412,7 +6452,7 @@ async def test_project_owner_can_apply_native_execpolicy_amendment(
             "cwd": project.workspace_path,
             "reason": "运行项目回归测试",
             "availableDecisions": ["accept", amendment, "cancel"],
-        },
+        }),
     )
 
     assert response == {"decision": amendment}
@@ -6485,7 +6525,7 @@ async def test_resolved_approval_starts_new_progress_card_below_decision(
     }
     response = await engine._request_native_approval(
         project.id,
-        "item/commandExecution/requestApproval",
+        codex_request("item/commandExecution/requestApproval",
         {
             "threadId": "thread-1",
             "turnId": "turn-1",
@@ -6494,7 +6534,7 @@ async def test_resolved_approval_starts_new_progress_card_below_decision(
             "cwd": project.workspace_path,
             "reason": "运行回归测试",
             "availableDecisions": ["accept", amendment, "cancel"],
-        },
+        }),
     )
 
     assert response == {"decision": amendment}
@@ -6595,7 +6635,7 @@ async def test_project_owner_defer_preserves_native_user_question(
     monkeypatch.setattr(engine, "_project_owner_decide", defer)
     response = await engine._request_user_input(
         project.id,
-        {
+        codex_request("item/tool/requestUserInput", {
             "itemId": "request-owner-defer",
             "autoResolutionMs": 10,
             "questions": [{
@@ -6609,7 +6649,7 @@ async def test_project_owner_defer_preserves_native_user_question(
                     {"label": "公网", "description": "公开访问"},
                 ],
             }],
-        },
+        }),
     )
 
     assert response == {"answers": {}}
@@ -6729,7 +6769,7 @@ async def test_native_question_resumes_after_outbox_sends_initially_failed_card(
     request_task = asyncio.create_task(
         engine._request_user_input(
             project.id,
-            {
+            codex_request("item/tool/requestUserInput", {
                 "itemId": "question-retried-card",
                 "questions": [{
                     "id": "color",
@@ -6737,7 +6777,7 @@ async def test_native_question_resumes_after_outbox_sends_initially_failed_card(
                     "isSecret": True,
                     "options": [{"label": "blue", "description": "蓝色"}],
                 }],
-            },
+            }),
         )
     )
     await asyncio.wait_for(first_send_failed.wait(), timeout=1)
@@ -6786,7 +6826,7 @@ async def test_terminal_question_card_delivery_failure_does_not_hang_codex(
     with pytest.raises(RuntimeError, match="card transport unavailable"):
         await engine._request_user_input(
             "proj-root",
-            {
+            codex_request("item/tool/requestUserInput", {
                 "itemId": "request-card-failed",
                 "questions": [
                     {
@@ -6801,7 +6841,7 @@ async def test_terminal_question_card_delivery_failure_does_not_hang_codex(
                         ],
                     }
                 ],
-            },
+            }),
         )
     interaction = session.exec(select(QuestionInteraction)).one()
     assert interaction.status == "expired"
@@ -7731,7 +7771,7 @@ def test_mcp_approval_rejects_data_forms_and_persistent_choices():
         with pytest.raises(RuntimeError, match='Unsupported MCP elicitation'):
             _native_approval_spec('mcpServer/elicitation/request', {**params, **change})
     for action in ('decline', 'cancel'):
-        note, state = root_agent_module._native_approval_resolution({'action': action})
+        note, state = _native_approval_resolution({'action': action})
         assert state == 'running'
         assert '已允许' not in note
         assert '当前轮次已停止' not in note
@@ -7749,7 +7789,7 @@ async def test_mcp_approval_dispatch_and_distinct_human_requests(root_context):
     identities = []
     for label, action in [('允许本次', 'accept'), ('拒绝本次', 'decline')]:
         task = asyncio.create_task(engine._on_server_request(
-            'proj-root', 'mcpServer/elicitation/request', params,
+            'proj-root', codex_request('mcpServer/elicitation/request', params),
         ))
         await asyncio.sleep(0)
         interaction = session.exec(select(QuestionInteraction).where(

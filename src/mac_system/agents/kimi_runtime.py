@@ -15,8 +15,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from mac_system.agents.process_lifecycle import stop_process_tree
+from mac_system.agents.approval_adapter import UserInputRequest, operation_approval
 from mac_system.agents.root_runtime import (
-    AgentEvent, ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext,
+    ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext,
     TurnResult, _isolated_project_process_env,
 )
 
@@ -171,14 +172,6 @@ class KimiWireThread(ProjectLeadRuntime):
         while line := await self._process.stderr.readline():
             logger.warning("kimi stderr: %s", line.decode(errors="replace").rstrip())
 
-    async def _emit(self, kind, payload, events):
-        event = AgentEvent(kind, self.thread_id, self.active_turn_id, payload)
-        events.append(event)
-        if self.event_handler:
-            value = self.event_handler(event)
-            if inspect.isawaitable(value):
-                await value
-
     async def run_turn(self, text, *, output_schema=None):
         if output_schema is not None:
             raise KimiWireError("Kimi Wire does not support native output schemas")
@@ -198,19 +191,14 @@ class KimiWireThread(ProjectLeadRuntime):
             async def complete_public_message(phase):
                 nonlocal message_id
                 if message_id is not None:
-                    await self._emit("item/completed", {
-                        "threadId": self.thread_id, "turnId": turn_id,
-                        "item": {"id": message_id, "type": "agentMessage",
-                                 "text": "".join(parts).strip(), "phase": phase},
-                    }, events)
+                    await self.report_activity(events, {"id": message_id, "type": "agentMessage",
+                                 "text": "".join(parts).strip(), "phase": phase}, completed=True)
                 parts.clear()
                 message_id = None
 
             self._prompt_id = self._next_id()
             try:
-                await self._emit("turn/started", {
-                    "threadId": self.thread_id, "turn": {"id": turn_id, "status": "inProgress"},
-                }, events)
+                await self.report_turn(events)
                 await self._write({"id": self._prompt_id, "method": "prompt",
                                    "params": {"user_input": text}})
                 while True:
@@ -255,9 +243,7 @@ class KimiWireThread(ProjectLeadRuntime):
                         await complete_public_message(
                             "final_answer" if status == "completed" else "commentary"
                         )
-                        await self._emit("turn/completed", {
-                            "threadId": self.thread_id, "turn": payload,
-                        }, events)
+                        await self.report_turn(events, terminal=payload)
                         return TurnResult(self.thread_id, turn_id, status,
                                           final if status == "completed" else None, tuple(events))
                     envelope = message.get("params") or {}
@@ -274,33 +260,26 @@ class KimiWireThread(ProjectLeadRuntime):
                             continue
                         if message_id is None:
                             message_id = f"{turn_id}:message:{uuid4()}"
-                            await self._emit("item/started", {
-                                "threadId": self.thread_id, "turnId": turn_id,
-                                "item": {"id": message_id, "type": "agentMessage", "text": ""},
-                            }, events)
+                            await self.report_activity(events, {"id": message_id, "type": "agentMessage", "text": ""}, completed=False)
                         parts.append(delta)
-                        await self._emit("item/agentMessage/delta", {
-                            "threadId": self.thread_id, "turnId": turn_id,
-                            "itemId": message_id, "delta": delta,
-                        }, events)
+                        await self.report_text(events, message_id, delta)
                     elif kind == "ToolCall":
                         await complete_public_message("commentary")
                         name = (payload.get("function") or {}).get("name")
                         item_type = ("dynamicToolCall" if name in {"run_external_agent", "run_external_agents"}
                                      else "nativeToolCall")
                         tool_ids[payload["id"]] = (item_type, name)
-                        await self._emit("item/started", {"item": {
+                        await self.report_activity(events, {
                             "id": payload["id"], "type": item_type, "tool": name,
-                        }}, events)
+                        }, completed=False)
                     elif kind == "ToolResult":
                         item_type, name = tool_ids.pop(payload.get("tool_call_id"), ("nativeToolCall", None))
-                        await self._emit("item/completed", {"item": {
+                        await self.report_activity(events, {
                             "id": payload.get("tool_call_id"), "type": item_type, "tool": name,
                             "status": "failed" if (payload.get("return_value") or {}).get("is_error") else "completed",
-                        }}, events)
+                        }, completed=True)
                     elif kind in {"CompactionBegin", "CompactionEnd"}:
-                        await self._emit("item/started" if kind == "CompactionBegin" else "item/completed",
-                                         {"item": {"id": "compaction", "type": "contextCompaction"}}, events)
+                        await self.report_activity(events, {"id": "compaction", "type": "contextCompaction"}, completed=kind == "CompactionEnd")
                     # Other ContentParts include private thinking. Never
                     # persist them, SubagentEvent, or raw tool outputs.
                     for task in list(requests):
@@ -319,8 +298,7 @@ class KimiWireThread(ProjectLeadRuntime):
         request_id = message["id"]
         envelope = message["params"]
         kind, payload = envelope["type"], envelope["payload"]
-        common = {"threadId": self.thread_id, "turnId": self.active_turn_id,
-                  "itemId": f"kimi:{self.thread_id}:{request_id}", "provider": "Kimi"}
+        item_id = f"kimi:{self.thread_id}:{request_id}"
         try:
             if kind == "ToolCallRequest":
                 tool = self.tools[payload["name"]]
@@ -337,12 +315,13 @@ class KimiWireThread(ProjectLeadRuntime):
                     "message": "", "display": [],
                 }}
             elif kind == "ApprovalRequest":
-                response = await self.server_request_handler("item/commandExecution/requestApproval", {
-                    **common, "approvalId": common["itemId"], "cwd": str(self.cwd),
-                    "command": str(payload.get("description") or payload.get("action") or ""),
-                    "reason": "Kimi 请求授权：" + str(payload.get("sender") or ""),
-                    "availableDecisions": ["accept", "acceptForSession", "decline"],
-                })
+                response = await self._host_request(operation_approval(
+                    provider=self.display_name, thread_id=self.thread_id, turn_id=self.active_turn_id,
+                    item_id=item_id, cwd=str(self.cwd),
+                    command=str(payload.get("description") or payload.get("action") or "未提供命令"),
+                    reason="Kimi 请求授权：" + str(payload.get("sender") or ""),
+                    choices=("accept", "acceptForSession", "decline"),
+                ))
                 decision = {"accept": "approve", "acceptForSession": "approve_for_session"}.get(
                     response.get("decision"), "reject")
                 result = {"request_id": payload["id"], "response": decision}
@@ -357,9 +336,7 @@ class KimiWireThread(ProjectLeadRuntime):
                     questions.append({"id": str(index), "question": text,
                                       "header": q.get("header", ""), "isOther": True,
                                       "options": [] if multi else q.get("options", [])})
-                response = await self.server_request_handler("item/tool/requestUserInput", {
-                    **common, "questions": questions,
-                })
+                response = await self._host_request(UserInputRequest(item_id, questions))
                 result = {"request_id": payload["id"], "answers": {
                     q["question"]: ",".join((response.get("answers", {}).get(str(i)) or {}).get("answers", []))
                     for i, q in enumerate(payload["questions"])

@@ -9,10 +9,16 @@ try:
 except ModuleNotFoundError:
     import tomli as tomllib
 
-from mac_system.agents.root_runtime import (
-    AgentEvent,
+from mac_system.agents.codex_runtime import (
     AppServerProtocolError,
     CodexAppServerThread,
+    _codex_config_toml_value,
+    _https_reachable_blocking,
+    _probe_tcp_reachable,
+    _turn_error_code,
+)
+from mac_system.agents.root_runtime import (
+    AgentEvent,
     DynamicTool,
     LeadCapabilities,
     ProjectLeadRuntime,
@@ -20,11 +26,7 @@ from mac_system.agents.root_runtime import (
     ProjectLeadRuntimeError,
     ProjectLeadRuntimeRegistry,
     TurnResult,
-    _codex_config_toml_value,
-    _https_reachable_blocking,
     _isolated_project_process_env,
-    _probe_tcp_reachable,
-    _turn_error_code,
 )
 
 _ORIGINAL_PROVIDER_PROBE = CodexAppServerThread.probe_provider_reachable
@@ -261,9 +263,9 @@ async def test_model_watchdog_respects_tools_and_user_waits(monkeypatch, tmp_pat
     waits = []
     async def no_wait(delay):
         waits.append(delay)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     release, requested = asyncio.Event(), asyncio.Event()
-    async def handler(method, params):
+    async def handler(request):
         requested.set()
         await release.wait()
         return {'decision': 'decline'}
@@ -400,8 +402,8 @@ async def test_native_reconnect_repairs_proxy_without_replaying_turn(monkeypatch
             recovered.set()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(CodexAppServerThread, "probe_provider_reachable", probe)
-    monkeypatch.setattr("mac_system.agents.root_runtime.recover_dead_proxy_nodes", recover)
-    monkeypatch.setattr("mac_system.agents.root_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0.02)
+    monkeypatch.setattr("mac_system.agents.codex_runtime.recover_dead_proxy_nodes", recover)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0.02)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=0.04,
         proxy_recovery_enabled=True, event_handler=on_event,
@@ -449,9 +451,9 @@ async def test_native_reconnect_proxy_recovery_requires_repeated_recent_transpor
         calls.append(kwargs)
         return []
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime.recover_dead_proxy_nodes", recover)
-    monkeypatch.setattr("mac_system.agents.root_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0)
-    monkeypatch.setattr("mac_system.agents.root_runtime._NATIVE_RECONNECT_PROXY_WINDOW_SECONDS", 0.02)
+    monkeypatch.setattr("mac_system.agents.codex_runtime.recover_dead_proxy_nodes", recover)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._NATIVE_RECONNECT_PROXY_WINDOW_SECONDS", 0.02)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=2,
         proxy_recovery_enabled=case != "disabled",
@@ -501,8 +503,8 @@ async def test_native_proxy_recovery_does_not_block_turn_or_user_actions(monkeyp
         await release.wait()
         return {"decision": "decline"}
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime.recover_dead_proxy_nodes", recover)
-    monkeypatch.setattr("mac_system.agents.root_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0)
+    monkeypatch.setattr("mac_system.agents.codex_runtime.recover_dead_proxy_nodes", recover)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=2,
         proxy_recovery_enabled=True, server_request_handler=handler,
@@ -575,7 +577,7 @@ async def test_silent_model_stream_continues_after_native_interrupt(monkeypatch,
     async def no_wait(delay):
         waits.append(delay)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=0.02,
     )
@@ -603,7 +605,7 @@ async def test_repeated_reconnects_use_bounded_native_continuations(monkeypatch,
     async def no_wait(delay):
         waits.append(delay)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=0.025)
     try:
         if failures == 1:
@@ -654,7 +656,7 @@ async def test_reconnect_watchdog_preserves_progress_waits_and_user_stop(monkeyp
         waiting.set()
         await release.wait()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", backoff)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", backoff)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[],
                                    silence_timeout_seconds=0.04, server_request_handler=handler)
     task = asyncio.create_task(runtime.run_turn("continue"))
@@ -1289,7 +1291,7 @@ async def test_server_overloaded_retries_same_thread_with_empty_input(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -1321,7 +1323,7 @@ async def test_server_overloaded_retry_is_bounded(monkeypatch, tmp_path):
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -1362,7 +1364,7 @@ async def test_continuation_controls_and_terminal_events(
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], event_handler=observed.append, **options
     )
@@ -1420,7 +1422,7 @@ async def test_continuation_wait_can_be_cancelled_immediately(monkeypatch, tmp_p
             cleaned.set()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", long_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", long_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     task = asyncio.create_task(runtime.run_turn("继续"))
     try:
@@ -1458,7 +1460,7 @@ async def test_stop_during_retry_projection_never_starts_another_turn(
             assert await runtime.interrupt() is True
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[], event_handler=on_event)
     try:
         result = await asyncio.wait_for(runtime.run_turn("继续"), 1)
@@ -1502,7 +1504,7 @@ async def test_retry_projection_failure_does_not_replay_success(monkeypatch, tmp
             raise RuntimeError("card transport unavailable")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[], event_handler=broken_projection)
     try:
         result = await runtime.run_turn("继续")
@@ -1534,7 +1536,7 @@ async def test_error_change_stops_without_resetting_retry_budget(monkeypatch, tm
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
         result = await runtime.run_turn("继续")
@@ -1576,7 +1578,7 @@ async def test_retryable_error_form_change_keeps_continuation(monkeypatch, tmp_p
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
         result = await runtime.run_turn("继续")
@@ -1604,8 +1606,8 @@ async def test_retry_jitter_never_exceeds_previous_ceiling(monkeypatch, tmp_path
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
-    monkeypatch.setattr("mac_system.agents.root_runtime.random.uniform", lambda low, high: low + fraction * (high - low))
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime.random.uniform", lambda low, high: low + fraction * (high - low))
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[], continuation_jitter_ratio=0.1)
     try:
         result = await runtime.run_turn("继续")
@@ -1683,7 +1685,7 @@ async def test_transport_failure_continuation_preserves_original_error(
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
         result = await runtime.run_turn("继续已有任务，不重发原请求")
@@ -1720,7 +1722,7 @@ async def test_rate_limit_recovers_after_short_retries_without_user_input(monkey
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
         result = await runtime.run_turn("保留已有进度")
@@ -1754,7 +1756,7 @@ async def test_response_stream_disconnect_continues_same_thread_with_empty_input
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -1793,7 +1795,7 @@ async def test_response_stream_disconnect_retry_is_bounded(monkeypatch, tmp_path
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -1847,13 +1849,13 @@ async def test_stream_disconnect_retry_forces_proxy_recovery_when_probe_passes(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
         CodexAppServerThread, "probe_provider_reachable", reachable_probe
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", fake_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", fake_recovery
     )
     runtime = CodexAppServerThread(
         codex_bin="codex",
@@ -1904,10 +1906,10 @@ async def test_single_stream_failure_after_overload_does_not_force_proxy_recover
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", fake_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", fake_recovery
     )
     runtime = CodexAppServerThread(
         codex_bin="codex",
@@ -1980,10 +1982,10 @@ async def test_stream_watchdog_silence_does_not_force_proxy_recovery(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", fake_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", fake_recovery
     )
     runtime = CodexAppServerThread(
         codex_bin="codex",
@@ -2031,7 +2033,7 @@ async def test_provider_probe_requires_chat_and_auth_hosts(
         CodexAppServerThread, "probe_provider_reachable", _ORIGINAL_PROVIDER_PROBE
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._probe_https_reachable", fake_probe
+        "mac_system.agents.codex_runtime._probe_https_reachable", fake_probe
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     assert await runtime.probe_provider_reachable() is expected
@@ -2061,13 +2063,13 @@ async def test_overloaded_retry_never_forces_proxy_recovery(monkeypatch, tmp_pat
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
         CodexAppServerThread, "probe_provider_reachable", reachable_probe
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", fake_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", fake_recovery
     )
     runtime = CodexAppServerThread(
         codex_bin="codex",
@@ -2115,13 +2117,13 @@ async def test_provider_outage_keeps_bounded_continuation(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
         CodexAppServerThread, "probe_provider_reachable", outage_probe
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", no_proxy_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", no_proxy_recovery
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -2241,7 +2243,7 @@ async def test_native_recovery_terminal_status_stops_mac_retries(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -2271,7 +2273,7 @@ async def test_turn_completed_does_not_wait_forever_for_local_request_hook(
     async def fake_subprocess(*_args, **_kwargs):
         return process
 
-    async def stuck_hook(_method, _params):
+    async def stuck_hook(request):
         hook_started.set()
         process.allow_completion.set()
         try:

@@ -1,10 +1,10 @@
 import asyncio
-import json
 import logging
 
 import pytest
 
 from mac_system.agents.kimi_runtime import KimiWireThread, KimiWireError
+from mac_system.agents.approval_adapter import ApprovalRequest
 from mac_system.agents.root_runtime import DynamicTool
 from tests.test_root_runtime import _FakeProcess
 
@@ -205,7 +205,7 @@ async def test_wire_terminal_checks_pending_host_requests(wire, answered):
     runtime, process = wire
     entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def handler(_method, _params):
+    async def handler(request):
         entered.set()
         try:
             await release.wait()
@@ -322,10 +322,10 @@ async def test_wire_parallel_requests_approval_question_tool(wire):
     runtime, process = wire
     release = asyncio.Event()
     observed = []
-    async def handler(method, params):
-        observed.append((method, params))
+    async def handler(request):
+        observed.append(request)
         await release.wait()
-        if method.endswith('requestApproval'):
+        if isinstance(request, ApprovalRequest):
             return {'decision': 'acceptForSession'}
         return {'answers': {'0': {'answers': ['A']}}}
     runtime.server_request_handler = handler

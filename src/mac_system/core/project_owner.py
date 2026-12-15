@@ -1,4 +1,4 @@
-"""Isolated AI Project Owner backed by an ephemeral Codex app-server turn.
+"""Isolated AI Project Owner backed by a temporary coding agent session.
 
 The owner is not a coordinator and cannot mutate a project. Each invocation
 receives only user-visible card results, compact structured Owner memory and
@@ -20,21 +20,20 @@ from time import monotonic
 from typing import Any, Callable
 
 import httpx
-import jsonschema
-
-from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
-from mac_system.agents.ds_models import model_default
-from mac_system.agents.kimi_runtime import KimiWireThread
+from mac_system.agents import owner_adapters
+from mac_system.agents.owner_adapters import (
+    _turn_failure_message,
+    owner_infrastructure_failure, validate_owner_provider_output,
+)
 from mac_system.agents.root_runtime import (
+    EventKind,
     AgentEvent,
-    CodexAppServerThread,
     DynamicTool,
     ProjectLeadRuntime,
     ProjectLeadRuntimeError,
     TurnResult,
-    _turn_error_code,
 )
-from mac_system.agents.runtime import ClaudeCodeRuntime
+from mac_system.agents.runtime import parse_json_output
 from mac_system.config import Settings
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.feishu.card import build_content_card
@@ -371,123 +370,8 @@ class ProjectOwnerRuntimeRegistry:
         return builder(context)
 
 
-_OWNER_PROVIDER_DISPLAY_NAMES = {
-    "codex": "Codex",
-    "kimi_code": "Kimi",
-    "claude_code": "Claude Code",
-}
-
-
-def _build_codex_owner_runtime(
-    context: ProjectOwnerRuntimeContext,
-) -> ProjectLeadRuntime:
-    return CodexAppServerThread(
-        codex_bin=context.settings.codex_bin,
-        cwd=context.owner_dir,
-        tools=context.tools,
-        developer_instructions=_OWNER_INSTRUCTIONS,
-        event_handler=context.event_handler,
-        request_timeout_seconds=min(
-            180, max(30, context.settings.agent_timeout_seconds)
-        ),
-        sandbox="read-only",
-        approval_policy="never",
-        ephemeral=True,
-        environments=[],
-        thread_config={
-            "model": model_default("codex"),
-            "model_provider": "mac_openai_https",
-            "model_reasoning_effort": "xhigh",
-            "model_reasoning_summary": "none",
-            "model_providers.mac_openai_https": {
-                "name": "OpenAI HTTPS",
-                "wire_api": "responses",
-                "requires_openai_auth": True,
-                "supports_websockets": False,
-                "stream_max_retries": 10,
-            },
-        },
-        codex_home=context.owner_dir / "codex-home",
-    )
-
-
-class _KimiOwnerThread(KimiWireThread):
-    """Native Kimi loop with only the Owner's read-only management tools."""
-
-    def __init__(self, context: ProjectOwnerRuntimeContext):
-        self._spec_dir = tempfile.TemporaryDirectory(prefix="kimi-owner-", dir=context.owner_dir)
-        spec_dir = Path(self._spec_dir.name)
-        # Do not inherit Kimi's coding tools, subagents or the user's global
-        # MCP servers. An explicit empty MCP file disables CLI auto-discovery.
-        (spec_dir / "instructions.md").write_text(_OWNER_INSTRUCTIONS, encoding="utf-8")
-        agent_file = spec_dir / "agent.yaml"
-        agent_file.write_text(json.dumps({"version": 1, "agent": {
-            "name": "mac-project-owner", "system_prompt_path": "instructions.md",
-            "tools": [], "subagents": {},
-        }}), encoding="utf-8")
-        mcp_file = spec_dir / "mcp.json"
-        mcp_file.write_text('{"mcpServers": {}}', encoding="utf-8")
-        super().__init__(
-            kimi_bin=context.settings.kimi_bin, cwd=context.owner_dir,
-            tools=context.tools, event_handler=context.event_handler,
-            agent_file=agent_file, mcp_config_file=mcp_file,
-            silence_timeout_seconds=context.settings.project_lead_silence_timeout_seconds,
-        )
-
-    async def run_turn(self, text, *, output_schema=None):
-        # Wire has no native outputSchema. Keep this Owner-only translation
-        # explicit; the caller validates the exact same schema and authority.
-        return await super().run_turn(
-            text + "\n只返回一个符合以下 JSON Schema 的 JSON 对象，不要 Markdown 围栏：\n"
-            + json.dumps(output_schema, ensure_ascii=False)
-        )
-
-    async def close(self):
-        await super().close()
-        self._spec_dir.cleanup()
-
-
-class _ClaudeOwnerThread(ClaudeCodeThread):
-    """Owner turn with the JSON contract appended to the user text.
-
-    Claude sessions cannot change an output schema per turn. Keep the
-    Owner-only translation explicit; the caller validates the same schema.
-    """
-
-    async def run_turn(self, text, *, output_schema=None):
-        if output_schema is None:
-            return await super().run_turn(text)
-        return await super().run_turn(
-            text + "\n只返回一个符合以下 JSON Schema 的 JSON 对象，不要 Markdown 围栏：\n"
-            + json.dumps(output_schema, ensure_ascii=False)
-        )
-
-
-def _build_claude_owner_runtime(
-    context: ProjectOwnerRuntimeContext,
-) -> ProjectLeadRuntime:
-    # Built-in tools and user/project settings stay off: the Owner may only use
-    # its explicit read-only MAC tools, from a directory outside the workspace.
-    return _ClaudeOwnerThread(
-        claude_bin=context.settings.claude_bin,
-        cwd=context.owner_dir,
-        tools=list(context.tools),
-        event_handler=context.event_handler,
-        env=claude_runtime_env(context.settings),
-        silence_timeout_seconds=context.settings.project_lead_silence_timeout_seconds,
-        append_system_prompt=_OWNER_INSTRUCTIONS,
-        builtin_tools=[],
-        strict_mcp_config=True,
-        setting_sources=[],
-    )
-
-
 def default_project_owner_runtime_registry() -> ProjectOwnerRuntimeRegistry:
-    return ProjectOwnerRuntimeRegistry({
-        "codex": _build_codex_owner_runtime,
-        "kimi_code": _KimiOwnerThread,
-        "claude_code": _build_claude_owner_runtime,
-    })
+    return ProjectOwnerRuntimeRegistry(owner_adapters.owner_builders(_OWNER_INSTRUCTIONS))
 
 
 def _owner_output_schema(
@@ -800,24 +684,6 @@ def _is_human_origin(value: Any) -> bool:
     origin = str(value or "").strip().lower()
     return origin == "user" or origin.startswith("human")
 
-
-def _turn_failure_message(result: TurnResult) -> str:
-    """Preserve the app-server failure when an Owner turn has no answer."""
-
-    for event in reversed(result.events):
-        error: Any = None
-        if event.kind == "turn/completed":
-            turn = event.payload.get("turn")
-            if isinstance(turn, dict):
-                error = turn.get("error")
-        elif event.kind == "error":
-            error = event.payload.get("error")
-        if isinstance(error, dict):
-            error = error.get("message") or error.get("codexErrorInfo")
-        message = _compact(error, 1_000)
-        if message:
-            return message
-    return f"turn status={result.status}"
 
 
 def _visible_card_text(card: dict[str, Any], *, limit: int = 4_000) -> str:
@@ -2146,7 +2012,7 @@ class ProjectOwner:
 
         def record_runtime_event(event: AgentEvent) -> None:
             nonlocal latest_usage
-            if event.kind != "thread/tokenUsage/updated":
+            if event.kind != EventKind.USAGE:
                 return
             token_usage = event.payload.get("tokenUsage")
             if not isinstance(token_usage, dict):
@@ -2606,11 +2472,7 @@ class ProjectOwner:
                     if runtime is not None:
                         await runtime.close()
                 infrastructure_failure = transport_error is not None or (
-                    turn_result is not None and _turn_error_code(turn_result) in {
-                        "serverOverloaded", "responseStreamDisconnected", "responseStreamConnectionFailed",
-                        "httpConnectionFailed", "unauthorized", "usageLimitExceeded", "internalServerError",
-                        "responseTooManyFailedAttempts",
-                    }
+                    turn_result is not None and owner_infrastructure_failure(turn_result)
                 )
                 if infrastructure_failure and next_candidate < len(candidates):
                     handoff_provider = candidates[next_candidate]
@@ -2635,9 +2497,9 @@ class ProjectOwner:
                             intent_type="progress", payload={
                                 "card": build_content_card(
                                     "Project Owner 助手接管",
-                                    f"{_OWNER_PROVIDER_DISPLAY_NAMES.get(provider, provider)} 暂时不可用，"
+                                    f"{owner_adapters.OWNER_PROVIDER_NAMES.get(provider, provider)} 暂时不可用，"
                                     "原审阅已停止；本次由 "
-                                    f"{_OWNER_PROVIDER_DISPLAY_NAMES.get(handoff_provider, handoff_provider)} "
+                                    f"{owner_adapters.OWNER_PROVIDER_NAMES.get(handoff_provider, handoff_provider)} "
                                     "继续只读审阅。\n原因：" + reason[:1200],
                                     color="orange",
                                 ),
@@ -2675,16 +2537,10 @@ class ProjectOwner:
                     )
                 continue
             try:
-                decoded = ClaudeCodeRuntime._parse_json_output(
-                    ClaudeCodeRuntime, turn_result.final_message
-                )
+                decoded = parse_json_output(turn_result.final_message)
                 if not isinstance(decoded, dict):
                     raise ValueError("最终消息中未找到 JSON 对象")
-                if provider == "kimi_code":
-                    try:
-                        jsonschema.validate(decoded, output_schema)
-                    except jsonschema.ValidationError as exc:
-                        raise ValueError(exc.message) from exc
+                validate_owner_provider_output(provider, decoded, output_schema)
                 translated = dict(redact_secrets(decoded))
                 raw_answers = translated.get("answers") or []
                 translated["answers"] = [

@@ -376,7 +376,7 @@ async def _remind_stale_questions(bind: Any, settings: Any) -> None:
                     if project is None or not project.feishu_chat_id:
                         continue
                     if interaction.stage == ASYNC_USER_INPUT_STAGE:
-                        if not RootSessionStore(session).matches_codex_thread(
+                        if not RootSessionStore(session).matches_async_card_thread(
                             project.id, interaction.batch_key
                         ):
                             continue

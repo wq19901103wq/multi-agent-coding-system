@@ -12,8 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
-from mac_system.agents.ds_models import model_default
-from mac_system.agents.root_runtime import CodexAppServerThread
+from mac_system.agents.owner_adapters import build_owner_memory_runtime
 from mac_system.config import Settings
 from mac_system.utils.redaction import redact_text
 
@@ -565,30 +564,8 @@ async def extract_preferences(
     }
     with tempfile.TemporaryDirectory(prefix="mac-owner-memory-import-") as raw_dir:
         owner_dir = Path(raw_dir)
-        runtime = CodexAppServerThread(
-            codex_bin=settings.codex_bin,
-            cwd=owner_dir,
-            tools=[],
-            developer_instructions=_EXTRACT_INSTRUCTIONS,
-            request_timeout_seconds=min(240, max(60, settings.agent_timeout_seconds)),
-            sandbox="read-only",
-            approval_policy="never",
-            ephemeral=True,
-            environments=[],
-            thread_config={
-                "model": model_default("codex"),
-                "model_provider": "mac_openai_https",
-                "model_reasoning_effort": "xhigh",
-                "model_reasoning_summary": "none",
-                "model_providers.mac_openai_https": {
-                    "name": "OpenAI HTTPS",
-                    "wire_api": "responses",
-                    "requires_openai_auth": True,
-                    "supports_websockets": False,
-                    "stream_max_retries": 10,
-                },
-            },
-            codex_home=owner_dir / "codex-home",
+        runtime = build_owner_memory_runtime(
+            settings, owner_dir, instructions=_EXTRACT_INSTRUCTIONS
         )
         try:
             result = await runtime.run_turn(
@@ -680,30 +657,8 @@ async def audit_new_preferences(
     }
     with tempfile.TemporaryDirectory(prefix="mac-owner-memory-audit-") as raw_dir:
         owner_dir = Path(raw_dir)
-        runtime = CodexAppServerThread(
-            codex_bin=settings.codex_bin,
-            cwd=owner_dir,
-            tools=[],
-            developer_instructions=_AUDIT_INSTRUCTIONS,
-            request_timeout_seconds=min(240, max(60, settings.agent_timeout_seconds)),
-            sandbox="read-only",
-            approval_policy="never",
-            ephemeral=True,
-            environments=[],
-            thread_config={
-                "model": model_default("codex"),
-                "model_provider": "mac_openai_https",
-                "model_reasoning_effort": "xhigh",
-                "model_reasoning_summary": "none",
-                "model_providers.mac_openai_https": {
-                    "name": "OpenAI HTTPS",
-                    "wire_api": "responses",
-                    "requires_openai_auth": True,
-                    "supports_websockets": False,
-                    "stream_max_retries": 10,
-                },
-            },
-            codex_home=owner_dir / "codex-home",
+        runtime = build_owner_memory_runtime(
+            settings, owner_dir, instructions=_AUDIT_INSTRUCTIONS
         )
         try:
             result = await runtime.run_turn(

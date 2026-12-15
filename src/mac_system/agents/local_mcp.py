@@ -17,6 +17,7 @@ from starlette.responses import Response
 from starlette.routing import Mount
 import uvicorn
 
+from mac_system.agents.approval_adapter import UserInputRequest
 from mac_system.agents.root_runtime import ProjectLeadRuntimeError, ToolContext, finish_cleanup
 from mac_system.utils.redaction import redact_text
 
@@ -96,9 +97,7 @@ class MacMCP:
                     type="text", text=f"Invalid arguments for {params.name}: {exc.message}")])
             call_id = str(uuid4())
             if not self.extensions_only and params.name == "request_user_input":
-                result = await runtime._host_request("item/tool/requestUserInput", {
-                    "itemId": call_id, "questions": arguments["questions"],
-                })
+                result = await runtime._host_request(UserInputRequest(call_id, arguments["questions"]))
             else:
                 tool = runtime.tools.get(params.name)
                 if tool is None:

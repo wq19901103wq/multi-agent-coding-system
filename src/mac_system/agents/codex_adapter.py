@@ -6,9 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from mac_system.agents.ds_models import model_default
-from mac_system.agents.root_runtime import (
-    CodexAppServerThread, ProjectLeadRuntime, ProjectLeadRuntimeContext, _codex_mcp_only, _turn_error_code,
-)
+from mac_system.agents.codex_runtime import CodexAppServerThread, _codex_mcp_only, _turn_error_code
+from mac_system.agents.root_runtime import ProjectLeadRuntime, ProjectLeadRuntimeContext
 
 
 def _codex_multi_agent_config(mode: object, *, expose_roles: bool) -> bool | dict[str, Any]:

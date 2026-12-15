@@ -10,6 +10,7 @@ from claude_agent_sdk import (
 
 from mac_system.agents import claude_runtime
 from mac_system.agents.claude_runtime import ClaudeCodeThread
+from mac_system.agents.approval_adapter import ApprovalRequest, UserInputRequest
 from mac_system.agents.root_runtime import DynamicTool, ProjectLeadRuntimeError
 
 
@@ -268,9 +269,9 @@ async def test_interrupt_and_closed_transport(runtime):
 async def test_native_questions_permissions_and_live_tool_bindings(runtime):
     observed = []
     decision = 'accept'
-    async def handler(method, params):
-        observed.append((method, params))
-        if method.endswith('requestUserInput'):
+    async def handler(request):
+        observed.append(request)
+        if isinstance(request, UserInputRequest):
             return {'answers': {'0': {'answers': ['A', 'B']}}}
         return {'decision': decision}
     runtime.server_request_handler = handler
@@ -283,16 +284,19 @@ async def test_native_questions_permissions_and_live_tool_bindings(runtime):
     answer = await runtime._permission('AskUserQuestion', question, context)
     assert isinstance(answer, PermissionResultAllow)
     assert answer.updated_input['answers'] == {'Features?': 'A, B'}
-    assert observed[-1][1]['questions'][0]['options'] is None
-    assert 'A：one' in observed[-1][1]['questions'][0]['question']
+    assert observed[-1].questions[0]['options'] is None
+    assert 'A：one' in observed[-1].questions[0]['question']
     assert isinstance(await runtime._permission('Bash', {'command': 'pwd'}, context),
                       PermissionResultAllow)
-    assert observed[-1][1]['command'] == 'pwd'
-    assert observed[-1][1]['itemId'] == 'native-tool-id'
+    assert isinstance(observed[-1], ApprovalRequest)
+    questions, respond = observed[-1].describe(runtime.display_name, None)
+    assert 'pwd' in questions[0]['question']
+    assert observed[-1].request_key.endswith(':native-tool-id')
     decision = 'decline'
     assert isinstance(await runtime._permission('Write', {'content': 'x'}, context),
                       PermissionResultDeny)
-    assert observed[-1][1]['availableDecisions'] == ['accept', 'decline', 'cancel']
+    assert [respond({'approval_decision': o['key']})['decision']
+            for o in questions[0]['options']] == ['accept', 'decline', 'cancel']
 
     calls = []
     def tool_handler(args, tool_context):

@@ -10,13 +10,17 @@ from mac_system.agents.ds_models import (
 )
 from mac_system.agents.dsh_runtime import DshACPThread
 from mac_system.agents.kimi_runtime import KimiWireThread
+from mac_system.agents.codex_runtime import CodexAppServerThread
 from mac_system.agents.root_runtime import (
-    CodexAppServerThread, LeadCapabilities, ProjectLeadRuntimeRegistry, _DELEGATION_GUIDANCE,
+    LeadCapabilities,
+    ProjectLeadRuntimeRegistry,
+    _DELEGATION_GUIDANCE,
 )
 
 
 # Existing explicit policies. Registering an adapter never opts it into a
 # provider switch or grants it access to a different provider's async cards.
+DEFAULT_LEAD_PROVIDER = CodexAppServerThread.provider_id
 HANDOFF_SOURCE = CodexAppServerThread.provider_id
 HANDOFF_TARGET = KimiWireThread.provider_id
 ASYNC_CARD_PROVIDER = CodexAppServerThread.provider_id

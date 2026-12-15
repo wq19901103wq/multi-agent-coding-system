@@ -6,7 +6,13 @@ import pytest
 from sqlmodel import select
 
 from tests.test_root_agent import root_context, _FakeLeadBindings
-from mac_system.agents.root_runtime import AgentEvent, AppServerProtocolError, ProjectLeadRuntimeError, ProjectLeadRuntimeRegistry, TurnResult
+from mac_system.agents.codex_runtime import AppServerProtocolError
+from mac_system.agents.root_runtime import (
+    AgentEvent,
+    ProjectLeadRuntimeError,
+    ProjectLeadRuntimeRegistry,
+    TurnResult,
+)
 from mac_system.core import root_agent as module
 from mac_system.core.notification_service import retry_notification
 from mac_system.models import NotificationOutbox, Project, ProjectHistoryRound

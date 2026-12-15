@@ -7,7 +7,6 @@ Protocol reference: deepseek-harness 86a402200d95fecef4529d969836f1fe13c6cb0d.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import os
 from pathlib import Path
@@ -16,8 +15,9 @@ from uuid import uuid4
 
 from mac_system.agents.local_mcp import MacMCP as _MacMCP
 from mac_system.agents.process_lifecycle import stop_process_tree
+from mac_system.agents.approval_adapter import operation_approval
 from mac_system.agents.root_runtime import (
-    AgentEvent, ProjectLeadRuntime, ProjectLeadRuntimeError, TurnResult,
+    ProjectLeadRuntime, ProjectLeadRuntimeError, TurnResult,
     _isolated_project_process_env,
 )
 
@@ -195,23 +195,6 @@ class DshACPThread(ProjectLeadRuntime):
         while await self._process.stderr.readline():
             pass
 
-    async def _emit(self, kind, payload, events):
-        event = AgentEvent(kind, self.thread_id, self.active_turn_id, payload)
-        events.append(event)
-        if self.event_handler:
-            value = self.event_handler(event)
-            if inspect.isawaitable(value):
-                await value
-
-    async def _host_request(self, method, params):
-        if self.server_request_handler is None or self.active_turn_id is None:
-            raise ProjectLeadRuntimeError("No active MAC interaction handler")
-        result = self.server_request_handler(method, {
-            **params, "threadId": self.thread_id, "turnId": self.active_turn_id,
-            "provider": self.display_name,
-        })
-        return await result if inspect.isawaitable(result) else result
-
     async def _permission(self, message, tool_calls):
         params = message.get("params", {})
         outcome = {"outcome": "cancelled"}
@@ -222,15 +205,19 @@ class DshACPThread(ProjectLeadRuntime):
             choices = {o.get("kind"): o.get("optionId") for o in params.get("options", [])}
             if (params.get("sessionId") == self.thread_id and call
                     and self.server_request_handler and self.active_turn_id):
-                decisions = ["decline", "cancel"]
+                decisions = []
                 if choices.get("allow_once"):
-                    decisions.insert(0, "accept")
-                response = await self._host_request("item/commandExecution/requestApproval", {
-                    "itemId": call_id, "cwd": str(self.cwd),
-                    "reason": f"DeepSeek Harness 请求使用 {call.get('title', 'tool')}",
-                    "command": f"{call.get('title', 'tool')} " + json.dumps(call.get("rawInput", {}), ensure_ascii=False),
-                    "availableDecisions": decisions,
-                })
+                    decisions.append("accept")
+                if choices.get("reject_once"):
+                    decisions.append("decline")
+                decisions.append("cancel")
+                response = await self._host_request(operation_approval(
+                    provider=self.display_name, thread_id=self.thread_id, turn_id=self.active_turn_id,
+                    item_id=call_id, cwd=str(self.cwd),
+                    reason=f"DeepSeek Harness 请求使用 {call.get('title', 'tool')}",
+                    command=f"{call.get('title', 'tool')} " + json.dumps(call.get("rawInput", {}), ensure_ascii=False),
+                    choices=tuple(decisions),
+                ))
                 choice = choices.get({"accept": "allow_once", "decline": "reject_once"}.get(response.get("decision")))
                 if choice:
                     outcome = {"outcome": "selected", "optionId": choice}
@@ -255,14 +242,14 @@ class DshACPThread(ProjectLeadRuntime):
             async def complete_text(phase):
                 nonlocal pending_text
                 if pending_text:
-                    await self._emit("item/completed", {"item": {
+                    await self.report_activity(events, {
                         "id": pending_text[0], "type": "agentMessage",
                         "text": pending_text[1], "phase": phase,
-                    }}, events)
+                    }, completed=True)
                     pending_text = None
 
             try:
-                await self._emit("turn/started", {"turn": {"id": turn_id}}, events)
+                await self.report_turn(events)
                 await self._write({"id": prompt_id, "method": "session/prompt", "params": {
                     "sessionId": self.thread_id, "prompt": [{"type": "text", "text": text}],
                 }})
@@ -287,7 +274,7 @@ class DshACPThread(ProjectLeadRuntime):
                         terminal = {"id": turn_id, "status": status}
                         if status == "failed":
                             terminal["error"] = {"message": f"DSH stopped: {reason}; no complete final answer"}
-                        await self._emit("turn/completed", {"turn": terminal}, events)
+                        await self.report_turn(events, terminal=terminal)
                         return TurnResult(self.thread_id, turn_id, status,
                                           final if status == "completed" else None, tuple(events))
                     if method == "session/request_permission" and "id" in message:
@@ -304,24 +291,24 @@ class DshACPThread(ProjectLeadRuntime):
                                 await complete_text("commentary")
                             if not pending_text:
                                 pending_text = [message_id, ""]
-                                await self._emit("item/started", {"item": {
-                                    "id": message_id, "type": "agentMessage"}}, events)
+                                await self.report_activity(events, {
+                                    "id": message_id, "type": "agentMessage"}, completed=False)
                             pending_text[1] += chunk
-                            await self._emit("item/agentMessage/delta", {"itemId": message_id, "delta": chunk}, events)
+                            await self.report_text(events, message_id, chunk)
                         elif kind == "tool_call":
                             await complete_text("commentary")
                             call_id = update["toolCallId"]
                             tool_calls[call_id] = update
                             busy_tools.add(call_id)
-                            await self._emit("item/started", {"item": {
-                                "id": call_id, "type": "dynamicToolCall", "tool": update.get("title", "tool")}}, events)
+                            await self.report_activity(events, {
+                                "id": call_id, "type": "dynamicToolCall", "tool": update.get("title", "tool")}, completed=False)
                         elif kind == "tool_call_update" and update.get("toolCallId") in tool_calls:
                             call_id = update["toolCallId"]
                             if update.get("status") in {"completed", "failed"}:
                                 busy_tools.discard(call_id)
-                                await self._emit("item/completed", {"item": {
+                                await self.report_activity(events, {
                                     "id": call_id, "type": "dynamicToolCall",
-                                    "tool": tool_calls[call_id].get("title", "tool")}}, events)
+                                    "tool": tool_calls[call_id].get("title", "tool")}, completed=True)
                         elif kind == "config_option_update":
                             self._config_options(update.get("configOptions", []))
                         # Thinking, raw tool output and foreign sessions stay private.
