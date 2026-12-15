@@ -1,22 +1,19 @@
-"""Run one DSH delegation with text input and an optional MAC-only MCP server."""
+"""Isolated DSH worker with no native tools and optional scoped MAC tools."""
 
 import json
 import os
 import shutil
-import tempfile
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from mac_system.agents.ds_models import ds_model_name, effective_channel
-from mac_system.agents.runtime import AgentRuntimeResult, _JsonLineCliRuntime
+from mac_system.agents.runtime import _McpOnlyCliRuntime
 from mac_system.config import Settings
-from mac_system.utils.redaction import redact_text
 
 
-class DshWorker(_JsonLineCliRuntime):
+class DshWorker(_McpOnlyCliRuntime):
     provider_name = "dsh"
-    delegation_access = frozenset({"read_only"})
+    isolated_without_mcp = True
     materializes_worktree_changes = False
 
     def __init__(self, settings: Settings):
@@ -74,38 +71,13 @@ class DshWorker(_JsonLineCliRuntime):
         cmd.extend(["--patch", str(patch)])
 
     def _process_env(self, runtime_env: dict[str, str] | None) -> dict[str, str]:
-        # Only the private launch directory is supplied by execute().
-        home = (runtime_env or {})["DSH_HOME"]
+        home = runtime_env["worker_home"]
         node = Path(shutil.which("node") or "/usr/bin/node")
         return {
             "PATH": os.pathsep.join((str(self.executable.parent), str(node.parent), os.defpath)),
             "HOME": home, "DSH_HOME": home,
             **({"DEEPSEEK_API_KEY": self.api_key} if self.api_key else {}),
         }
-
-    async def execute(
-        self, agent_type: str, task_prompt: str, system_prompt: str, workspace: Path,
-        worktree: Path, context_files: list[Path], output_schema: Path | None,
-        allowed_tools: list[str], readonly_dirs: list[Path], timeout_seconds: int,
-        task_id: str | None = None,
-        progress_callback: Callable[[str, str], Awaitable[None]] | None = None,
-        runtime_env: dict[str, str] | None = None, max_tool_calls: int | None = None,
-        preferred_provider: str | None = None,
-        *, mcp_endpoint: dict | None = None,
-    ) -> AgentRuntimeResult:
-        if set(allowed_tools) - {"Read"}:
-            return AgentRuntimeResult(False, None, [], "DSH supports text-only read_only tasks", None)
-        # DSH also discovers .env in cwd. Never launch in the project directory.
-        with tempfile.TemporaryDirectory(prefix="mac-dsh-worker-") as home:
-            result = await super().execute(
-                agent_type, task_prompt, system_prompt, Path(home), Path(home), [],
-                output_schema, [], [], timeout_seconds, task_id, progress_callback,
-                runtime_env={"DSH_HOME": home}, max_tool_calls=max_tool_calls if mcp_endpoint else 0,
-                mcp_endpoint=mcp_endpoint,
-            )
-        # Raw JSONL contains private thinking events, even on failed turns.
-        result.logs = "" if result.success else redact_text(result.logs.split("\n")[-1])
-        return result
 
     def parse_events(
         self, lines: list[str],

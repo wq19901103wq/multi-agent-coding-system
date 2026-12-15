@@ -7,18 +7,37 @@ compatibility.
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
+from mac_system.agents.kimi_runtime import kimi_mcp_options
 from mac_system.agents.runtime import (
-    _JsonLineCliRuntime,
+    _McpOnlyCliRuntime,
     summarize_tool_input,
     try_parse_json,
 )
 
 
-class KimiCodeRuntime(_JsonLineCliRuntime):
+class KimiCodeRuntime(_McpOnlyCliRuntime):
     provider_name = "kimi_code"
+
+    def _process_env(self, runtime_env: dict[str, str] | None) -> dict[str, str]:
+        if not runtime_env or "worker_home" not in runtime_env:
+            return super()._process_env(runtime_env)
+        # Keep the CLI's own login and model settings. No service credentials,
+        # shell startup files or project-specific Python environment.
+        keys = ("PATH", "LANG", "KIMI_API_KEY", "KIMI_BASE_URL", "KIMI_MODEL_NAME",
+                "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "SSL_CERT_FILE")
+        return {
+            **{key: os.environ[key] for key in keys if key in os.environ},
+            "HOME": runtime_env["worker_home"],
+            "KIMI_SHARE_DIR": os.environ.get("KIMI_SHARE_DIR") or str(Path.home() / ".kimi"),
+            "NO_PROXY": "localhost,127.0.0.1",
+        }
+
+    def _configure_mcp(self, cmd: list[str], env: dict[str, str], endpoint: dict) -> None:
+        cmd.extend(kimi_mcp_options(Path(env["HOME"]), endpoint, worker=True))
 
     def build_command(
         self, prompt: str, worktree: Path, allowed_tools: list[str]
@@ -46,8 +65,11 @@ class KimiCodeRuntime(_JsonLineCliRuntime):
                 continue
             if event.get("error"):
                 return final_text, tool_calls, None, str(event["error"])
-            content = event.get("content", [])
-            if isinstance(content, dict):
+            # Kimi serializes a single text part as a bare string in stream-json.
+            content = event.get("content") or []
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            elif isinstance(content, dict):
                 content = [content]
             if event.get("role") == "assistant":
                 # Current Kimi stream-json uses OpenAI-style top-level calls.

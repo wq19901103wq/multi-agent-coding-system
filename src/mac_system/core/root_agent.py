@@ -879,6 +879,7 @@ class _DispatchScope:
     snapshot: _WorkingCopy | None = None
     deadline: float | None = None
     verify_shell: bool = False
+    read_files: bool = False
 
 
 def _recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
@@ -3665,6 +3666,8 @@ class RootAgentEngine:
                 "agents": [
                     {"id": name, "access": catalog[name], "tools": list(self.runtime.delegation_tools_for(name)),
                      "profile": profiles.get(name, {}),
+                     **({"read_files": "Require read_files to read UTF-8 files by path in a private Git snapshot."}
+                        if self.runtime.uses_mcp_reader(name) else {}),
                      **({"shell": "Require shell for offline checks in a private Git snapshot. "
                                   "Python 3 standard library, only $TMPDIR writable."}
                         if self.runtime.uses_verification_shell(name) else {}),
@@ -4208,6 +4211,22 @@ class RootAgentEngine:
                         "and test combined changes. No automatic reassignment.",
                         schema, delegate, mcp_only=True),
         ]
+        if scope and scope.read_files and scope.snapshot:
+            async def read_file(arguments, context):
+                self._delegation_catalog(project.id, context, scope)
+                try:
+                    result = await scope.snapshot.read_file(**arguments)
+                    return {**result, **notices(context)}
+                except OSError as exc:
+                    raise ValueError("File missing or unsafe in private copy") from exc
+
+            tools.append(DynamicTool(
+                "read_file", "Read a UTF-8 file from the private Git snapshot, including edits. "
+                "Use a project-relative path. Continue at next_offset until null.",
+                {"type": "object", "additionalProperties": False, "required": ["path"],
+                 "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                "offset": {"type": "integer", "minimum": 0}}},
+                read_file, mcp_only=True))
         if scope and scope.verify_shell and scope.snapshot:
             from mac_system.agents.verification_shell import verify_shell
 
@@ -4507,7 +4526,9 @@ class RootAgentEngine:
                         verify = ("shell" in arguments.get("requires", ())
                                   and verification_shell.AVAILABLE
                                   and (bool(paths) or self.runtime.uses_verification_shell(provider)))
-                        if paths or verify:
+                        read_files = ("read_files" in arguments.get("requires", ())
+                                      and self.runtime.uses_mcp_reader(provider))
+                        if paths or verify or read_files:
                             from mac_system.agents.delegation_workspace import isolated_workspace
 
                             snapshot = await stack.enter_async_context(
@@ -4519,6 +4540,7 @@ class RootAgentEngine:
                             parents=(*delegated.parents, arguments["claim_id"]),
                             objectives=(*delegated.objectives, " ".join(message.split())),
                             write_paths=paths, snapshot=snapshot, deadline=deadline, verify_shell=verify,
+                            read_files=read_files,
                         )
                         instruction = _DELEGATION_ROUTE + _DELEGATION_VALUE + (
                             "Do the assigned analysis or review yourself. Never forward it even rephrased. "
@@ -4527,6 +4549,8 @@ class RootAgentEngine:
                             "(scope, checks, results, gaps). Avoid repeating patches or logs. "
                             "Use action=start then action=result before finishing. Group ready results with task_names."
                         )
+                        if read_files:
+                            instruction += " Use MAC read_file to inspect project-relative paths in your private copy."
                         if verify:
                             instruction += (" Use MAC verify_shell for offline checks needing temporary files. "
                                             "Write and check outputs in its private $TMPDIR in the same call. "

@@ -411,7 +411,7 @@ def root_context(tmp_path, request):
 
 
 @pytest.mark.parametrize("provider,name,mcp", [
-    ("codex", "Codex", True), ("kimi_code", "Kimi", False),
+    ("codex", "Codex", True), ("kimi_code", "Kimi", True),
     ("claude_code", "Claude Code", True), ("dsh", "DeepSeek Harness", True),
 ])
 def test_adapter_identity_for_progress_and_approval(root_context, provider, name, mcp):
@@ -7829,8 +7829,8 @@ def _dispatch_fixture(root_context, lead, run):
             return AgentRuntimeResult(True, None, [], "", None, raw_result=value)
 
     providers = {key: Worker(key, "read_only", "workspace_write")
-                 for key in ("codex", "claude_code", "new_worker", "disabled")}
-    providers.update(dsh=Worker("dsh", "read_only"), legacy=Worker("legacy"))
+                 for key in ("codex", "claude_code", "kimi_code", "dsh", "new_worker", "disabled")}
+    providers["legacy"] = Worker("legacy")
     engine.runtime = RuntimeRouter(providers, {}, default_provider=lead)
     roster, dispatch = engine._delegation_tools(project)
 
@@ -7985,9 +7985,10 @@ async def test_mcp_delegation_tools_checked_before_reservation(root_context):
     engine.runtime.providers["new_worker"].delegation_tools = ("parse",)
     rows = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))["agents"]
     assert {row["id"]: row["tools"] for row in rows} == {
-        "codex": ["read_files", "shell"], "claude_code": list(ClaudeCodeRuntime.delegation_tools), "dsh": [], "new_worker": ["parse"]}
+        "codex": ["read_files", "shell"], "claude_code": list(ClaudeCodeRuntime.delegation_tools),
+        "dsh": list(DshWorker.delegation_tools), "kimi_code": [], "new_worker": ["parse"]}
     good = {**_job("read", "claude_code"), "requires": ["read_files"]}
-    for worker, tool in (("claude_code", "browser"), ("dsh", "read_files")):
+    for worker, tool in (("claude_code", "browser"), ("dsh", "browser")):
         with pytest.raises(ValueError, match="lacks required tools"):
             await send("bad", good, {**_job("bad", worker), "requires": [tool]}, action="start")
     assert not calls and not session.exec(select(AgentSession)).all()
@@ -8236,7 +8237,58 @@ async def _worker_call(endpoint, name, **args):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lead,peer", [("codex", "claude_code"), ("claude_code", "codex"), ("dsh", "new_worker")])
+@pytest.mark.parametrize("lead,peer", [("kimi_code", "dsh"), ("dsh", "kimi_code")])
+async def test_mcp_private_reader_and_writer(root_context, lead, peer):
+    from mac_system.agents.dsh_worker import DshWorker
+    from mac_system.agents.kimi_worker import KimiCodeRuntime
+
+    _, engine = root_context
+    adapter = {"kimi_code": KimiCodeRuntime, "dsh": DshWorker}[peer]
+    copies = []
+
+    async def run(name, worktree, mcp_endpoint, task_prompt, **kwargs):
+        assert name == peer
+        if task_prompt == "Perform text":
+            assert (await _worker_call(mcp_endpoint, "read_file", path="file"))["isError"]
+            return "text only"
+        assert worktree != workspace
+        copies.append(worktree)
+        for path in (".env", "../file", "link", "outside"):
+            assert (await _worker_call(mcp_endpoint, "read_file", path=path))["isError"]
+        assert (await _worker_call(mcp_endpoint, "write_file", path="other", content="bad"))["isError"]
+        writing = task_prompt == "Perform edit"
+        edited = await _worker_call(mcp_endpoint, "write_file", path="file", content="after")
+        assert bool(edited.get("isError")) != writing
+        read = await _worker_call(mcp_endpoint, "read_file", path="file")
+        data = json.loads(read["content"][0]["text"])
+        assert data["content"] == ("after" if writing else "before")
+        assert not (await _worker_call(mcp_endpoint, "read_file", path="other"))["isError"]
+        return "checked"
+
+    workspace, roster, send = _dispatch_fixture(root_context, lead, run)
+    (workspace / "file").write_text("before")
+    (workspace / "other").write_text("public")
+    (workspace / ".env").write_text("private")
+    (workspace / "link").symlink_to(workspace / "file")
+    worker = engine.runtime.providers[peer]
+    worker.delegation_access = adapter.delegation_access
+    worker.delegation_tools = adapter.delegation_tools
+    worker.read_via_mcp = adapter.read_via_mcp
+    rows = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))["agents"]
+    row = next(a for a in rows if a["id"] == peer)
+    assert row["access"] == ["read_only", "workspace_write"] and "read_files" in row["tools"]
+    assert (await send("text", _job("text", peer)))["success"]
+    for job in (_job("read", peer), _job("edit", peer, "file")):
+        response = await send(job["task_name"], {**job, "requires": ["read_files"]})
+        assert response["success"], response
+    assert "+after" in response["results"][0]["patch"]
+    assert (workspace / "file").read_text() == "before"
+    assert len(copies) == 2 and not any(path.exists() for path in copies)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lead,peer", [("codex", "claude_code"), ("claude_code", "codex"),
+                                       ("dsh", "new_worker"), ("kimi_code", "dsh")])
 async def test_mcp_recipient_can_delegate_within_scope(root_context, lead, peer):
     session, engine = root_context
     calls = []
@@ -8259,7 +8311,7 @@ async def test_mcp_recipient_can_delegate_within_scope(root_context, lead, peer)
     _, roster, send = _dispatch_fixture(root_context, lead, run)
     catalog = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))
     assert catalog["parent_remaining_seconds"] is None
-    assert {a["id"] for a in catalog["agents"]} == {"codex", "claude_code", "dsh", "new_worker"}
+    assert {a["id"] for a in catalog["agents"]} == {"codex", "claude_code", "kimi_code", "dsh", "new_worker"}
     with pytest.raises(ValueError, match="unavailable"):
         await send("bad", _job("bad", "disabled"))
     result = await send("one", _job("outer", peer))

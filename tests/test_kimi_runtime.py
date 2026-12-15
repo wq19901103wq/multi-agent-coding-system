@@ -318,6 +318,27 @@ async def test_wire_native_steer_and_cancel(wire):
 
 
 @pytest.mark.asyncio
+async def test_wire_mcp_notifications_and_turn_cleanup(wire):
+    runtime, process = wire
+    runtime.silence_timeout_seconds = 3
+    runtime.update_bindings(tools=[DynamicTool("delegate_tasks", "delegate", {"type": "object"},
+                                               lambda _: {}, mcp_only=True)],
+                            event_handler=None, server_request_handler=None)
+    task = await started(runtime, process)
+    assert process.messages[0]["params"]["external_tools"] == []
+    await runtime.notify_completion("old", runtime.active_turn_id, "wrong thread")
+    await runtime.notify_completion(runtime.thread_id, "old", "wrong turn")
+    await runtime.notify_completion(runtime.thread_id, runtime.active_turn_id, "ready")
+    assert [m["params"]["user_input"] for m in process.messages if m.get("method") == "steer"] == ["ready"]
+    background = asyncio.create_task(asyncio.Event().wait())
+    runtime._mcp.inflight.add(background)
+    background.add_done_callback(runtime._mcp.inflight.discard)
+    assert await runtime.interrupt(runtime.active_turn_id)
+    assert (await task).status == "interrupted"
+    assert background.cancelled() and not runtime._mcp.inflight
+
+
+@pytest.mark.asyncio
 async def test_wire_parallel_requests_approval_question_tool(wire):
     runtime, process = wire
     release = asyncio.Event()

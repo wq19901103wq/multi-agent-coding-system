@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import shutil
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -17,6 +18,8 @@ from typing import Any, Callable
 import psutil
 from jsonschema import RefResolver
 from jsonschema.validators import validator_for
+
+from mac_system.agents import verification_shell
 from mac_system.utils.redaction import redact_secrets, redact_text
 
 logger = logging.getLogger(__name__)
@@ -202,6 +205,11 @@ def summarize_tool_input(block: dict[str, Any]) -> dict[str, Any]:
     value = block.get("input")
     if not isinstance(value, dict):
         return {}
+    if name in ("write_file", "mcp__mac__write_file"):
+        content = value.get("content", "")
+        return {"path": value.get("path"), "content_length": len(content) if isinstance(content, str) else None}
+    if name in ("delegate_tasks", "mcp__mac__delegate_tasks", "verify_shell", "mcp__mac__verify_shell"):
+        return {}
     if name == "Write":
         content = value.get("content", "")
         return {
@@ -372,6 +380,10 @@ class AgentRuntime(ABC):
     # Local tools in the delegated process, independent of MAC's scoped write_file.
     delegation_tools: tuple[str, ...] = ()
     verification_via_mcp = False
+    read_via_mcp = False
+
+    def uses_mcp_reader(self, provider: str) -> bool:
+        return self.read_via_mcp
 
     def uses_verification_shell(self, provider: str) -> bool:
         return self.verification_via_mcp
@@ -747,6 +759,56 @@ class _JsonLineCliRuntime(_ProcessRuntime):
                 await asyncio.wait_for(proc.wait(), timeout=5)
 
 
+class _McpOnlyCliRuntime(_JsonLineCliRuntime):
+    """A delegated CLI sees a private launch directory and only the host's MCP tools."""
+
+    delegation_access = frozenset({"read_only", "workspace_write"})
+    verification_via_mcp = verification_shell.AVAILABLE
+    read_via_mcp = True
+    delegation_tools = ("read_files", "shell") if verification_via_mcp else ("read_files",)
+    isolated_without_mcp = False
+
+    async def execute(
+        self, agent_type: str, task_prompt: str, system_prompt: str, workspace: Path,
+        worktree: Path, context_files: list[Path], output_schema: Path | None,
+        allowed_tools: list[str], readonly_dirs: list[Path], timeout_seconds: int,
+        task_id: str | None = None,
+        progress_callback: Callable[[str, str], Awaitable[None]] | None = None,
+        runtime_env: dict[str, str] | None = None, max_tool_calls: int | None = None,
+        preferred_provider: str | None = None,
+        *, mcp_endpoint: dict | None = None,
+    ) -> AgentRuntimeResult:
+        if mcp_endpoint is None and not self.isolated_without_mcp:
+            return await super().execute(
+                agent_type, task_prompt, system_prompt, workspace, worktree, context_files,
+                output_schema, allowed_tools, readonly_dirs, timeout_seconds, task_id,
+                progress_callback, runtime_env, max_tool_calls, preferred_provider,
+            )
+
+        tools = set(allowed_tools)
+        if mcp_endpoint is None:
+            if tools - {"Read"}:
+                return AgentRuntimeResult(False, None, [], "Only read_only tasks without MCP", None)
+        else:
+            writer = tools == {"Read", "Edit", "Write", "Bash"}
+            if not writer and tools != {"Read"}:
+                return AgentRuntimeResult(False, None, [], "Unsupported delegation permissions", None)
+            if not mcp_endpoint or writer != (mcp_endpoint.get("write_file") is True):
+                return AgentRuntimeResult(False, None, [], "write_file does not match granted permissions", None)
+
+        # Never expose the worktree, its startup files or native tools to the CLI.
+        with tempfile.TemporaryDirectory(prefix="mac-worker-") as home:
+            result = await super().execute(
+                agent_type, task_prompt, system_prompt, Path(home), Path(home), [],
+                output_schema, [], [], timeout_seconds, task_id, progress_callback,
+                runtime_env={"worker_home": home}, max_tool_calls=max_tool_calls if mcp_endpoint else 0,
+                mcp_endpoint=mcp_endpoint,
+            )
+        # Raw events can include private reasoning, file contents and transport details.
+        result.logs = "" if result.success else redact_text(result.logs.split("\n")[-1])
+        return result
+
+
 # Keep legacy imports without eagerly loading any adapter.
 _WORKER_REEXPORT_MODULES: dict[str, str] = {
     "ClaudeCodeRuntime": "claude_worker",
@@ -820,6 +882,9 @@ class RuntimeRouter(AgentRuntime):
 
     def delegation_tools_for(self, provider: str) -> tuple[str, ...]:
         return self.providers[provider].delegation_tools
+
+    def uses_mcp_reader(self, provider: str) -> bool:
+        return getattr(self.providers[provider], "read_via_mcp", False)
 
     def uses_verification_shell(self, provider: str) -> bool:
         return getattr(self.providers[provider], "verification_via_mcp", False)
@@ -1008,10 +1073,6 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
         }
         for provider in providers
     }
-    if "dsh" in provider_profiles:
-        provider_profiles["dsh"]["description"] = (
-            "Text analysis only. Include the source material in the task. No workspace or shell."
-        )
     return RuntimeRouter(
         providers,
         assignments,

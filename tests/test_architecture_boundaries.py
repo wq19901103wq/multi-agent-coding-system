@@ -56,8 +56,14 @@ def test_mac_does_not_add_a_parallel_goal_state_machine():
 
 
 def test_root_has_no_mac_defined_workflow_prompt():
-    source = (SRC / "core" / "root_agent.py").read_text(encoding="utf-8")
-    assert "developer_instructions=None" in source
+    # Ignore comments about independent reviewers. Provider settings belong
+    # to the adapter, while the host remains free of role-specific prompts.
+    source = ast.unparse(ast.parse((SRC / "core" / "root_agent.py").read_text(encoding="utf-8")))
+    adapter = ast.parse((SRC / "agents" / "codex_adapter.py").read_text(encoding="utf-8"))
+    assert "developer_instructions" not in source
+    instructions = [node.value for node in ast.walk(adapter)
+                    if isinstance(node, ast.keyword) and node.arg == "developer_instructions"]
+    assert instructions and all(isinstance(value, ast.Constant) and value.value is None for value in instructions)
     assert "requirements_analyst" not in source
     assert "planner" not in source
     assert "tester" not in source

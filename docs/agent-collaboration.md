@@ -18,11 +18,11 @@
 
 多项独立成果已经就绪时，优先按完整成果并行分配。派工方通过 `list_agents` 查看能力，需要运行命令时在 `requires` 中列出 `shell`。参考 [Claude Code 的验证建议](https://code.claude.com/docs/en/best-practices#give-claude-a-check-to-run)，接单者交回前按验收条件检查最终改动，在授权范围内修正问题并复跑受影响的检查。说明跳过或受阻的检查及原因。只读审阅仍只报告问题。
 
-在支持隔离验证的主机上，写任务可用 `verify_shell` 检查当前副本。需要生成文件时，在同一次命令里写入并检查工具提供的 `$TMPDIR`，命令结束即清理。Claude Code 的只读任务也可使用该工具。临时文件不进入交付补丁。
+在支持隔离验证的主机上，写任务可用 `verify_shell` 检查当前副本。需要生成文件时，在同一次命令里写入并检查工具提供的 `$TMPDIR`，命令结束即清理。Claude Code、Kimi 和 DSH 的只读任务也可按需使用该工具。Kimi 和 DSH 接单时，派工方在 `requires` 里声明 `read_files` 后，接单者可用 `read_file` 分页读取副本中的文件。临时文件不进入交付补丁。
 
 修改任务即使正常退出，写入失败且没有有效改动、未交回改动或只新增空文件时也会标明原因，需核对是否符合预期。后台补丁可用 `action=result` 加 `summary_only=true` 先看文件列表和大小。准备合入时直接取完整结果，审阅后用 `{"action":"apply","task_name":"原任务名","patch_id":"该结果中的完整 ID"}` 应用，免去将差异抄进命令。简短回执仅证明文件已匹配，仍须验证合并结果。
 
-后台派工（`action=start`）后，派工方可以继续工作。返回的 `completion_delivery` 说明如何收到完工提醒。支持主动输入的 Codex 和 Claude Code 会话在当前轮收到提醒（`active_turn`）。仅能通过工具通信的助手在下次调用自己的派工工具时收到 `completion_notices`（`next_mcp_reply`）。同一批就绪的提醒可以合并，子任务只通知直接派工方。已在等结果、已收取或主动取消的任务不会另发提醒。
+后台派工（`action=start`）后，派工方可以继续工作。返回的 `completion_delivery` 说明如何收到完工提醒。支持主动输入的 Codex、Claude Code 和 Kimi 项目会话在当前轮收到提醒（`active_turn`）。DSH 项目会话和接单进程在下次调用自己的派工工具时收到 `completion_notices`（`next_mcp_reply`）。同一批就绪的提醒可以合并，子任务只通知直接派工方。已在等结果、已收取或主动取消的任务不会另发提醒。
 
 提醒只含终态和简短任务名，特殊或过长的名称在主动提醒中显示为 `null`。提醒不新开会话、不自动应用补丁，也不另发飞书消息。结束本轮前用原任务名和 `action=result` 取回成果。提醒丢失时仍可直接收取。
 
@@ -56,7 +56,7 @@ MAC 重启时停止排队过期进度。已保存续接的轮次由恢复后的�
 
 项目的全局默认沿用 `agent_config.json` 的历史字段 `codex_multi_agent_mode`，缺少该字段或值不识别时按 `native` 处理。项目单独设置优先。只想本轮独立处理时，直接在消息里说明即可。
 
-在 `proactive` 模式下，各层通过 MAC MCP 派工。MAC 在托管会话里关闭 Codex 的原生协作工具（含 `spawn_agent`）、Claude Code 的 Agent/Task 和 DSH 的原生子任务及工作流工具。Codex 旧会话可能仍显示外部 CLI 派工工具，调用会提示改用 MCP。不要从终端直接启动另一个助手来派工。切回 `native` 后恢复原生入口并撤下 MAC 派工工具。模型、推理强度及用户全局配置保持不变。后台提案的 `auto_delegation` 开关与此独立。
+在 `proactive` 模式下，各层通过 MAC MCP 派工。MAC 在托管会话里关闭 Codex 的原生协作工具（含 `spawn_agent`）、Claude Code 的 Agent/Task、Kimi 的 Task/CreateSubagent 和 DSH 的原生子任务及工作流工具。Codex 旧会话可能仍显示外部 CLI 派工工具，调用会提示改用 MCP。不要从终端直接启动另一个助手来派工。切回 `native` 后恢复原生入口并撤下 MAC 派工工具。模型、推理强度及用户全局配置保持不变。后台提案的 `auto_delegation` 开关与此独立。
 
 写任务先声明文件，再在独立副本执行，重叠写入会被拒绝，补丁由派工者核对后合入。详见[接入清单和冲突处理](coding-agent-integration.md)。
 

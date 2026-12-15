@@ -1,4 +1,4 @@
-"""Private working copies for MCP writers. Only a reviewed text diff can leave."""
+"""Private working copies for MCP readers, verification and reviewed edits."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def _copy_project(source: Path, dest: Path, paths: list[str]) -> None:
         env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
     )
     if result.returncode:
-        raise ValueError("workspace_write requires a readable Git working tree")
+        raise ValueError("A private snapshot requires a readable Git working tree")
     for raw in result.stdout.split(b"\0"):
         if not raw:
             continue
@@ -144,6 +144,33 @@ class _WorkingCopy:
         self.empty_creations: list[str] = []
         self.base: dict[str, dict | None] = {name: None for name in paths}
         self.base.update({str(name): _fingerprint(*entry) for name, entry in self._before.items()})
+
+    async def read_file(self, path: str, offset: int = 0) -> dict:
+        """Read a bounded UTF-8 excerpt of an inventoried snapshot file."""
+        return await _offload(self._read_file, path, offset)
+
+    def _read_file(self, path: str, offset: int) -> dict:
+        name = Path(normalize_write_paths([path])[0])
+        if path not in self._declared and name not in self._other:
+            raise ValueError("File outside the private snapshot")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid character offset")
+        with _open_source(self.path, name) as source:
+            if source is None:
+                raise ValueError("File missing from the private snapshot")
+            info, stream = source
+            if info.st_nlink != 1 or info.st_size > _MAX_FILES:
+                raise ValueError("Expected a private regular file within the size limit")
+            try:
+                text = stream.read(_MAX_FILES + 1).decode("utf-8")
+            except UnicodeError:
+                raise ValueError("Expected a UTF-8 file") from None
+        if "\x00" in text:
+            raise ValueError("Binary file")
+        text = redact_text(text)
+        end = offset + 16384
+        return {"path": path, "content": text[offset:end],
+                "next_offset": end if len(text) > end else None}
 
     def write_file(self, path: str, content: str, old_text: str | None = None) -> dict:
         """Bounded UTF-8 edit in this worker's private copy, never the checkout."""

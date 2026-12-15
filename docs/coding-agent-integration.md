@@ -19,7 +19,7 @@
 
 用同一会话验证 `native → proactive → native`，核对实际可调用的工具、旧入口拒绝回执和会话历史。Codex 线上 0.177.3 使用 `features.multi_agent_v2.disable_native_tools` 关闭原生协作工具，保留 V2 的模式提示。旧版 0.144.1 不支持该字段，使用旧版时选 `native`。只关 V2 可能重新暴露 V1 工具。
 
-Codex 关闭原生派工后，查询同事前也要求读取完整的 `multi-agent` 技能。MAC 在统一派工模式下把[技能全文](../src/mac_system/agents/skills/multi-agent/SKILL.md)随模式提示交给 Codex 项目会话和接单进程，Claude Code 项目会话复用同一份内容。新接入客户端若有同类要求，检查恢复会话和隔离接单时是否都收到全文。无需在用户目录或业务仓库安装技能。
+Codex 关闭原生派工后，查询同事前也要求读取完整的 `multi-agent` 技能。MAC 在统一派工模式下把[技能全文](../src/mac_system/agents/skills/multi-agent/SKILL.md)随模式提示交给 Codex 项目会话和接单进程，Claude Code 和 Kimi 项目会话复用同一份内容。新接入客户端若有同类要求，检查恢复会话和隔离接单时是否都收到全文。无需在用户目录或业务仓库安装技能。
 
 - 简单检索、计数和小修改由当前执行者处理。用户指定分工、确需独立判断或并行能节省总时间时，按可独立验收的成果分工。共用准备和验收的步骤合并，交付时附验证证据并说明未验证条件。自己完成接到的分析或复核，避免换个说法把整题再派一次。
 - `list_agents({})` 返回当前可选执行器、权限、本地工具 `tools`、能力说明、近期进程指标、超时上限、剩余任务数和可写范围。用户指名时，调用者选对应 ID，无法执行时说明原因，不自行换人。派工前补齐材料，确认隔离副本能取得所需输入和依赖版本。用 `requires` 列出实施和验证需要的工具。例如只交补丁可按需声明 `["read_files"]` 并申请写权限，还要读文件并运行测试时声明 `["read_files", "shell"]`。写权限不保证有 Shell。已声明的工具不匹配时，整批在启动前退回。
@@ -29,8 +29,9 @@ Codex 关闭原生派工后，查询同事前也要求读取完整的 `multi-age
 - 派工方在同一轮用 `delegate_tasks` 传单个 `task_name` 和 `action=status` 查进度、`action=result` 取结果、`action=cancel` 取消该项。取结果默认立即返回，可用 `wait_seconds` 最多等 30 秒，超时仍在运行，可以稍后再取。取消会经过 `cancelling`，待 `cancelled` 后再分配文件。结束本轮或结束当前子任务前收取所需结果，未完成的下级任务随调用方关闭而取消。任务名只能在本次调用方绑定内查询。
 - 一次顶层调用及其后代合计最多 8 项。子任务不得原样转交祖先任务，截止时间不得推迟，只读不能转派写，写只能再分配自己声明的文件子集。任务关系由父任务 ID 记录。任务结束，私有端点关闭。每次新的顶层调用重新计数。
 - 注册表只列出可选能力。每一级派工方都必须为每项任务明确填写 `access`，没有默认值。缺少权限、越权或指定助手不支持时，整批在启动前退回派工方，不换人、不降级。
-- Codex 和 Claude Code 都能接只读和隔离修改任务。Claude Code 的修改通过私有 MCP `write_file` 写入指定文件，可传 `old_text` 做唯一匹配替换。DSH 只接收明确交接的文本并能使用派工工具。
-- 在 macOS 提供 `sandbox-exec` 且派工方在 `requires` 中声明 `shell` 时，MAC 为支持 shell 的写任务提供私有 MCP `verify_shell`。依赖该工具的适配器可通过 `verification_via_mcp` 为只读任务也创建隔离副本。非交互客户端仅在本次端点携带 `verify_shell` 标记时为该工具配置调用权限。Claude Code 在主机支持隔离验证时才列出 `shell`。
+- Codex、Claude Code、Kimi 和 DSH 都能派工、接只读任务和交回隔离修改。Claude Code、Kimi 和 DSH 通过私有 MCP `write_file` 修改指定文件，可传 `old_text` 做唯一匹配替换。
+- Kimi 和 DSH 接单时复用 `_McpOnlyCliRuntime`，原生文件、终端和子任务工具关闭。声明 `read_files` 后，MAC 用私有 Git 副本提供 `read_file`，按项目相对路径读取 UTF-8 文本，每页最多 16384 个字符。用返回的 `next_offset` 继续，直到它为空。不需要文件或命令的只读任务可以直接交接文本。
+- 在 macOS 提供 `sandbox-exec` 且派工方在 `requires` 中声明 `shell` 时，MAC 为支持 shell 的写任务提供私有 MCP `verify_shell`。依赖该工具的适配器可通过 `verification_via_mcp` 为只读任务也创建隔离副本。非交互客户端仅在本次端点携带 `verify_shell` 标记时为该工具配置调用权限。Claude Code、Kimi 和 DSH 在主机支持隔离验证时才列出 `shell`。
 - `verify_shell` 离线读取当前副本，包括刚写入的文件。命令只能写每次调用独立的 `$TMPDIR`，生成与检查临时输出要在同一次调用内完成。可用 `python3` 标准库，依赖、被忽略的文件和外部数据需事先核实。检查退出码、输出和截断标志。保留原生沙箱限制，不能把受阻的检查记为通过。
 
 ## 如何避免冲突

@@ -367,7 +367,7 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 | `/agents` | `/a` | 查看外部 coding-agent 的配置、可用性和能力 |
 | `/agent [codex或kimi或claude或dsh]` | — | 查看或切换项目执行助手；不是调用外部审阅任务 |
 | `/model [选项]` | — | 查看或设置当前项目的模型选项，`/model default` 恢复默认 |
-| `/multi` | — | 查看当前项目的派工模式，Codex 和 Claude Code 共用。用 `/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 跟随全局默认 |
+| `/multi` | — | 查看当前项目的派工模式，Codex、Claude Code、Kimi 和 DSH 共用。用 `/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 跟随全局默认 |
 | `/multi emergency` | — | 卡住时单独发送，停用当前项目的 MAC 派工并取消当前执行和排队任务。保留文件和会话，清理未确认时用 `/reset` 重试 |
 | `/owner [on或off]` | `/ow` | 查看、开启或关闭当前项目 Owner |
 | `/new` | `/n` | 保留项目文件，开始新对话；不清空项目管理历史 |

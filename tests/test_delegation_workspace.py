@@ -35,6 +35,26 @@ def test_normalize_write_paths():
             normalize_write_paths(paths)
 
 
+async def test_read_file_is_paged_and_limited_to_snapshot(repo):
+    (repo / "large").write_text("页" * 16384 + "end")
+    (repo / "binary").write_bytes(b"abc\x00def")
+    (repo / "config").write_text("password=private")
+    async with isolated_workspace(repo, []) as work:
+        first = await work.read_file("large")
+        assert first["content"] == "页" * 16384 and first["next_offset"] == 16384
+        last = await work.read_file("large", first["next_offset"])
+        assert last["content"] == "end" and last["next_offset"] is None
+        assert "private" not in (await work.read_file("config"))["content"]
+        (work.path / "scratch").write_text("never inventoried")
+        for name in ("binary", "ignored", "scratch", ".env", "../draft.txt", "link/old.txt"):
+            with pytest.raises(ValueError):
+                await work.read_file(name)
+        (work.path / "old.txt").unlink()
+        (work.path / "old.txt").symlink_to(repo / "ignored")
+        with pytest.raises(OSError):
+            await work.read_file("old.txt")
+
+
 async def test_concurrent_snapshots_return_patches_without_touching_source(repo):
     index = (repo / ".git/index").read_bytes()
 

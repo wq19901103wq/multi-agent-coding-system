@@ -89,14 +89,14 @@ def build_lead_registry(get_settings, get_agent_config) -> ProjectLeadRuntimeReg
         capabilities=LeadCapabilities(persistent_tools=True, cumulative_usage=True,
                                       native_children=True),
     )
-    for adapter, builder, mcp in (
-        (ClaudeCodeThread, build_claude, True),
-        (DshACPThread, build_dsh, True),
-        (KimiWireThread, build_kimi, False),
+    for adapter, builder in (
+        (ClaudeCodeThread, build_claude),
+        (DshACPThread, build_dsh),
+        (KimiWireThread, build_kimi),
     ):
         registry.register(
             adapter.provider_id, lambda context, build=builder: build(get_settings(), context),
-            display_name=adapter.display_name, mcp=mcp,
+            display_name=adapter.display_name,
         )
     return registry
 

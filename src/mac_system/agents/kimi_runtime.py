@@ -11,15 +11,18 @@ import inspect
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 from uuid import uuid4
 
 from mac_system.agents.process_lifecycle import stop_process_tree
 from mac_system.agents.approval_adapter import UserInputRequest, operation_approval
+from mac_system.agents.local_mcp import MacMCP
 from mac_system.agents.root_runtime import (
     ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext,
-    TurnResult, _isolated_project_process_env,
+    TurnResult, _DELEGATION_GUIDANCE, _isolated_project_process_env, finish_cleanup,
 )
+from mac_system.utils.redaction import redact_text
 
 
 logger = logging.getLogger(__name__)
@@ -27,6 +30,35 @@ logger = logging.getLogger(__name__)
 
 class KimiWireError(ProjectLeadRuntimeError):
     pass
+
+
+def kimi_mcp_options(directory: Path, endpoint: dict, *, worker: bool) -> list[str]:
+    """A per-process agent spec and MCP file replace native delegation in managed mode."""
+    spec = directory / "agent.yaml"
+    config = directory / "mcp.json"
+    if worker:
+        # No native filesystem, shell, subagents, global MCP servers or skills.
+        (directory / "system.md").write_text("Follow the supplied task contract.", encoding="utf-8")
+        skills = directory / "skills"
+        skills.mkdir()
+        agent = {"name": "mac-worker", "system_prompt_path": "system.md", "tools": [], "subagents": {}}
+    else:
+        agent = {
+            "extend": "default", "subagents": {},
+            "exclude_tools": ["kimi_cli.tools.multiagent:Task", "kimi_cli.tools.multiagent:CreateSubagent"],
+            "system_prompt_args": {"ROLE_ADDITIONAL": _DELEGATION_GUIDANCE},
+        }
+    spec.write_text(json.dumps({"version": 1, "agent": agent}), encoding="utf-8")
+    server = {"url": endpoint["url"], "headers": {
+        entry["name"]: entry["value"] for entry in endpoint["headers"]
+    }}
+    with config.open("x", encoding="utf-8") as handle:
+        config.chmod(0o600)
+        json.dump({"mcpServers": {"mac": server}}, handle)
+    options = ["--agent-file", str(spec), "--mcp-config-file", str(config)]
+    if worker:
+        options.extend(["--skills-dir", str(skills)])
+    return options
 
 
 class KimiWireThread(ProjectLeadRuntime):
@@ -45,6 +77,8 @@ class KimiWireThread(ProjectLeadRuntime):
         self.silence_timeout_seconds = silence_timeout_seconds
         self.agent_file = agent_file
         self.mcp_config_file = mcp_config_file
+        self._mcp = self._launch_dir = None
+        self._requests = 0
         self.update_bindings(tools=tools, event_handler=event_handler,
                              server_request_handler=server_request_handler)
         self._process = None
@@ -74,6 +108,7 @@ class KimiWireThread(ProjectLeadRuntime):
             await self.close()
         self.thread_id = thread_id
         self._inbound = asyncio.Queue()
+        self._closing = False
         # --yolo keeps parity with the Codex (approval_policy="never") and
         # Claude (--dangerously-skip-permissions) links: MAC centrally owns
         # approval surfacing, so the Kimi process must not emit an
@@ -87,6 +122,12 @@ class KimiWireThread(ProjectLeadRuntime):
         if self.active_model:
             command += ["--model", self.active_model]
         try:
+            if any(tool.mcp_only for tool in self.tools.values()):
+                if self.agent_file is not None or self.mcp_config_file is not None:
+                    raise KimiWireError("Cannot override an isolated Kimi agent profile")
+                self._launch_dir = tempfile.TemporaryDirectory(prefix="mac-kimi-lead-")
+                self._mcp = MacMCP(self, extensions_only=True)
+                command += kimi_mcp_options(Path(self._launch_dir.name), await self._mcp.start(), worker=False)
             self._process = await asyncio.create_subprocess_exec(
                 *command, cwd=str(self.cwd), env=_isolated_project_process_env(os.environ),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -99,7 +140,7 @@ class KimiWireThread(ProjectLeadRuntime):
                 "protocol_version": "1.3", "client": {"name": "mac-system", "version": "1.0"},
                 "capabilities": {"supports_question": True},
                 "external_tools": [{"name": t.name, "description": t.description,
-                                    "parameters": t.input_schema} for t in self.tools.values()],
+                                    "parameters": t.input_schema} for t in self.tools.values() if not t.mcp_only],
             })
             if (result.get("external_tools") or {}).get("rejected"):
                 raise KimiWireError("Kimi rejected MAC extension tools")
@@ -169,8 +210,12 @@ class KimiWireThread(ProjectLeadRuntime):
         # Native structured errors are surfaced through prompt responses.
         # Unstructured stderr (crashes, auth/balance errors) must reach MAC
         # logs; previously a silent exit left "wire closed" with no reason.
+        mcp = self._mcp
         while line := await self._process.stderr.readline():
-            logger.warning("kimi stderr: %s", line.decode(errors="replace").rstrip())
+            line_text = line.decode(errors="replace").rstrip()
+            if mcp:
+                line_text = line_text.replace(mcp.token, "[REDACTED]")
+            logger.warning("kimi stderr: %s", redact_text(line_text))
 
     async def run_turn(self, text, *, output_schema=None):
         if output_schema is not None:
@@ -211,7 +256,7 @@ class KimiWireThread(ProjectLeadRuntime):
                             if task.done():
                                 requests.remove(task)
                                 task.result()
-                        if requests or tool_ids:
+                        if requests or tool_ids or self._requests:
                             continue
                         raise KimiWireError("Kimi model stream stopped responding") from exc
                     if "closed" in message:
@@ -226,7 +271,7 @@ class KimiWireThread(ProjectLeadRuntime):
                         final = "".join(parts).strip()
                         status = ("interrupted" if native_status == "cancelled" else
                                   "completed" if native_status == "finished" and final
-                                  and not error and not tool_ids and not requests
+                                  and not error and not tool_ids and not requests and not self._requests
                                   else "failed")
                         payload = {"id": turn_id, "status": status}
                         if status == "failed":
@@ -234,7 +279,7 @@ class KimiWireThread(ProjectLeadRuntime):
                                 reason = str(error)
                             elif native_status != "finished":
                                 reason = f"Kimi returned terminal status: {native_status or 'no status'}"
-                            elif tool_ids or requests:
+                            elif tool_ids or requests or self._requests:
                                 reason = ("Kimi finished with unfinished tool calls or host requests; "
                                           "completion could not be confirmed")
                             else:
@@ -287,11 +332,13 @@ class KimiWireThread(ProjectLeadRuntime):
                             requests.remove(task)
                             task.result()
             finally:
+                self.active_turn_id = None
+                if self._mcp:
+                    await self._mcp.cancel_and_wait()
                 for task in requests:
                     task.cancel()
                 await asyncio.gather(*requests, return_exceptions=True)
                 self._prompt_id = None
-                self.active_turn_id = None
                 self._terminal.set()
 
     async def _answer(self, message):
@@ -302,6 +349,8 @@ class KimiWireThread(ProjectLeadRuntime):
         try:
             if kind == "ToolCallRequest":
                 tool = self.tools[payload["name"]]
+                if tool.mcp_only:
+                    raise KimiWireError("Use the private MAC MCP endpoint for this tool")
                 arguments = payload.get("arguments") or "{}"
                 arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
                 context = ToolContext(self.thread_id, self.active_turn_id,
@@ -349,6 +398,11 @@ class KimiWireThread(ProjectLeadRuntime):
         except Exception as exc:
             await self._write({"id": request_id, "error": {"code": -32603, "message": str(exc)}})
 
+    async def notify_completion(self, thread_id, turn_id, text):
+        # The turn drains its own MCP tasks before a new prompt can start.
+        if self._mcp and turn_id and (thread_id, turn_id) == (self.thread_id, self.active_turn_id):
+            await self.steer(turn_id, text)
+
     async def steer(self, turn_id, text):
         if not self.active_turn_id or turn_id != self.active_turn_id:
             raise KimiWireError("No active Kimi turn to steer")
@@ -368,10 +422,16 @@ class KimiWireThread(ProjectLeadRuntime):
 
     async def close(self):
         async with self._close_lock:
-            await self._close()
+            await finish_cleanup(self._close())
 
     async def _close(self):
         process = self._process
+        if self._mcp:
+            await self._mcp.close()
+            self._mcp = None
+        if self._launch_dir:
+            self._launch_dir.cleanup()
+            self._launch_dir = None
         if process is not None and process.returncode is None:
             # Mark a controlled shutdown so _read's EOF does not log a
             # misleading "wire closed"; a process that already crashed keeps

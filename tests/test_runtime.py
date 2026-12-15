@@ -132,10 +132,17 @@ def test_kimi_command_and_event_parser():
 def test_kimi_tool_preface_is_not_a_final_answer():
     runtime = KimiCodeRuntime(Path('kimi'))
     final, tools, _, _ = runtime.parse_events([json.dumps({
-        'role': 'assistant', 'content': [{'type': 'text', 'text': 'I will read it'}],
+        'role': 'assistant', 'content': 'I will read it',
         'tool_calls': [{'id': 'read-1', 'function': {'name': 'ReadFile', 'arguments': '{}'}}],
     })])
     assert not final and tools
+    assert runtime.parse_events(['{"role":"assistant","content":"done"}'])[0] == "done"
+    _, calls, _, _ = runtime.parse_events([json.dumps({
+        'role': 'assistant', 'content': None,
+        'tool_calls': [{'function': {'name': 'write_file', 'arguments': {
+            'path': 'file', 'content': 'private', 'old_text': 'original'}}}],
+    })])
+    assert calls[0]["input"] == {"path": "file", "content_length": 7}
 
 
 def test_pi_is_ephemeral_and_capability_scoped():

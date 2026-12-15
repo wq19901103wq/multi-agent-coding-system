@@ -2558,7 +2558,10 @@ async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch
     store.switch_provider(selected.id, "dsh")
     assert "跟随全局默认" in await send("/multi")
     store.switch_provider(selected.id, "kimi_code")
-    assert "暂未接入 MAC 派工" in await send("/multi native")
+    assert "支持 MAC 派工" in await send("/multi proactive")
+    assert selected.context["codex_multi_agent_mode"] == "proactive"
+    assert "原生策略 `native`" in await send("/multi native")
+    assert "跟随全局默认" in await send("/multi default")
     assert "codex_multi_agent_mode" not in selected.context
     assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
 
