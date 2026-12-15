@@ -7,7 +7,7 @@ from typing import Any
 from datetime import datetime
 
 import httpx
-from sqlmodel import select
+from sqlmodel import select, update
 
 from mac_system.core.project_service import ProjectService
 from mac_system.core.project_files import rewrite_card_project_file_links
@@ -36,6 +36,24 @@ def _is_card_schema_conflict(exc: httpx.HTTPStatusError) -> bool:
         return False
     detail = f"{body.get('code', '')} {body.get('msg', '')}"
     return "200830" in detail or "can not change schema" in detail
+
+
+def _is_card_content_rejection(exc: httpx.HTTPStatusError) -> bool:
+    if exc.response.status_code != 400:
+        return False
+    try:
+        body = exc.response.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and str(body.get("code")) == "230099"
+
+
+def plain_report_card(card: dict[str, Any]) -> dict[str, Any]:
+    """Keep the rendered page and any Owner controls, without parsing Markdown."""
+    body = card["body"]
+    first, *rest = body["elements"]
+    text = {"tag": "plain_text", "content": first["content"]}
+    return {**card, "body": {**body, "elements": [{"tag": "div", "text": text}, *rest]}}
 
 
 async def deliver_card(
@@ -158,6 +176,24 @@ async def deliver_card(
                 # a duplicate provider message.
                 if attempt or exc.response.status_code not in {400, 429}:
                     raise
+                if (
+                    not update_message_id and intent_type == "report"
+                    and subject_type == "root_turn" and lifecycle_status == "completed"
+                    and claimed.payload.get("root_result_page")
+                    and _is_card_content_rejection(exc)
+                    and card["body"]["elements"][0]["tag"] == "markdown"
+                ):
+                    # Retry only this rejected page. Persist the actual rendering
+                    # so crash recovery and subsequent Owner updates keep it.
+                    card = plain_report_card(card)
+                    changed = service.session.exec(
+                        update(NotificationOutbox)
+                        .where(NotificationOutbox.id == claimed.id, NotificationOutbox.status == "sending")
+                        .values(payload={**claimed.payload, "card": card, "plain_report": True})
+                    )
+                    service.session.commit()
+                    if not changed.rowcount:
+                        return None
                 await asyncio.sleep(0.5)
     except Exception as exc:
         retryable = is_retryable_delivery_error(exc)
@@ -210,6 +246,16 @@ async def deliver_card(
 async def retry_notification(service: ProjectService, bridge: Any, notification: Any) -> str | None:
     """Replay one persisted outbox intent through the normal idempotent boundary."""
     payload = dict(notification.payload or {})
+    page = payload.get("root_result_page", 1)
+    if page > 1:
+        prefix = notification.dedupe_key.rsplit(":", 1)[0]
+        previous = service.session.exec(
+            select(NotificationOutbox.status).where(
+                NotificationOutbox.dedupe_key == f"{prefix}:{page - 1}",
+            )
+        ).first()
+        if previous != "sent":
+            return None
     card = payload.get("card")
     if not isinstance(card, dict):
         service.finish_notification(
@@ -278,6 +324,83 @@ def reconcile_maintenance_audit(service: ProjectService, notice: NotificationOut
     )
 
 
+def pending_root_report_reconciliation(service: ProjectService) -> list[NotificationOutbox]:
+    """Find reports sent immediately before the sender stopped."""
+    return list(service.session.exec(
+        select(NotificationOutbox).where(
+            NotificationOutbox.intent_type == "report",
+            NotificationOutbox.status == "sent",
+            NotificationOutbox.payload["root_report"]["title"].as_string().is_not(None),
+        )
+    ).all())
+
+
+def _reconcile_staged_root_report(
+    service: ProjectService, notification: NotificationOutbox, payload: dict[str, Any],
+) -> ProjectOwnerReview | None:
+    report = payload.pop("root_report", None)
+    if not report or not notification.provider_message_id:
+        return None
+    claimed = service.session.exec(
+        update(NotificationOutbox)
+        .where(
+            NotificationOutbox.id == notification.id,
+            NotificationOutbox.status == "sent",
+            NotificationOutbox.payload["root_report"]["title"].as_string().is_not(None),
+        )
+        .values(payload=payload)
+    )
+    if not claimed.rowcount:
+        service.session.rollback()
+        return None
+    turn_id = payload["subject_id"]
+    report_staged_at = notification.created_at
+    history = service.record_project_history_report(
+        notification.project_id,
+        native_turn_id=turn_id,
+        title=report["title"],
+        content=report["content"],
+        report_ref=f"report:{turn_id}",
+        report_status="failed" if report["color"] == "red" else "completed",
+        fallback_user_request=report["user_request"],
+        request_origin=report["request_origin"],
+        parent_decision_id=report["parent_decision_id"],
+        report_staged_at=report_staged_at,
+        commit=False,
+    )
+    project = service.require_project(notification.project_id)
+    reset_at = (project.context or {}).get("runtime_reset_at")
+    review = None
+    if (
+        report["color"] == "blue"
+        and service.is_project_owner_enabled(project.id)
+        and (not reset_at or report_staged_at > datetime.fromisoformat(reset_at))
+    ):
+        review = service.ensure_project_owner_review_job(
+            project.id,
+            request_item_id=f"report:{turn_id}",
+            native_turn_id=turn_id,
+            title=report["title"],
+            content=report["content"],
+            user_request=report["user_request"],
+            history_round=history,
+            report_card={
+                "title": report["title"],
+                "content": report["last_page"],
+                **({"plain_report": True} if payload.get("plain_report") else {}),
+                "page": report["total"],
+                "total": report["total"],
+                "color": report["color"],
+                "projection_key": payload["projection_key"],
+                "message_id": notification.provider_message_id,
+            },
+            commit=False,
+        )
+    # The claim, history and Owner job must survive or roll back together.
+    service.session.commit()
+    return review
+
+
 def reconcile_retried_root_report(
     service: ProjectService,
     notification: Any,
@@ -287,9 +410,12 @@ def reconcile_retried_root_report(
     """Finalize one Root report only after its durable retry reached Feishu."""
 
     payload = dict(notification.payload or {})
+    if payload.get("root_result_page"):
+        return _reconcile_staged_root_report(service, notification, payload)
     if (
         notification.intent_type != "report"
         or payload.get("subject_type") != "root_turn"
+        or notification.dedupe_key.startswith("root-failure:")
         or not notification.project_id
         or not message_id
     ):

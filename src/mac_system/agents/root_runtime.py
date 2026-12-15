@@ -87,6 +87,31 @@ def _codex_config_toml_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False).replace("\x7f", "\\u007f")
 
 
+# Codex 0.177.3 requires the full skill before any hosted multi-agent tool.
+# Include the package text even for workers that cannot read the host filesystem.
+_SKILL_PATH = Path(__file__).with_name("skills") / "multi-agent" / "SKILL.md"
+_DELEGATION_GUIDANCE = (
+    "Full multi-agent skill (mac_system/agents/skills/multi-agent/SKILL.md)\n"
+    + _SKILL_PATH.read_text(encoding="utf-8")
+)
+
+
+def _codex_mcp_only() -> dict[str, Any]:
+    # Codex 0.177.3 spec_plan.rs gates the native tool set independently
+    # of v2's mode hint and thread identity. Apply this to exec workers too.
+    return {"enabled": True, "disable_native_tools": True,
+            "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE}
+
+
+def _codex_delegation_config(url: str, timeout_seconds: int) -> dict[str, Any]:
+    # Noninteractive clients cannot prompt. Only the two session-scoped MAC
+    # operations are pre-authorized. MAC checks access again on every call.
+    return {"url": url, "bearer_token_env_var": "MAC_MCP_TOKEN",
+            "tool_timeout_sec": timeout_seconds,
+            "tools": {name: {"approval_mode": "approve"}
+                      for name in ("list_agents", "delegate_tasks")}}
+
+
 def _isolated_project_process_env(source: Mapping[str, str]) -> dict[str, str]:
     """Keep service credentials/network config but drop its Python runtime.
 
@@ -158,6 +183,7 @@ class DynamicTool:
     input_schema: JsonObject
     handler: ToolHandler
     defer_loading: bool = False
+    mcp_only: bool = False
 
     def codex_spec(self) -> JsonObject:
         return {
@@ -179,12 +205,33 @@ class AgentEvent:
     payload: JsonObject = field(default_factory=dict)
 
 
+async def finish_cleanup(awaitable) -> None:
+    """Drain owned work before propagating a cancellation of its caller."""
+    cleanup = asyncio.ensure_future(awaitable)
+    cancelled = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    cleanup.result()
+    if cancelled is not None:
+        raise cancelled
+
+
 @dataclass(frozen=True)
 class ToolContext:
     thread_id: str
     turn_id: str
     call_id: str
     tool_name: str
+    # Background work belongs to the active caller, not the short MCP request.
+    background_tasks: set[asyncio.Task] | None = field(default=None, compare=False, repr=False)
+
+    def track(self, task: asyncio.Task) -> None:
+        if self.background_tasks is not None:
+            self.background_tasks.add(task)
+            task.add_done_callback(self.background_tasks.discard)
 
 
 @dataclass(frozen=True)
@@ -446,6 +493,8 @@ class ProjectLeadRuntimeContext:
     # Optional per-project override for the provider's default model. Fixed
     # at native thread creation; changing it starts a new thread.
     lead_model: str | None = None
+    # May be changed when resuming the same native conversation.
+    multi_agent_mode: str | None = None
 
 
 class ProjectLeadRuntime(ABC):
@@ -523,6 +572,18 @@ ProjectLeadRuntimeBuilder = Callable[
 ]
 
 
+@dataclass(frozen=True)
+class LeadCapabilities:
+    """Only claim optional protocol features that the adapter implements."""
+
+    persistent_tools: bool = False
+    cumulative_usage: bool = False
+    native_children: bool = False
+
+
+_BASIC_CAPABILITIES = LeadCapabilities()
+
+
 class ProjectLeadRuntimeRegistry:
     """Explicit composition point for Project Lead provider implementations."""
 
@@ -531,16 +592,35 @@ class ProjectLeadRuntimeRegistry:
         builders: Mapping[str, ProjectLeadRuntimeBuilder] | None = None,
     ) -> None:
         self._builders: dict[str, ProjectLeadRuntimeBuilder] = {}
+        self._mcp_leads: set[str] = set()
+        self._names: dict[str, str] = {}
+        self._capabilities: dict[str, LeadCapabilities] = {}
         for provider, builder in (builders or {}).items():
             self.register(provider, builder)
 
-    def register(self, provider: str, builder: ProjectLeadRuntimeBuilder) -> None:
+    def register(
+        self, provider: str, builder: ProjectLeadRuntimeBuilder, *, mcp: bool = True,
+        display_name: str | None = None, capabilities: LeadCapabilities = _BASIC_CAPABILITIES,
+    ) -> None:
         provider_id = provider.strip()
         if not provider_id:
             raise ValueError("Project Lead provider id cannot be empty")
         if provider_id in self._builders:
             raise ValueError(f"Project Lead provider already registered: {provider_id}")
         self._builders[provider_id] = builder
+        self._names[provider_id] = display_name or provider_id
+        self._capabilities[provider_id] = capabilities
+        if mcp:
+            self._mcp_leads.add(provider_id)
+
+    def supports_mcp(self, provider: str) -> bool:
+        return provider in self._mcp_leads
+
+    def display_name(self, provider: str) -> str:
+        return self._names.get(provider, provider)
+
+    def capabilities(self, provider: str) -> LeadCapabilities:
+        return self._capabilities.get(provider, _BASIC_CAPABILITIES)
 
     def create(
         self, provider: str, context: ProjectLeadRuntimeContext
@@ -647,6 +727,8 @@ class CodexAppServerThread(ProjectLeadRuntime):
         self._turn_event_generation = 0
         self._turn_terminal_event = asyncio.Event()
         self._turn_terminal_event.set()
+        self._mcp = None
+        self._requests = 0
         self._process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -707,28 +789,46 @@ class CodexAppServerThread(ProjectLeadRuntime):
         # A turn uses the app-server's configured provider as well as the
         # thread's provider. Keep both derived from the same config so a
         # custom-provider thread cannot fall back to the process default.
-        config_args = [
-            arg
-            for key, value in self.thread_config.items()
-            for arg in ("-c", f"{key}={_codex_config_toml_value(value)}")
-        ]
-        self._process = await asyncio.create_subprocess_exec(
-            self.codex_bin,
-            *config_args,
-            "app-server",
-            "--stdio",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(self.cwd),
-            env=process_env,
-            start_new_session=True,
-            # JSON-RPC is newline-delimited, but a restored Codex thread can
-            # legitimately return one response larger than asyncio's 64 KiB
-            # default StreamReader limit. Keep a bounded ceiling so long-lived
-            # projects resume without LimitOverrunError.
-            limit=_APP_SERVER_STREAM_LIMIT,
-        )
+        config = dict(self.thread_config)
+        try:
+            if any(tool.mcp_only for tool in self.tools.values()):
+                # MCP is negotiated on both start and resume. Old threads keep
+                # their original dynamicTools and native conversation identity.
+                from mac_system.agents.local_mcp import MacMCP
+
+                self._mcp = MacMCP(self, extensions_only=True)
+                endpoint = await self._mcp.start()
+                process_env["MAC_MCP_TOKEN"] = self._mcp.token
+                config["mcp_servers.mac"] = _codex_delegation_config(endpoint["url"], 86430)
+                key = "shell_environment_policy.exclude"
+                config[key] = [*config.get(key, []), "MAC_MCP_TOKEN"]
+            config_args = [
+                arg
+                for key, value in config.items()
+                for arg in ("-c", f"{key}={_codex_config_toml_value(value)}")
+            ]
+            self._process = await asyncio.create_subprocess_exec(
+                self.codex_bin,
+                *config_args,
+                "app-server",
+                "--stdio",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(self.cwd),
+                env=process_env,
+                start_new_session=True,
+                # JSON-RPC is newline-delimited, but a restored Codex thread can
+                # legitimately return one response larger than asyncio's 64 KiB
+                # default StreamReader limit. Keep a bounded ceiling so long-lived
+                # projects resume without LimitOverrunError.
+                limit=_APP_SERVER_STREAM_LIMIT,
+            )
+        except (Exception, asyncio.CancelledError):
+            if self._mcp is not None:
+                await self._mcp.close()
+                self._mcp = None
+            raise
         self._reader_task = asyncio.create_task(
             self._read_messages(), name="mac-codex-root-reader"
         )
@@ -802,6 +902,9 @@ class CodexAppServerThread(ProjectLeadRuntime):
         if process is not None:
             await stop_process_tree(process, isolated_group=True)
         self._process = None
+        if self._mcp is not None:
+            await self._mcp.close()
+            self._mcp = None
         if self._reader_task is not None:
             self._reader_task.cancel()
             await asyncio.gather(self._reader_task, return_exceptions=True)
@@ -825,7 +928,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
             "cwd": str(self.cwd),
             "sandbox": self.sandbox,
             "approvalPolicy": self.approval_policy,
-            "dynamicTools": [tool.codex_spec() for tool in self.tools.values()],
+            "dynamicTools": [tool.codex_spec() for tool in self.tools.values() if not tool.mcp_only],
             "ephemeral": self.ephemeral,
         }
         if session_start_source is not None:
@@ -1231,7 +1334,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
                     # legitimate silence. A stalled model stream must cross
                     # Codex's terminal boundary before an empty-input retry:
                     # replaying the original request could repeat tool effects.
-                    if running_tools or any(not task.done() for task in request_tasks):
+                    if self._requests or running_tools or any(not task.done() for task in request_tasks):
                         continue
                     if reconnect_started is not None:
                         continue
@@ -1393,6 +1496,8 @@ class CodexAppServerThread(ProjectLeadRuntime):
                         events=tuple(events),
                     )
         finally:
+            if self._mcp is not None:
+                await self._mcp.cancel_and_wait()
             if self._native_proxy_recovery_task is not None:
                 self._native_proxy_recovery_task.cancel()
                 await asyncio.gather(self._native_proxy_recovery_task, return_exceptions=True)
@@ -1433,6 +1538,16 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 request_id,
                 method,
             )
+
+    async def notify_completion(self, thread_id: str, turn_id: str, text: str) -> None:
+        # A completion belongs to exactly one turn. Never follow a replacement
+        # turn as ordinary human steer can do.
+        if (thread_id, turn_id) != (self.thread_id, self.active_turn_id):
+            return
+        await self._request("turn/steer", {
+            "threadId": thread_id, "expectedTurnId": turn_id,
+            "input": [{"type": "text", "text": text, "textElements": []}],
+        })
 
     async def steer(self, turn_id: str | None, text: str) -> None:
         if self.thread_id is None:
@@ -1549,12 +1664,14 @@ class CodexAppServerThread(ProjectLeadRuntime):
             completed_turn_id = _event_turn_id(method, params)
             if not self.active_turn_id or completed_turn_id == self.active_turn_id:
                 self.active_turn_id = None
+                if self._mcp is not None:
+                    self._mcp.cancel_pending()
                 self._turn_terminal_event.set()
 
     async def _execute_tool_request(self, request_id: Any, params: JsonObject) -> None:
         name = params.get("tool")
         tool = self.tools.get(name) if isinstance(name, str) else None
-        if tool is None:
+        if tool is None or tool.mcp_only:
             await self._respond_tool(request_id, f"Unknown MAC tool: {name}", success=False)
             return
         arguments = params.get("arguments")

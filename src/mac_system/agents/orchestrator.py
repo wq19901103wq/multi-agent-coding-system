@@ -191,6 +191,11 @@ class AgentOrchestrator:
 
         return await self._engine().set_lead_provider(project_id, provider)
 
+    async def root_multi_agent_mode(
+        self, project_id: str, action: str = "status"
+    ) -> tuple[str, bool]:
+        return await self._engine().multi_agent_mode(project_id, action)
+
     async def tick(self, project_id: str) -> None:
         await self.run_root_agent(project_id)
 
@@ -249,3 +254,6 @@ class AgentOrchestrator:
 
     async def reset_root_runtime(self, project_id: str) -> None:
         await self._engine().reset_project_runtime(project_id)
+
+    async def emergency_native(self, project_id: str) -> None:
+        await self._engine().emergency_native(project_id)

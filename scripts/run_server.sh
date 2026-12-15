@@ -18,5 +18,10 @@ set +a
 export PATH="$HOME/.local/node/bin:$HOME/.local/bin:$PATH"
 export PYTHONUNBUFFERED=1
 
+# Resolve optional tools relative to the service root even with isolated Python sources.
+if [[ -z "${DSH_BIN:-}" && -x "$PROJECT_ROOT/.mac/dsh-runtime/node_modules/.bin/dsh" ]]; then
+    export DSH_BIN="$PROJECT_ROOT/.mac/dsh-runtime/node_modules/.bin/dsh"
+fi
+
 exec "$VENV_DIR/bin/uvicorn" mac_system.api.main:app \
     --host "${MCS_HOST:-127.0.0.1}" --port "${MCS_PORT:-18080}" --log-config logging.yaml

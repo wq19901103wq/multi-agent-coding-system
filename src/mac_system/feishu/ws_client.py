@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from mac_system.feishu.handlers import (
     FeishuHandlerContext,
     _deliver_to_root,
+    _is_emergency_request,
     handle_card_action,
     handle_text_message,
 )
@@ -113,6 +114,7 @@ def _run_account_process(
                     str(job["trigger"]),
                     visible_request=str(job["visible_request"]),
                     request_origin="system_recovery",
+                    recovery_thread_id=str(job["thread_id"]),
                     parent_decision_id=(
                         str(job["parent_decision_id"])
                         if job.get("parent_decision_id")
@@ -680,6 +682,7 @@ class FeishuWebSocketClient:
         normalized_text = _strip_mention_placeholders(msg.text or "")
         is_priority_cancel = (
             normalized_text in {"/cancel", "/stop", "/x", "/reset"}
+            or _is_emergency_request(normalized_text)
             or normalized_text.startswith("/cancel ")
             or normalized_text.startswith("/stop ")
             or normalized_text.startswith("/x ")

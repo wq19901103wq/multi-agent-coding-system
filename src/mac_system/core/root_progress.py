@@ -33,8 +33,15 @@ _VISIBLE_COLLABORATORS = 4
 _AGENT_STATUS_LABELS = {
     "running": "运行中",
     "completed": "已完成",
+    "conflict": "成果未采纳",
+    "undelivered": "未交付改动",
+    "unconfirmed": "应用待核对",
+    "applied_changed": "应用后待核对",
     "failed": "失败",
     "interrupted": "已中断",
+    "timeout": "超时",
+    "retrying": "重试中",
+    "recovered": "重试成功",
 }
 
 
@@ -66,11 +73,23 @@ class _AgentExecution:
     model: str | None = None
     activity: str | None = None
     public_update: str | None = None
+    retry_of: str | None = None
+    resume_note: str | None = None
+    timed_out: bool = False
     native_turn_id: str | None = None
     detail: str | None = None
     selection_reason: str | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
     updated_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
+
+    @property
+    def display_status(self) -> str:
+        # Keep each attempt and its cost. Recompute after every patch check.
+        if self.status == "failed" and self.timed_out:
+            return "timeout"
+        if self.retry_of:
+            return {"running": "retrying", "completed": "recovered"}.get(self.status, self.status)
+        return self.status
 
 
 @dataclass
@@ -103,6 +122,7 @@ class _ProgressState:
     projection_id: str = field(default_factory=lambda: generate_id("progress"))
     projection_segment: int = 0
     projection_suspended: bool = False
+    restarting: bool = False
     suspended_started_monotonic: float | None = None
     suspended_seconds: float = 0.0
     delivery_failures: int = 0
@@ -164,12 +184,12 @@ def _progress_usage_lines(state: _ProgressState) -> list[str]:
     child_rows = [row for row in child_rows if row.get("totalTokens", 0) > 0]
     if child_rows:
         child_usage = _sum_usage(child_rows)
-        child_line = token_usage_summary("Codex 子 Agent", child_usage)
+        child_line = token_usage_summary(f"{state.root_provider_name} 子 Agent", child_usage)
         if child_line:
             lines.append(child_line)
             known.append(child_usage)
     elif state.native_child_models:
-        lines.append("Token · Codex 子 Agent：后端未报告")
+        lines.append(f"Token · {state.root_provider_name} 子 Agent：后端未报告")
         unknown += 1
 
     external_by_executor: dict[str, list[dict[str, int]]] = {}
@@ -207,8 +227,9 @@ def _execution_participants(state: _ProgressState) -> list[str]:
             participants.append(executor)
     if state.root_provider_name not in participants:
         participants.append(state.root_provider_name)
-    if state.native_child_models and "Codex 子 Agent" not in participants:
-        participants.append("Codex 子 Agent")
+    children = f"{state.root_provider_name} 子 Agent"
+    if state.native_child_models and children not in participants:
+        participants.append(children)
     for executor, _usage in state.external_usage.values():
         if executor not in participants:
             participants.append(executor)
@@ -217,6 +238,8 @@ def _execution_participants(state: _ProgressState) -> list[str]:
 
 def _normalize_agent_status(value: str | None) -> str:
     status = str(value or "running")
+    if status in {"conflict", "unconfirmed", "applied_changed", "undelivered"}:
+        return status
     if status in {"completed", "shutdown"}:
         return "completed"
     if status in {"errored", "failed", "notFound"}:
@@ -290,9 +313,10 @@ def _agent_status_overview(state: _ProgressState, *, ended: bool = False) -> str
         return f"子 Agent：{state.child_summary}" if state.child_summary else None
     counts = {"running": 0, "completed": 0, "failed": 0, "interrupted": 0}
     for execution in state.agent_executions.values():
-        counts[execution.status] = counts.get(execution.status, 0) + 1
+        status = execution.display_status
+        counts[status] = counts.get(status, 0) + 1
     parts = [f"{len(state.agent_executions)} 个 Agent"]
-    labels = _AGENT_STATUS_LABELS | {"running": "待回报"} if ended else _AGENT_STATUS_LABELS
+    labels = _AGENT_STATUS_LABELS | {"running": "待回报", "retrying": "重试待回报"} if ended else _AGENT_STATUS_LABELS
     parts.extend(
         f"{count} {labels[status]}"
         for status, count in counts.items()
@@ -310,19 +334,27 @@ def _collaboration_summary(state: _ProgressState, *, final: bool = False) -> str
     overview = _agent_status_overview(state, ended=ended)
     lines = [f"**{title}**", overview or ""]
     executions = list(state.agent_executions.values())
-    for execution in executions[:_VISIBLE_COLLABORATORS]:
-        status = _AGENT_STATUS_LABELS[execution.status]
+    # Keep timeouts, follow-up attempts and rejected patches visible together.
+    visible = [row for index, row in enumerate(executions)
+               if index < _VISIBLE_COLLABORATORS or row.status in {"conflict", "unconfirmed", "applied_changed", "undelivered"}
+               or row.timed_out or row.retry_of or row.resume_note]
+    for execution in visible:
+        status = _AGENT_STATUS_LABELS[execution.display_status]
         if execution.kind == "native" and execution.status == "completed":
             status = "已返回"
         elif execution.status == "running" and ended:
             status = "尚无完成回报"
         row = f"- {execution.display} · {status}"
+        if execution.retry_of:
+            row += f" · 原任务 {execution.retry_of}"
         activity = execution.public_update or (None if final else execution.activity)
         if activity:
             row += f" · {_progress_text(activity, 120)}"
+        if execution.resume_note:
+            row += f" · {execution.resume_note}"
         lines.append(row)
-    if len(executions) > _VISIBLE_COLLABORATORS:
-        lines.append(f"另有 {len(executions) - _VISIBLE_COLLABORATORS} 个 Agent 参与")
+    if len(executions) > len(visible):
+        lines.append(f"另有 {len(executions) - len(visible)} 个 Agent 参与")
     return "\n".join(lines)
 
 
@@ -365,6 +397,10 @@ def _agent_detail_lines(state: _ProgressState) -> list[str]:
     icons = {
         "running": "…",
         "completed": "✓",
+        "conflict": "!",
+        "undelivered": "!",
+        "unconfirmed": "?",
+        "applied_changed": "?",
         "failed": "!",
         "interrupted": "■",
     }
@@ -386,7 +422,7 @@ def _agent_detail_lines(state: _ProgressState) -> list[str]:
         model = execution.model or "后端未报告"
         line = (
             f"{icons.get(execution.status, '·')} {execution.display} · {model} · "
-            f"{_AGENT_STATUS_LABELS.get(execution.status, execution.status)}"
+            f"{_AGENT_STATUS_LABELS.get(execution.display_status, execution.status)}"
         )
         if execution.activity:
             line += f"\n{execution.activity}"
@@ -524,10 +560,11 @@ def _progress_card_body(
     state: _ProgressState,
     *,
     now_monotonic: float | None = None,
+    now_at: datetime | None = None,
 ) -> str:
     """Return a text fallback for the structured progress-card view."""
 
-    view = _progress_card_view(state, now_monotonic=now_monotonic)
+    view = _progress_card_view(state, now_monotonic=now_monotonic, now_at=now_at)
     sections = [view.current] if view.current else []
     if view.hidden_steps:
         sections.append("**执行步骤 ···**：\n" + "\n".join(view.hidden_steps))
@@ -579,6 +616,7 @@ def _progress_card_view(
     state: _ProgressState,
     *,
     now_monotonic: float | None = None,
+    now_at: datetime | None = None,
 ) -> _ProgressCardView:
     """Project observed execution into a content-first mobile card."""
 
@@ -591,6 +629,14 @@ def _progress_card_view(
     )
     since_event = max(0, int(current - state.last_event_monotonic))
     current_lines: list[str] = []
+    refreshed_at = now_at if now_at is not None else datetime.now().astimezone()
+    activity_at = state.last_event_at.astimezone(refreshed_at.tzinfo)
+    activity_line = f"最近执行活动 {activity_at:%H:%M:%S}"
+    if state.status == "running":
+        current_lines.append(
+            f"**卡片更新 {refreshed_at:%H:%M:%S}** · {activity_line}"
+            f"（{_duration_label(since_event)}前）"
+        )
     retry = state.continuation_retry
     if retry is not None:
         current_lines.append(_continuation_retry_summary(retry))
@@ -604,13 +650,13 @@ def _progress_card_view(
             current_lines.append(
                 f"本轮已安排额外退避 {float(retry.get('scheduledWaitSeconds', 0)):.0f} 秒"
                 f" / 预算 {float(retry.get('waitBudgetSeconds', 0)):.0f} 秒；"
-                "不包含 Codex 原生重试、模型生成和工具执行时间。"
+                f"不包含 {state.root_provider_name} 原生重试、模型生成和工具执行时间。"
             )
     if state.status == "running" and since_event >= 30 and not (
         retry is not None and retry.get("phase") == "waiting"
     ):
         current_lines.append(
-            f"暂未收到新的 {state.root_provider_name} 事件；本轮仍在运行，通常表示正在等待模型或工具返回。"
+            "暂未收到新的执行事件，当前任务进度待确认。"
         )
     collaboration = _collaboration_summary(state)
     if collaboration:
@@ -676,14 +722,9 @@ def _progress_card_view(
     executor = state.executor.removesuffix(" Root")
     execution_label = "当前执行" if state.status == "running" else "执行"
     duration_label = "已用" if state.status == "running" else "用时"
-    footer = [
-        f"{execution_label}：{executor} · {duration_label} {elapsed}",
-        (
-            "最近活动："
-            f"{state.last_event_at.astimezone().strftime('%H:%M:%S')}"
-            f"（{since_event} 秒前）"
-        )
-    ]
+    footer = [f"{execution_label}：{executor} · {duration_label} {elapsed}"]
+    if state.status != "running":
+        footer.append(activity_line)
     details = [("Agent 与用量详情", _agent_detail_lines(state), False)]
     return _ProgressCardView(
         current="\n\n".join(current_lines),

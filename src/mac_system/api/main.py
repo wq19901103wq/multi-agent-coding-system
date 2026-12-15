@@ -20,7 +20,9 @@ from mac_system.config import get_agent_config
 from mac_system.core.notification_service import (
     deliver_card,
     pending_maintenance_audits,
+    pending_root_report_reconciliation,
     reconcile_maintenance_audit,
+    reconcile_retried_root_report,
     retry_notification,
 )
 from mac_system.core.wechat_notifications import retry_wechat_reminder
@@ -461,21 +463,25 @@ async def _drain_notification_outbox(
                         continue
                     try:
                         message_id = await retry_notification(service, bridge, notification)
-                        from mac_system.core.notification_service import (
-                            reconcile_retried_root_report,
-                        )
-
-                        reconcile_retried_root_report(
-                            service,
-                            notification,
-                            message_id=message_id,
-                        )
+                        if not notification.payload.get("root_result_page"):
+                            reconcile_retried_root_report(
+                                service, notification, message_id=message_id,
+                            )
                     except Exception:
+                        session.rollback()
                         logger.warning(
                             "Notification retry failed id=%s",
                             notification.id,
                             exc_info=True,
                         )
+                for notice in pending_root_report_reconciliation(service):
+                    try:
+                        reconcile_retried_root_report(
+                            service, notice, message_id=notice.provider_message_id,
+                        )
+                    except Exception:
+                        session.rollback()
+                        logger.warning("Root report reconciliation failed", exc_info=True)
                 for notice in pending_maintenance_audits(service):
                     notice_id = notice.id
                     try:
@@ -651,29 +657,32 @@ async def _drain_disconnected_recovery() -> None:
             with session_scope() as session:
                 orchestrator = _build_orchestrator(session)
                 candidates = list_disconnected_candidates(session, config)
+                scheduled = []
                 for project, row in candidates:
-                    stamp_recovery_attempt(project)
+                    scanned_at = project.updated_at
                     trigger = build_disconnected_recovery_trigger(
                         project, row, session
                     )
+                    if not stamp_recovery_attempt(session, project, scanned_at):
+                        continue
                     orchestrator.schedule_root_agent(
                         project.id,
                         trigger,
                         visible_request="[自动恢复] 上次执行中断，正在自动续接",
                         request_origin="system_recovery",
                     )
-                    session.add(project)
-                if candidates:
+                    scheduled.append(project.id)
+                if scheduled:
                     session.commit()
                     logger.warning(
                         "Disconnected recovery scheduled project(s)=%s",
-                        ", ".join(p.id for p, _ in candidates),
+                        ", ".join(scheduled),
                     )
         except Exception:
             logger.warning("Disconnected-recovery scan failed", exc_info=True)
 
 
-async def _send_shutdown_forecast_cards() -> int:
+async def _send_shutdown_forecast_cards(skip_projects: set[str]) -> int:
     """Send one small forecast card per active project before service exit.
 
     Routine restarts (``kill -TERM`` / stop scripts) go through this graceful
@@ -704,6 +713,8 @@ async def _send_shutdown_forecast_cards() -> int:
             ).all()
             hour_key = datetime.utcnow().strftime("%Y%m%d%H")
             for row in active_rows:
+                if row.project_id in skip_projects:
+                    continue
                 project = service.get_project(row.project_id)
                 if project is None or not project.feishu_chat_id:
                     continue
@@ -744,6 +755,7 @@ async def _send_shutdown_forecast_cards() -> int:
 async def lifespan(app: FastAPI):
     from mac_system.core.root_agent import (
         close_root_threads,
+        pause_root_progress_for_restart,
         build_restart_recovery_trigger,
         latest_project_human_context,
         register_root_service_loop,
@@ -839,7 +851,7 @@ async def lifespan(app: FastAPI):
     logger.info("Using Codex executable: %s", settings.codex_bin)
     recovery_dispatches: dict[str, dict[str, Any]] = {}
     for project_id, (
-        _thread_id,
+        thread_id,
         user_request,
         _request_origin,
         parent_decision_id,
@@ -854,6 +866,7 @@ async def lifespan(app: FastAPI):
             )
         recovery_dispatches[project_id] = {
             "project_id": project_id,
+            "thread_id": thread_id,
             "bot_account_id": project.bot_account_id,
             "trigger": build_restart_recovery_trigger(
                 user_request,
@@ -938,6 +951,7 @@ async def lifespan(app: FastAPI):
                 str(job["trigger"]),
                 visible_request=str(job["visible_request"]),
                 request_origin="system_recovery",
+                recovery_thread_id=str(job["thread_id"]),
                 parent_decision_id=(
                     str(job["parent_decision_id"])
                     if job.get("parent_decision_id")
@@ -972,7 +986,8 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         try:
-            forecast_sent = await _send_shutdown_forecast_cards()
+            unconfirmed = await pause_root_progress_for_restart()
+            forecast_sent = await _send_shutdown_forecast_cards(unconfirmed)
             if forecast_sent:
                 logger.warning(
                     "Sent %s shutdown forecast card(s) before service exit",

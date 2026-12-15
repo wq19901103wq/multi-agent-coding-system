@@ -17,6 +17,7 @@ from typing import Any, Callable
 import psutil
 from jsonschema import RefResolver
 from jsonschema.validators import validator_for
+from mac_system.agents import verification_shell
 from mac_system.utils.redaction import redact_secrets, redact_text
 
 logger = logging.getLogger(__name__)
@@ -271,6 +272,21 @@ class AgentRuntime(ABC):
     # Production runtimes execute filesystem tools in the task worktree. Test
     # doubles may intentionally return only structured outputs.
     materializes_worktree_changes: bool = True
+    # An executor must explicitly support the requested isolation level.
+    delegation_access: frozenset[str] = frozenset()
+    # Local tools in the delegated process, independent of MAC's scoped write_file.
+    delegation_tools: tuple[str, ...] = ()
+    verification_via_mcp = False
+
+    def uses_verification_shell(self, provider: str) -> bool:
+        return self.verification_via_mcp
+
+    def delegation_tools_for(self, provider: str) -> tuple[str, ...]:
+        return self.delegation_tools
+
+    def delegation_catalog(self) -> dict[str, frozenset[str]]:
+        return {name: self.delegation_access for name in self.available_providers()
+                if self.delegation_access}
 
     @abstractmethod
     async def execute(
@@ -290,6 +306,7 @@ class AgentRuntime(ABC):
         runtime_env: dict[str, str] | None = None,
         max_tool_calls: int | None = None,
         preferred_provider: str | None = None,
+        *, mcp_endpoint: dict | None = None,
     ) -> AgentRuntimeResult:
         ...
 
@@ -322,6 +339,10 @@ class ClaudeCodeRuntime(AgentRuntime):
     runtime observes tool events for progress reporting but never executes a
     tool_use or writes a synthetic tool_result back to the CLI.
     """
+
+    delegation_access = frozenset({"read_only", "workspace_write"})
+    verification_via_mcp = verification_shell.AVAILABLE
+    delegation_tools = ("read_files", "shell") if verification_via_mcp else ("read_files",)
 
     def __init__(
         self,
@@ -481,6 +502,7 @@ class ClaudeCodeRuntime(AgentRuntime):
         runtime_env: dict[str, str] | None = None,
         max_tool_calls: int | None = None,
         preferred_provider: str | None = None,
+        *, mcp_endpoint: dict | None = None,
     ) -> AgentRuntimeResult:
         # Write system prompt to temp file
         with tempfile.NamedTemporaryFile(
@@ -503,6 +525,7 @@ class ClaudeCodeRuntime(AgentRuntime):
                 progress_callback=progress_callback,
                 runtime_env=runtime_env,
                 max_tool_calls=max_tool_calls,
+                mcp_endpoint=mcp_endpoint,
             )
         finally:
             try:
@@ -525,10 +548,16 @@ class ClaudeCodeRuntime(AgentRuntime):
         runtime_env: dict[str, str] | None = None,
         max_tool_calls: int | None = None,
         preferred_provider: str | None = None,
+        *, mcp_endpoint: dict | None = None,
     ) -> AgentRuntimeResult:
+        # Claude's native Edit/Write accept absolute paths. A delegated writer
+        # edits through the worker's private, path-scoped MCP endpoint only.
+        writer = bool(mcp_endpoint and set(allowed_tools) == {"Read", "Edit", "Write", "Bash"})
+        if mcp_endpoint and not writer and set(allowed_tools) != {"Read"}:
+            raise ValueError("Unsupported Claude delegation permissions")
         cmd = self._build_command(
             system_prompt_file=system_prompt_file,
-            allowed_tools=allowed_tools,
+            allowed_tools=["Read"] if mcp_endpoint else allowed_tools,
             readonly_dirs=readonly_dirs,
         )
 
@@ -536,12 +565,26 @@ class ClaudeCodeRuntime(AgentRuntime):
             # A read-only turn cannot have materialized artifacts. Recursively
             # scanning a large repository here made a correctly terminated
             # Coordinator spend minutes in cleanup after hitting its budget.
-            if set(allowed_tools).issubset({"Read"}):
+            if mcp_endpoint or set(allowed_tools).issubset({"Read"}):
                 return []
             return self._scan_output_files(worktree)
 
         process_env = self._env()
         process_env.update(runtime_env or {})
+        if mcp_endpoint:
+            cmd.remove("--dangerously-skip-permissions")
+            process_env["MAC_MCP_TOKEN"] = mcp_endpoint["headers"][0]["value"].removeprefix("Bearer ")
+            config = {"mcpServers": {"mac": {
+                "type": "http", "url": mcp_endpoint["url"],
+                "headers": {"Authorization": "Bearer ${MAC_MCP_TOKEN}"},
+            }}}
+            cmd[cmd.index("--allowedTools") + 1] += ",mcp__mac__list_agents,mcp__mac__delegate_tasks"
+            if mcp_endpoint.get("verify_shell"):
+                cmd[cmd.index("--allowedTools") + 1] += ",mcp__mac__verify_shell"
+            if writer:
+                cmd[cmd.index("--allowedTools") + 1] += ",mcp__mac__write_file"
+            cmd.extend(["--mcp-config", json.dumps(config), "--strict-mcp-config",
+                        "--permission-mode", "dontAsk"])
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,
@@ -1208,6 +1251,12 @@ class _JsonLineCliRuntime(AgentRuntime):
         """Return final text, tool calls, cost info and provider error."""
         ...
 
+    def _process_env(self, runtime_env: dict[str, str] | None) -> dict[str, str]:
+        return {**os.environ, **(runtime_env or {})}
+
+    def _configure_mcp(self, cmd: list[str], env: dict[str, str], endpoint: dict) -> None:
+        raise ValueError("This runtime has no MCP transport")
+
     async def execute(
         self,
         agent_type: str,
@@ -1225,6 +1274,7 @@ class _JsonLineCliRuntime(AgentRuntime):
         runtime_env: dict[str, str] | None = None,
         max_tool_calls: int | None = None,
         preferred_provider: str | None = None,
+        *, mcp_endpoint: dict | None = None,
     ) -> AgentRuntimeResult:
         prompt = task_prompt
         if system_prompt:
@@ -1247,8 +1297,9 @@ class _JsonLineCliRuntime(AgentRuntime):
                 return []
             return self._scan_output_files(worktree)
 
-        env = os.environ.copy()
-        env.update(runtime_env or {})
+        env = self._process_env(runtime_env)
+        if mcp_endpoint:
+            self._configure_mcp(cmd, env, mcp_endpoint)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -1352,7 +1403,9 @@ class _JsonLineCliRuntime(AgentRuntime):
                     pass
                 stderr_task.cancel()
                 return AgentRuntimeResult(
-                    False, None, [], f"{self.provider_name} timed out", None
+                    False, None, [], f"{self.provider_name} timed out", None,
+                    failure={"provider": self.provider_name, "message": "Task timed out"}
+                    if mcp_endpoint else None,
                 )
             stderr = await stderr_task
             if subprocess_budget_exceeded:
@@ -1394,6 +1447,8 @@ class _JsonLineCliRuntime(AgentRuntime):
                     logs + f"\n{self.provider_name} error: {error}",
                     cost_info,
                     tool_calls,
+                    failure={"provider": self.provider_name, "message": redact_text(str(error))[:1000]}
+                    if mcp_endpoint else None,
                 )
             if output_schema is None:
                 return AgentRuntimeResult(
@@ -1449,6 +1504,7 @@ class _JsonLineCliRuntime(AgentRuntime):
                         _ACTIVE_PROCESSES.pop(task_id, None)
             if proc.returncode is None:
                 self._terminate(proc)
+                await asyncio.wait_for(proc.wait(), timeout=5)
 
     def cancel(self, task_id: str) -> None:
         proc = self._processes.pop(task_id, None)
@@ -1564,6 +1620,27 @@ class KimiCodeRuntime(_JsonLineCliRuntime):
 
 class CodexRuntime(_JsonLineCliRuntime):
     provider_name = "codex"
+    delegation_access = frozenset({"read_only", "workspace_write"})
+    delegation_tools = ("read_files", "shell")
+
+    def _configure_mcp(self, cmd: list[str], env: dict[str, str], endpoint: dict) -> None:
+        from mac_system.agents.root_runtime import (
+            _codex_config_toml_value, _codex_delegation_config, _codex_mcp_only,
+        )
+
+        env["MAC_MCP_TOKEN"] = endpoint["headers"][0]["value"].removeprefix("Bearer ")
+        config = _codex_delegation_config(endpoint["url"], endpoint["timeout_seconds"])
+        if endpoint.get("verify_shell"):
+            config["tools"]["verify_shell"] = {"approval_mode": "approve"}
+        # Non-interactive exec cannot answer an approval prompt. The per-worker
+        # endpoint enforces the declared file list in its own private snapshot.
+        if endpoint.get("write_file") and "-s" in cmd and cmd[cmd.index("-s") + 1] == "workspace-write":
+            config["tools"]["write_file"] = {"approval_mode": "approve"}
+        cmd[2:2] = ["-c", "mcp_servers.mac=" + _codex_config_toml_value(config),
+                    "-c", "features.multi_agent_v2=" + _codex_config_toml_value(_codex_mcp_only()),
+                    "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                    "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                    "-c", 'shell_environment_policy.exclude=["MAC_MCP_TOKEN"]']
 
     def build_command(
         self, prompt: str, worktree: Path, allowed_tools: list[str]
@@ -1604,10 +1681,6 @@ class CodexRuntime(_JsonLineCliRuntime):
             "-c", "model_providers.mac_openai_https.requires_openai_auth=true",
             "-c", "model_providers.mac_openai_https.supports_websockets=false",
             "-c", "model_providers.mac_openai_https.stream_max_retries=10",
-            # Codex 0.144 ships an unsigned code-mode host on macOS. Disabling
-            # that host selects the stable shell tool and avoids a model-level
-            # environment_failure loop while preserving real tool execution.
-            "--disable", "code_mode_host",
             "--skip-git-repo-check",
             "-C", str(worktree),
             "--json",
@@ -1653,8 +1726,13 @@ class CodexRuntime(_JsonLineCliRuntime):
                         item.get("error") or item.get("message") or item
                     )
                 elif item_type in {"command_execution", "file_change", "mcp_tool_call"}:
+                    failed_write = item.get("status") == "failed" and (
+                        item_type == "file_change" or (item_type == "mcp_tool_call"
+                        and item.get("server") == "mac" and item.get("tool") == "write_file")
+                    )
                     tool_calls.append({
                         "name": item_type,
+                        **({"write_failed": True} if failed_write else {}),
                         "input": {
                             key: (
                                 len(item.get(key))
@@ -1886,6 +1964,16 @@ class RuntimeRouter(AgentRuntime):
     def available_providers(self) -> set[str]:
         return set(self.providers)
 
+    def delegation_catalog(self) -> dict[str, frozenset[str]]:
+        return {name: worker.delegation_access for name, worker in self.providers.items()
+                if worker.delegation_access}
+
+    def delegation_tools_for(self, provider: str) -> tuple[str, ...]:
+        return self.providers[provider].delegation_tools
+
+    def uses_verification_shell(self, provider: str) -> bool:
+        return getattr(self.providers[provider], "verification_via_mcp", False)
+
     def provider_profiles(self) -> dict[str, dict[str, Any]]:
         return {
             provider: dict(profile)
@@ -2020,6 +2108,15 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
     def _available(path: Path) -> bool:
         return path.is_file() or shutil.which(str(path)) is not None
 
+    if not _available(Path(settings.claude_bin)):
+        claude.delegation_access = frozenset()
+    if (runtime_cfg.get("dsh", {}).get("enabled", True)
+            and getattr(settings, "dsh_bin", None) and _available(Path(settings.dsh_bin))):
+        from mac_system.agents.dsh_worker import DshWorker
+
+        worker = DshWorker(settings)
+        if worker.api_key or worker.credentials.is_file():
+            providers["dsh"] = worker
     if runtime_cfg.get("kimi_code", {}).get("enabled", True) and _available(settings.kimi_bin):
         providers["kimi_code"] = KimiCodeRuntime(
             settings.kimi_bin, runtime_cfg.get("kimi_code", {}).get("model")
@@ -2054,6 +2151,10 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
         }
         for provider in providers
     }
+    if "dsh" in provider_profiles:
+        provider_profiles["dsh"]["description"] = (
+            "Text analysis only. Include the source material in the task. No workspace or shell."
+        )
     return RuntimeRouter(
         providers,
         assignments,

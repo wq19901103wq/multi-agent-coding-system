@@ -39,7 +39,7 @@ def test_selected_channel_reaches_native_runtime(root_context, provider, channel
     _, engine = root_context
     engine.settings = settings()
     context = ProjectLeadRuntimeContext(cwd=Path("/project"), tools=(), lead_model=f"{channel}-{size}")
-    runtime = getattr(engine, f"_create_{'claude' if provider == 'claude_code' else 'dsh'}_lead_runtime")(context)
+    runtime = engine.lead_runtime_registry.create(provider, context)
     expected_url = "https://api.deepseek.com/anthropic" if channel == "deepseek" else engine.settings.volcengine_base_url
     expected_key = "official-test-key" if channel == "deepseek" else "ark-test-key"
     assert (runtime.active_model if provider == "claude_code" else runtime.model) == f"deepseek-v4-{size}"

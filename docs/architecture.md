@@ -7,14 +7,14 @@
 
 ## 结论
 
-MAC 的执行内核是一个持久 Project Lead Thread，不再另设 Coordinator Agent，也不再用状态机
-预先规定需求、架构、编码、测试和返工阶段。Project Lead runtime 是稳定接口，当前注册并默认
-使用 Codex adapter；项目执行循环不直接依赖 Codex 的构造方式。
+每个项目绑定一个持久会话。MAC 通过 `ProjectLeadRuntime` 统一处理消息、续接、中断、
+交互、进度和用量。会话入口与接单方都可以按任务需要继续派工。统一派工模式复用一组
+MCP 工具和授权检查，原生模式保留客户端自己的协作方式。
 
-Root Agent 是普通的完整 coding agent：它可以直接读取、修改和运行当前项目，也可以按
-Codex 原生规则调用 `spawn_agent`、`send_message`、`followup_task`、`interrupt_agent`、
-`wait_agent` 和 `list_agents`。何时自己完成、何时委派、是否并行，都由同一 Root Thread
-根据当前任务动态决定。
+跨助手的改进先放到公共接口和事件处理层。客户端构造、模型配置、原生协议及特有参数
+收在 `agents/`，由 `lead_adapters.build_lead_registry` 组合。工具定义是否随会话持久化、
+用量是否为累计值、是否有可记录的原生子任务事件由适配器声明。接入一个助手不会扩大
+原有的故障接管范围，也不会让它收到其他助手的卡片答复。详见[接入清单](coding-agent-integration.md)。
 
 ```mermaid
 flowchart LR
@@ -23,8 +23,10 @@ flowchart LR
     R <--> X["MAC 外部 coding-agent 适配器\nClaude Code / Codex / Kimi / Pi"]
     R --> F["完整汇报卡\n始终先显示并保留"]
     F --> O
-    R <--> Q["Codex request_user_input"]
+    R <--> Q["原生提问和审批"]
     Q --> C0["原问题 / 审批卡\n始终先显示"]
+    Q -->|"项目启用自动审批"| A0["答复原生审批并发送回执"]
+    A0 --> Q
     C0 --> O["隔离 Project Owner\n人类权威 + 项目证据"]
     O -->|"低风险、可撤销、有依据"| C1["关闭旧交互"]
     C1 --> D["最新位置追加 AI 决策卡"]
@@ -174,9 +176,13 @@ outbox 投递；展示模块只接收已观察到的内存状态，不解释协�
 | External agent adapter | 把 Claude Code、Codex、Kimi、Pi 等后端包装成 Root Agent 可调用的额外执行工具 |
 | Runtime/hosting | 单一受管服务进程、服务地址、日志、计费与恢复 |
 
-Owner 有两个边界清晰的观察点：Root 通过原生协议提出问题或审批时先尝试代答；完整结果已经展示后，
+Owner 有两个边界清晰的观察点：Root 通过原生协议提出问题或项目使用普通模式提出审批时先尝试代答；完整结果已经展示后，
 审阅目标差距和是否继续推动。两者都使用独立临时 Thread，不进入 Root 的执行上下文。普通消息不先经过
 Owner；Root 只按需读取现有治理记录投影出的精简结果契约。
+
+项目的 `approval_config.mode` 为 `auto` 时，MAC 按原生选项答复命令、文件修改和额外权限审批，优先授权单次操作或当前轮次。
+原生选项无法提供单次授权时，优先答复「拒绝并继续」。审批结果和待投递的飞书回执一并保存，
+同一请求重放时复用已保存的答复。普通提问和 Owner 的方向选择继续使用原有交互。
 
 每次 Owner 判断实际看到的公开上下文，以及用户随后提交的明确选择，都会写入项目事件日志。选择记录保留问题、可见选项、最终答案、选择人和来源，便于后续分析用户的选择方向；它仍是带上下文的历史证据，不会自动变成硬规则。
 
@@ -205,7 +211,7 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
   关键词路由或在 adapter 内静默 fallback。provider 的原生事件与审批必须由 adapter 映射到 MAC 的
   公共事件和交互边界。
 - 用户明确固定项目执行助手时，可在项目 context 设置 `execution_provider`。该项目的
-  新 Lead 会话、独立 Owner 和外部 CLI 目录/调用均以这一 provider 为首选，且 Lead 仍禁用
+  新 Lead 会话、独立 Owner 和旧外部 CLI 目录/调用均以这一 provider 为首选，且 Lead 仍禁用
   自动跨 provider 故障接管；未设置的项目仍沿用现有配置。独立 Owner 是例外：它在本次只读
   审阅的通道故障时仍可按故障接管顺序换道并公开通知，但不会把固定项写回项目，也不改变
   Root/CLI 的 provider。已有会话必须先确认旧 runtime 及写入子进程停止，显式归档接管记录并
@@ -245,6 +251,11 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
 | Owner 代理 | codex / kimi_code | project_owner 独立 registry | 每轮独立临时 thread |
 | 外部 CLI 任务 provider | claude_code / kimi_code / codex / pi / zcode | `agent_config.json` runtimes | 每次调用独立进程，模型固定写在配置里 |
 | Codex 原生子 Agent 角色 | analyst / reviewer / delivery_acceptance / git | `codex_agent_roles` | 不是 provider，是 codex 原生 multi-agent 角色 |
+
+Claude Code 执行轮以当前会话的真人请求原生结果为依据。普通轮次收到原生结果后，
+如果输入已回显，且没有待处理请求、工具或后续活动，可以在短暂等候空闲通知后结束本轮。
+有追加输入、主动中断或后台活动时，继续等待原生空闲通知。只有回复正文时，仍需等候
+原生结果。超时日志会记录结果是否到达、最后的会话状态和待确认输入数。
 
 渠道（channel）只挂在 Claude Code 和 DSH 两个执行助手下，是计费账户而非执行者：
 
@@ -295,10 +306,16 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
 - 一个项目对应一个持久 Root thread id；每条项目消息进入或 steer 到该 thread。
 - 服务进程内复用同一个 app-server client 和已连接的 Root thread；turn 结束只释放本轮状态，
   不重复启动进程或回放历史。服务重启时才使用持久 thread id 恢复。
-- Codex 自己负责 rollout、历史截断、compaction 和 Child Agent `fork_turns`。MAC 在创建和
-  恢复 thread 时传入相同的 8 万 Token 自动压缩配置，用户原文直接进入原生 turn；宿主不在
-  turn 前另行启动或等待手动压缩，也不读取、重写或自行摘要对话历史。压缩 item 完成不等于
-  用户 turn 完成；成功、失败和中断都以原生 `turn/completed` 为准。
+- Codex 自己负责 rollout、历史截断、compaction 和 Child Agent `fork_turns`。在
+  `/multi proactive` 下，创建和恢复 thread 时均由 Codex 根据所选模型和原生配置确定
+  自动压缩门槛与计数范围。模型窗口和预留空间仍生效。较大的窗口可能降低压缩频率，
+  也可能增加单次输入量和等待时间。`/multi native` 切回原生派工和此前的 8 万 Token 门槛。
+- 服务准备发重启预告时停止排队旧进度快照，允许在途发送收尾。各执行线程并行确认暂停，
+  2 秒内未确认时只跳过对应项目的预告，仍按原流程处理续接。已持久保存续接的中断
+  由恢复进度接替，手动停止、真实完成和失败仍独立报告。无回执的旧卡不自动重发。
+- 用户原文直接进入原生 turn。宿主不在 turn 前另行启动或等待手动压缩，也不读取、重写或
+  自行摘要对话历史。压缩 item 完成不等于用户 turn 完成。成功、失败和中断都以原生
+  `turn/completed` 为准。
 - 一轮累计 Token 会在每次工具往返时重复计算并大量命中缓存，只用于用量展示；上下文大小
   展示使用 app-server 的 `tokenUsage.last.inputTokens`，不得拿累计输入误判会话长度或触发
   宿主维护。原生压缩用量计入本轮累计差值一次。
@@ -315,10 +332,9 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
 
 - Root Agent 是唯一智能对话身份，但不是一个特殊的 Coordinator 类型。
 - 系统能读取、推导或验证的信息由 Agent 自己取得。
-- 只有偏好、授权或系统无法取得的外部事实才询问用户。
-- `request_user_input` 始终先投影原问题/审批卡，再由隔离执行的 Project Owner 评估。只有依据
-  充分、风险低且可撤销的选择才能由 AI 代答；偏好、授权、凭证、真实费用、外部事实和不可逆操作
-  仍交给用户。
+- `request_user_input` 和原生审批先展示原卡。审批命中当前项目、用户和机器人绑定的授权时自动处理。
+  其余请求由已启用的 Project Owner 依据用户指令尝试代答，包括授权范围内的模型调用费用。
+  只有缺少授权、涉及新选择或无法自行取得必要事实时才需要用户回答。
 - AI 代答时，必须关闭原问题/审批交互，把决定、依据、影响和调整入口作为后来事件追加在时间线
   最新位置；不得将选择和提交状态补写回更早的卡片。原卡无法撤回时保持历史内容不变，持久状态
   负责拒绝迟到回调。
@@ -433,7 +449,11 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
   用量放在默认折叠的详情中。成功结果卡汇总本轮参与者及其返回状态，最多列出四位参与者。
   最终采用哪些结果由 Project Lead 在交付正文中说明。
 
-## 外部 provider 选择
+## MAC MCP 派工与外部 provider 选择
+
+项目持久会话是用户入口。通过 MAC MCP 接单的任何执行者都可以查询 `list_agents`，选择合适的同事，用 `delegate_tasks` 并行交办和逐级收回结果。固定项目入口不影响明确选择其他执行器接单，项目会话仍留在原入口。MAC 统一校验权限、任务期限和批次预算，跟踪父任务，为写任务预约文件并生成隔离补丁。见[接入与冲突处理](coding-agent-integration.md)。
+
+以下是保留的手动 CLI 兼容接口。
 
 - `run_external_agent` 的 `provider` 由 Root Agent 在调用时显式选择，runtime 严格执行该
   provider，不静默 fallback。

@@ -60,7 +60,7 @@ class FakeProcess:
 
 
 @pytest.fixture
-async def runtime(monkeypatch, tmp_path):
+async def runtime(monkeypatch, tmp_path, request):
     processes, launches = [], []
     async def spawn(*args, **kwargs):
         process = FakeProcess()
@@ -76,7 +76,8 @@ async def runtime(monkeypatch, tmp_path):
         return {'type': 'http', 'name': 'mac', 'url': 'http://127.0.0.1:1/mcp/', 'headers': []}
     monkeypatch.setattr(dsh_runtime.asyncio, 'create_subprocess_exec', spawn)
     monkeypatch.setattr(dsh_runtime, 'stop_process_tree', stop)
-    monkeypatch.setattr(_MacMCP, 'start', start_mcp)
+    if getattr(request, 'param', None) != 'http':
+        monkeypatch.setattr(_MacMCP, 'start', start_mcp)
     adapter = DshACPThread(dsh_bin='/native/dsh', dsh_home=tmp_path / 'home', cwd=tmp_path,
                            tools=[], request_timeout_seconds=0.1, silence_timeout_seconds=0.1)
     adapter.processes, adapter.launches = processes, launches
@@ -137,6 +138,25 @@ async def test_launch_isolates_workspace_dotenv_and_preserves_session_cwd(runtim
     assert dotenv.read_text() == 'HTTPS_PROXY=http://proxy.invalid:8080\n'
     await runtime.close()
     assert not launch_dir.exists() and runtime._launch_dir is None
+
+
+async def test_dsh_multi_mode_resume_restores_native_tools(runtime):
+    thread = runtime.thread_id
+    runtime.update_bindings(
+        tools=[DynamicTool('delegate_tasks', 'Delegate', {'type': 'object'}, lambda _: {}, mcp_only=True)],
+        event_handler=None, server_request_handler=None,
+    )
+    await runtime.resume_thread(thread)
+    args = runtime.launches[-1][0]
+    patch = json.loads(Path(args[args.index('--patch') + 1]).read_text())
+    assert {row['id'] for row in patch if row.get('disabled')} == {
+        'tool-subagent-control', 'tool-subagent-list-agents', 'tool-subagent',
+        'tool-subagent-fork', 'tool-workflow',
+    }
+    runtime.update_bindings(tools=[], event_handler=None, server_request_handler=None)
+    await runtime.resume_thread(thread)
+    assert '--patch' not in runtime.launches[-1][0]
+    assert runtime.thread_id == thread
 
 
 async def test_selected_channel_uses_secret_free_native_overlay_on_resume(runtime):
@@ -269,6 +289,64 @@ async def test_steer_submits_nothing_and_interrupt_uses_native_cancel(runtime):
     assert await runtime.interrupt(runtime.active_turn_id)
     assert (await task).status == 'interrupted'
     assert any(m.get('method') == 'session/cancel' and 'id' not in m for m in process.writes)
+
+
+@pytest.mark.parametrize('runtime', ['http'], indirect=True)
+@pytest.mark.parametrize("background", [False, True])
+async def test_cancelled_turn_drains_inflight_http_delegation(runtime, background):
+    entered, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def delegate(arguments, context):
+        if background:
+            context.track(asyncio.create_task(work()))
+            return {"status": "running"}
+        await work()
+
+    async def work():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelling.set()
+            await release.wait()
+
+    runtime.update_bindings(
+        tools=[DynamicTool('delegate_tasks', 'Delegate', {'type': 'object'}, delegate, mcp_only=True)],
+        event_handler=None, server_request_handler=None,
+    )
+    runtime.silence_timeout_seconds = 3
+    turn, process = await start(runtime)
+    bridge = runtime._mcp
+    session = next(m for m in process.writes if m.get('method') == 'session/new')
+    endpoint = session['params']['mcpServers'][0]
+    headers = {h['name']: h['value'] for h in endpoint['headers']}
+    headers['Accept'] = 'application/json, text/event-stream'
+    async with httpx.AsyncClient(trust_env=False) as client:
+        call = asyncio.create_task(client.post(endpoint['url'], headers=headers, json={
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': 'delegate_tasks', 'arguments': {}},
+        }))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            if background:
+                assert (await asyncio.wait_for(call, 2)).is_success
+            process.finish('cancelled')
+            await asyncio.wait_for(cancelling.wait(), 2)
+            assert runtime.active_turn_id is None and not turn.done()
+            assert not runtime._terminal.is_set()
+            release.set()
+            assert (await asyncio.wait_for(turn, 2)).status == 'interrupted'
+            assert runtime._requests == 0 and not bridge.inflight
+        finally:
+            release.set()
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+
+    next_turn, same_process = await start(runtime)
+    assert same_process is process and runtime._mcp is bridge
+    process.text('next result')
+    process.finish()
+    assert (await next_turn).final_message == 'next result'
 
 
 @pytest.mark.parametrize('failure', ['error', 'eof', 'timeout'])

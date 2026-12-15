@@ -65,6 +65,7 @@ class FakeClient:
 @pytest.fixture
 async def runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_runtime, 'ClaudeSDKClient', FakeClient)
+    monkeypatch.setattr(claude_runtime, '_IDLE_GRACE_SECONDS', 0.01)
     adapter = ClaudeCodeThread(claude_bin='claude', cwd=tmp_path, tools=[],
                                silence_timeout_seconds=0.1)
     await adapter.create_thread()
@@ -128,6 +129,7 @@ async def test_owner_isolated_options_disable_builtins_and_append_instructions(
 async def test_public_progress_tools_final_and_hidden_content(runtime):
     task, client = await start(runtime)
     client.feed(
+        SystemMessage('compact_boundary', {'summary': 'PRIVATE'}),
         AssistantMessage([TextBlock('Checking files'),
                           ThinkingBlock('PRIVATE', 'signature'),
                           ToolUseBlock('read', 'Read', {'file_path': 'PRIVATE'})], 'model'),
@@ -140,6 +142,9 @@ async def test_public_progress_tools_final_and_hidden_content(runtime):
     result = await task
     assert result.status == 'completed' and result.final_message == 'done'
     assert 'PRIVATE' not in repr(result)
+    compact = [e for e in result.events if e.payload.get('item', {}).get('type') == 'contextCompaction']
+    assert [e.kind for e in compact] == ['item/completed']
+    assert set(compact[0].payload['item']) == {'id', 'type'}
     messages = [e.payload['item'] for e in result.events if e.kind == 'item/completed'
                 and e.payload['item']['type'] == 'agentMessage']
     assert [(m['phase'], m['text']) for m in messages] == [
@@ -150,6 +155,39 @@ async def test_public_progress_tools_final_and_hidden_content(runtime):
     client.idle()
     assert (await task).final_message == 'second'
     assert len(client.inputs) == 2
+
+
+async def test_native_result_finishes_without_idle_and_session_can_continue(runtime):
+    task, client = await start(runtime)
+    client.feed(
+        SystemMessage('session_state_changed', {'state': 'running'}),
+        AssistantMessage([TextBlock('done')], 'model'),
+    )
+    client.result(None, origin={'kind': 'human'}, terminal_reason='completed')
+    result = await task
+    assert result.status == 'completed' and result.final_message == 'done'
+    assert sum(event.kind == 'turn/completed' for event in result.events) == 1
+    assert not client.disconnected
+
+    # Delayed idle from the previous result cannot complete the new input.
+    client.idle()
+    task, next_client = await start(runtime)
+    assert next_client is client
+    client.result('second')
+    client.idle()
+    assert (await task).final_message == 'second'
+
+
+async def test_text_without_native_result_times_out_with_diagnostics(runtime, caplog):
+    task, client = await start(runtime)
+    client.feed(AssistantMessage([TextBlock('PRIVATE final text')], 'model',
+                                 stop_reason='end_turn'))
+    client.idle()
+    with pytest.raises(ProjectLeadRuntimeError, match='stream stopped responding'):
+        await task
+    assert client.disconnected
+    assert 'native_result=False last_session_state=idle pending_inputs=0' in caplog.text
+    assert 'PRIVATE final text' not in caplog.text
 
 
 async def test_steer_waits_for_latest_input_and_native_idle(runtime):
@@ -166,7 +204,7 @@ async def test_steer_waits_for_latest_input_and_native_idle(runtime):
     assert not task.done()
     client.feed(AssistantMessage([TextBlock('combined response')], 'model'))
     client.result('combined response')
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.03)
     assert not task.done()
     client.idle()
     assert (await task).final_message == 'combined response'
@@ -180,6 +218,25 @@ async def test_background_result_does_not_complete_human_turn(runtime):
     await asyncio.sleep(0.01)
     assert not task.done()
     client.result('human answer')
+    assert (await task).final_message == 'human answer'
+
+
+async def test_human_result_waits_for_idle_when_background_work_continues(runtime):
+    task, client = await start(runtime)
+    client.feed(
+        SystemMessage('task_started', {'task_type': 'local_agent', 'task_id': 'agent'}),
+        AssistantMessage([TextBlock('human answer')], 'model'),
+    )
+    client.result(None, origin={'kind': 'human'})
+    await asyncio.sleep(0.03)
+    assert not task.done()
+
+    client.feed(
+        UserMessage('Task finished', origin={'kind': 'task-notification'}),
+        AssistantMessage([TextBlock('Background update')], 'model'),
+    )
+    client.result('Background update', origin={'kind': 'task-notification'})
+    client.idle()
     assert (await task).final_message == 'human answer'
 
 
@@ -248,9 +305,12 @@ async def test_native_questions_permissions_and_live_tool_bindings(runtime):
     assert response['content'][0]['text'] == '{"value": 1}'
     assert calls[0].turn_id == runtime.active_turn_id
     assert calls[0].thread_id == runtime.thread_id
+    child = asyncio.create_task(asyncio.Event().wait())
+    calls[0].track(child)
     client.result()
     client.idle()
     await task
+    assert child.cancelled() and not runtime._delegations
 
 
 async def test_foreign_session_result_fails_closed(runtime):

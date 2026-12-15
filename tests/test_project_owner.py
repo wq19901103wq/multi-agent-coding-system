@@ -2,6 +2,7 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import mac_system.core.project_owner as project_owner_module
+from mac_system.agents import claude_runtime
 from mac_system.agents.root_runtime import AgentEvent, TurnResult
 from mac_system.config import Settings
 from mac_system.core.project_owner import (
@@ -987,6 +988,7 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
                     raise OSError("temporary connection reset")
             instruction, data = prompt.split("数据：\n", 1)
             assert "answer_approval" in instruction
+            assert "整组授权内的申请也直接代答" in instruction
             assert "原生拒绝并继续" in instruction
             assert "wait_for" not in instruction
             assert "advise" not in instruction
@@ -1171,6 +1173,80 @@ async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_claude_owner_retries_wrapped_startup_timeout(
+    owner_context, monkeypatch, tmp_path, cleanup_fails
+):
+    service, project, _workspace = owner_context
+    RootSessionStore(service.session).begin_turn(
+        project.id, user_request="修复登录并运行本项目的回归测试。", request_origin="human",
+    )
+    clients = []
+
+    class StartupClient:
+        def __init__(self, _options):
+            assert all(client.closed for client in clients)
+            self.attempt = len(clients) + 1
+            self.closed = False
+            clients.append(self)
+
+        async def connect(self):
+            if self.attempt == 1:
+                raise Exception("Control request timeout: initialize") from TimeoutError()
+
+        async def disconnect(self):
+            if cleanup_fails:
+                raise OSError("Claude process has not stopped")
+            self.closed = True
+
+    async def finish_review(runtime, prompt, *, output_schema=None):
+        assert runtime._client is clients[1]
+        data, _schema = prompt.split("\n只返回一个符合以下 JSON Schema", 1)
+        context = project_owner_module.json.loads(data.split("数据：\n", 1)[1])
+        source = context["authority"]["current_human_instructions"][0]["source_ref"]
+        return TurnResult(
+            thread_id=runtime.thread_id,
+            turn_id="claude-owner-turn",
+            status="completed",
+            final_message=project_owner_module.json.dumps(_submission(
+                decision="允许运行本项目回归测试",
+                rationale="用户当前指令已授权此测试。",
+                impact="验证登录修复。",
+                answers=[{
+                    "question_id": "question_1",
+                    "answer": "允许本次",
+                    "source_refs": [source],
+                    "evidence": "用户明确要求运行本项目的回归测试。",
+                }],
+            )),
+            events=(),
+        )
+
+    monkeypatch.setattr(claude_runtime, "ClaudeSDKClient", StartupClient)
+    monkeypatch.setattr(claude_runtime.ClaudeCodeThread, "run_turn", finish_review)
+    owner = ProjectOwner(service, Settings(
+        PROJECTS_DIR=tmp_path / "projects", PROJECT_OWNER_PROVIDER="claude_code",
+        PROJECT_LEAD_FAILOVER_PROVIDER="",
+    ))
+    question = {
+        "question_id": "approval_decision",
+        "question": "是否允许运行本项目的回归测试？",
+        "options": [{"label": "允许本次"}, {"label": "拒绝并停止"}],
+        "sensitivity": "internal",
+        "request_kind": "approval",
+    }
+    if cleanup_fails:
+        with pytest.raises(RuntimeError, match="startup cleanup failed"):
+            await owner.decide(project, [question])
+        assert len(clients) == 1
+    else:
+        result = await owner.decide(project, [question])
+        assert result.answers == {"approval_decision": "允许本次"}
+        assert len(clients) == 2
+        assert all(client.closed for client in clients)
+
+
+@pytest.mark.asyncio
 async def test_owner_continuation_keeps_parent_human_context_for_approval_scope(
     owner_context, monkeypatch, tmp_path
 ):
@@ -1350,6 +1426,9 @@ async def test_owner_review_treats_same_turn_human_steer_as_current_authority(
             return "thread-owner-steer"
 
         async def run_turn(self, prompt, *, output_schema=None):
+            instruction = prompt.split("数据：\n", 1)[0]
+            assert "即使没有选项也继续" in instruction
+            assert "明确暂停、只答不做" in instruction
             captured.update(project_owner_module.json.loads(
                 prompt.split("数据：\n", 1)[1]
             ))
@@ -2005,9 +2084,10 @@ def test_owner_prompt_keeps_scope_boundary_while_proactively_advising():
     assert "使用 advise 且 continue_execution=false" in (
         project_owner_module._OWNER_INSTRUCTIONS
     )
-    assert "没有真实取舍或无需继续时，明确建议保持现状或关注点" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
+    assert "没有真实取舍时 user_options 留空，不影响继续执行" in project_owner_module._OWNER_INSTRUCTIONS
+    assert "不能擅自缩成日常操作，也不延伸到组外" in project_owner_module._OWNER_INSTRUCTIONS
+    assert "即使正确原则已存在也要指明替换关系" in project_owner_module._OWNER_INSTRUCTIONS
+    assert "仅限本次的例外只管本次" in project_owner_module._OWNER_INSTRUCTIONS
     assert "主动判断下一步怎样最符合用户的原则和做事风格" in (
         project_owner_module._OWNER_INSTRUCTIONS
     )
@@ -2023,6 +2103,11 @@ def test_owner_prompt_keeps_scope_boundary_while_proactively_advising():
     assert "非主线问题先保留为意见" in (
         project_owner_module._OWNER_INSTRUCTIONS
     )
+    scope = project_owner_module._OWNER_INSTRUCTIONS
+    assert "续推的 decision 要简述整组尚可推进的范围" in scope
+    assert "保留真人最新的单项限制、顺序和暂停要求" in scope
+    assert "排除已完成、仍受阻和未交办的事项" in scope
+    assert "由 Root 决定如何分工" in scope
     assert "对齐程度取决于决定对项目的影响层级" in (
         project_owner_module._OWNER_INSTRUCTIONS
     )

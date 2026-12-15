@@ -82,6 +82,7 @@ Git/worktree 等边界避免并发修改。`/close` 只关闭当前选择，不�
 ### Agent 分工与交付验收
 
 - Codex Lead 可用原生多 Agent 工具按需委派分析、实现和审查。配置启用 Git 或交付验收角色后，Lead 可将获准的操作、目标和证据范围交给独立子会话。外部 CLI 则由 Lead 作为工具显式调用。 [Agent 调用关系图](docs/agent-collaboration.md)
+- MAC 功能上线前，至少一名未参与实现的 coding agent 必须明确通过本次候选。缺陷退回修正后复审，实质异议暂停发布并交用户裁决。 [功能上线 SOP](docs/release-readiness.md#功能上线-sop)
 - Git 交付以授权范围、提交号、目标分支和远端回执为依据。上线验收可通过项目 ID 和上线操作 ID 关联目标版本、检查场景和结果。进程与 API 验证（T4）、卡片投递回执、真实飞书界面验收（T5）分别记录。 [测试分层](docs/testing-taxonomy.md)
 - 当前仓库配置已停用后台需求发现、对话需求提炼和提案自动委派。Owner 对当前轮的审阅、会话恢复和通知补发由各自的入口处理。 [需求发现与自治层](docs/architecture.md#需求发现与自治层已停用)
 
@@ -311,7 +312,7 @@ FEISHU_DEFAULT_BOT_ACCOUNT_ID=default
 MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 ```
 
-替换为服务账号可访问的真实绝对路径；已有服务读取新配置需要授权维护窗口，不能为此打断任务。
+替换为服务账号可访问的真实绝对路径。已有服务按[服务托管与维护](#服务托管与维护)重启后读取新配置。
 随后在飞书发送：
 
 ```text
@@ -366,6 +367,8 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 | `/agents` | `/a` | 查看外部 coding-agent 的配置、可用性和能力 |
 | `/agent [codex或kimi或claude或dsh]` | — | 查看或切换项目执行助手；不是调用外部审阅任务 |
 | `/model [选项]` | — | 查看或设置当前项目的模型选项，`/model default` 恢复默认 |
+| `/multi` | — | 查看当前项目的派工模式，Codex 和 Claude Code 共用。用 `/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 跟随全局默认 |
+| `/multi emergency` | — | 卡住时单独发送，停用当前项目的 MAC 派工并取消当前执行和排队任务。保留文件和会话，清理未确认时用 `/reset` 重试 |
 | `/owner [on或off]` | `/ow` | 查看、开启或关闭当前项目 Owner |
 | `/new` | `/n` | 保留项目文件，开始新对话；不清空项目管理历史 |
 | `/pause` | `/p` | 将项目标为暂停，保留会话；要中断当前执行请用 `/stop` |
@@ -393,14 +396,14 @@ Claude Code 或 DSH 遇到计费额度错误时，MAC 可切到已配置且可�
 Owner 是与执行 Agent 隔离的用户项目代理，不是 Coordinator、Reviewer 或 Tester：
 
 - 普通真人消息直接进入 Root，不经过 Owner 前置分类。
-- 原生问题和审批卡始终先展示；Owner 根据真人原话、历史选择和已有授权判断能否可靠代答，
-  不能代答时原卡继续等用户。
+- 原生问题和审批卡先展示。命中项目自动审批授权的 Codex 命令和文件修改按次放行，额外权限只授予本轮。
+  其他请求由已启用的 Owner 根据用户原话和已有授权尝试代答，依据不足时原卡才等用户处理。
 - 结果展示后独立审阅公开汇报，判断是否补足当前工作、提出明确建议或让用户选择下一步。
 - 只读取带来源的项目原则、公开管理历史和汇报，不读源码、不编码、不调度工具任务。
 - 具体命令和一次性选择留在历史；泛化原则与旧 AI 判断不能冒充新授权。
 
-用户问题、选项、实际选择和上下文会持久记录。需要新偏好、授权、费用、外部事实，或涉及
-公开发布、外发、删除、覆盖等边界时，不应仅凭 AI 建议自动执行。
+用户问题、选项、实际选择和上下文会持久记录。Owner 按已有费用授权自动处理范围内的模型调用。
+这项授权与项目级命令审批分开，后者取决于具体的项目、用户和机器人绑定。
 用 `/owner off` 关闭当前项目的代答与结果审阅，用 `/owner on` 恢复；
 关闭 Owner 不关闭 Root 的正常问题和审批能力。
 
@@ -456,11 +459,11 @@ MAC 也会向 DSH 传递显式配置的 `DEEPSEEK_API_KEY` 和 `DEEPSEEK_BASE_UR
 生产服务以仓库属主身份运行，系统域看门狗在 GUI 用户退出后仍可监测和恢复服务。
 定位启动问题时先确认当前域、实际监听进程与项目目录。
 
-文档修改可以直接交付。源码部署安排在获准的维护窗口，在服务使用的虚拟环境执行
-`python -m pip install -e .`，并使用对应托管模式的维护入口。GUI 的一次性入口使用
-`bash scripts/restart_server_once.sh <操作ID>`，操作 ID 以英文字母或数字开头，只含字母、
-数字、下划线或短横线，最多 96 字符。同一次维护复用该 ID，预检和尝试保存在
-`.mac/restart_operations/`。验收时分别核对监听端口、管理页、飞书连接以及所需的真实界面场景。
+日常维护、故障恢复和升级后的重启无需单独授权或等待项目空闲。文档修改无需重启。
+部署 MAC 源码按[功能上线 SOP](docs/release-readiness.md#功能上线-sop)审阅，在服务虚拟环境执行 `python -m pip install -e .` 后重启。
+
+- 系统域按[重启与续接步骤](AGENTS.md#mac-服务重启与任务续接)核对 PID 和 `KeepAlive`，向服务进程发送一次 `TERM`，由 launchd 拉起。
+- GUI 会话用 `bash scripts/restart_server_once.sh <操作ID>`。同一次维护复用该 ID，以英文字母或数字开头，只含字母、数字、下划线或短横线，最多 96 字符。预检和尝试保存在 `.mac/restart_operations/`。
 
 验证/生产**禁止不受限的 `uvicorn --reload`**，Agent 写项目文件会引发反复重启和数据库冲突。
 确需开发热更新时只监听 `src/`。历史日期限定 watchdog 已停用，不要把它们当作常规启动入口。
@@ -609,7 +612,7 @@ FakeRuntime、注入接口、脚本终态或健康接口不能替代 T5–T9。
 | 修改范围、开发安装和验证约定 | [贡献指南](CONTRIBUTING.md) |
 | T1–T9 测试边界与真实黑盒验收 | [测试分层](docs/testing-taxonomy.md) · [开发与黑盒验证章程](docs/mac-development-and-blackbox-validation-charter.md) |
 | 长会话维护、异常续接与同模型重试 | [长对话维护](docs/long-conversation-maintenance.md) · [Codex 同模型续跑](docs/codex-continuation-retry.md) |
-| 发布检查、源码包清单与候选版本证据 | [发布准备](docs/release-readiness.md) |
+| 独立代码审阅、上线放行与候选版本证据 | [功能上线 SOP](docs/release-readiness.md#功能上线-sop) · [源码发布准备](docs/release-readiness.md#源码候选包) |
 
 ### 专题复盘
 

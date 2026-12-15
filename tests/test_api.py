@@ -196,7 +196,15 @@ async def test_restart_keeps_root_and_owner_in_account_process(api, monkeypatch,
         monkeypatch.setattr(api_main, name, AsyncMock(return_value=0))
     monkeypatch.setattr(runtime_module, "build_agent_runtime", lambda *args: object())
     monkeypatch.setattr(root_agent, "register_root_service_loop", Mock())
-    monkeypatch.setattr(root_agent, "close_root_threads", AsyncMock())
+    shutdown = []
+    async def pause():
+        shutdown.append("pause")
+        return {"unconfirmed"}
+
+    monkeypatch.setattr(root_agent, "pause_root_progress_for_restart", pause)
+    monkeypatch.setattr(api_main, "_send_shutdown_forecast_cards",
+                        AsyncMock(side_effect=lambda skip: shutdown.append(("forecast", skip))))
+    monkeypatch.setattr(root_agent, "close_root_threads", AsyncMock(side_effect=lambda: shutdown.append("close")))
     local_root, local_owner = Mock(), Mock()
     monkeypatch.setattr(root_agent, "schedule_root_turn", local_root)
     monkeypatch.setattr(root_agent, "schedule_project_owner_review", local_owner)
@@ -210,6 +218,7 @@ async def test_restart_keeps_root_and_owner_in_account_process(api, monkeypatch,
             assert not clients
             service.session.expire_all()
             assert store.get_restart_recovery(project.id) is not None
+    assert shutdown == ["pause", ("forecast", {"unconfirmed"}), "close"]
     assert sorted(stopped) == (["bot-a", "bot-b"] if account_available else [])
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -24,8 +25,12 @@ from claude_agent_sdk import (
 
 from mac_system.agents.root_runtime import (
     AgentEvent, ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext, TurnResult,
-    _isolated_project_process_env,
+    _isolated_project_process_env, finish_cleanup,
 )
+
+logger = logging.getLogger(__name__)
+
+_IDLE_GRACE_SECONDS = 2
 
 
 def claude_runtime_env(settings) -> dict[str, str]:
@@ -78,7 +83,9 @@ class ClaudeCodeThread(ProjectLeadRuntime):
         self._terminal = asyncio.Event()
         self._terminal.set()
         self._pending_inputs = set()
+        self._delegations = set()
         self._requests = 0
+        self._steered = False
         self._interrupted = False
         self._closed = False
 
@@ -92,13 +99,21 @@ class ClaudeCodeThread(ProjectLeadRuntime):
             # Resolve the current binding; engines change between host turns.
             current = self.tools[definition.name]
             context = ToolContext(self.thread_id, self.active_turn_id,
-                                  str(uuid4()), current.name)
+                                  str(uuid4()), current.name, self._delegations)
             self._requests += 1
             try:
                 value = (current.handler(arguments, context)
                          if len(inspect.signature(current.handler).parameters) >= 2
                          else current.handler(arguments))
-                if inspect.isawaitable(value):
+                if current.mcp_only and inspect.isawaitable(value):
+                    # The SDK owns the caller. Only cancel MAC's child operation.
+                    task = asyncio.ensure_future(value)
+                    self._delegations.add(task)
+                    try:
+                        value = await task
+                    finally:
+                        self._delegations.discard(task)
+                elif inspect.isawaitable(value):
                     value = await value
                 return {"content": [{"type": "text", "text": (
                     value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
@@ -130,6 +145,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
             mcp_servers={"mac": create_sdk_mcp_server(
                 "mac", tools=[self._mcp_tool(item) for item in self.tools.values()])},
             tools=self.builtin_tools,
+            disallowed_tools=(["Agent", "Task"] if "delegate_tasks" in self.tools else []),
             strict_mcp_config=self.strict_mcp_config,
             extra_args={"replay-user-messages": None}, env=env,
             # Provider stderr may contain tool output; it is not a public event.
@@ -140,8 +156,15 @@ class ClaudeCodeThread(ProjectLeadRuntime):
         self._closed = False
         try:
             await self._client.connect()
-        except BaseException:
-            await self.close()
+        except BaseException as exc:
+            try:
+                await self.close()
+            except (ProjectLeadRuntimeError, OSError) as cleanup_error:
+                # A failed cleanup must not look like a retryable startup failure.
+                raise RuntimeError(f"Claude Code startup cleanup failed: {cleanup_error}") from cleanup_error
+            # The SDK wraps control-request timeouts in a plain Exception.
+            if isinstance(exc, Exception) and isinstance(exc.__cause__, TimeoutError):
+                raise ProjectLeadRuntimeError(str(exc)) from exc
             raise
         self._reader = asyncio.create_task(self._read_messages())
 
@@ -164,14 +187,19 @@ class ClaudeCodeThread(ProjectLeadRuntime):
         finally:
             await self._inbound.put(ProjectLeadRuntimeError("Claude Code connection closed"))
 
-    async def _send_input(self, text):
+    async def _send_input(self, text, *, human=True):
         message_id = str(uuid4())
         self._pending_inputs.add(message_id)
         async def message():
             yield {"type": "user", "uuid": message_id,
                    "message": {"role": "user", "content": text},
-                   "origin": {"kind": "human"}, "parent_tool_use_id": None}
-        await self._client.query(message(), session_id=self.thread_id)
+                   **({"origin": {"kind": "human"}} if human else {}),
+                   "parent_tool_use_id": None}
+        try:
+            await self._client.query(message(), session_id=self.thread_id)
+        except BaseException:
+            self._pending_inputs.discard(message_id)
+            raise
 
     async def _emit(self, kind, payload, events):
         event = AgentEvent(kind, self.thread_id, self.active_turn_id, payload)
@@ -190,11 +218,26 @@ class ClaudeCodeThread(ProjectLeadRuntime):
             self.active_turn_id = turn_id = str(uuid4())
             self._terminal.clear()
             self._pending_inputs.clear()
+            self._steered = False
             self._interrupted = False
             events, tool_ids = [], {}
             pending_text = None
             result = None
-            state = None
+            result_text = ""
+            last_state = None
+            native_idle = False
+            further_activity = False
+
+            def can_finish_without_idle():
+                return (
+                    result is not None
+                    and result.deferred_tool_use is None
+                    and last_state != "requires_action"
+                    and not (
+                        self._steered or self._interrupted or self._pending_inputs
+                        or self._requests or tool_ids or further_activity
+                    )
+                )
 
             async def complete_text(phase):
                 nonlocal pending_text
@@ -219,13 +262,29 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                 async with self._input_lock:
                     await self._send_input(text)
                 while True:
+                    # A native result ends the prompt. Give the CLI a short
+                    # chance to report idle or reveal further work.
+                    waiting_for_idle = can_finish_without_idle()
+                    timeout = self.silence_timeout_seconds
+                    if waiting_for_idle:
+                        timeout = min(timeout, _IDLE_GRACE_SECONDS)
                     try:
-                        message = await asyncio.wait_for(
-                            self._inbound.get(), self.silence_timeout_seconds)
+                        message = await asyncio.wait_for(self._inbound.get(), timeout)
                     except asyncio.TimeoutError as exc:
-                        if self._requests or tool_ids:
-                            continue
-                        raise ProjectLeadRuntimeError("Claude Code stream stopped responding") from exc
+                        if not waiting_for_idle:
+                            if self._requests or tool_ids:
+                                continue
+                            logger.warning(
+                                "Claude Code stream timed out (session=%s turn=%s "
+                                "native_result=%s last_session_state=%s pending_inputs=%d "
+                                "steered=%s further_activity=%s)",
+                                self.thread_id, turn_id, result is not None, last_state,
+                                len(self._pending_inputs), self._steered, further_activity,
+                            )
+                            raise ProjectLeadRuntimeError(
+                                "Claude Code stream stopped responding"
+                            ) from exc
+                        message = None
                     if isinstance(message, Exception):
                         raise message
                     if isinstance(message, SystemMessage):
@@ -234,21 +293,36 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                             if native_id and native_id != self.thread_id:
                                 raise ProjectLeadRuntimeError("Claude resumed a different session")
                             self.active_model = message.data.get("model") or self.active_model
+                        elif message.subtype == "compact_boundary":
+                            # The SDK reports a completed boundary, without
+                            # a corresponding start time. Keep summaries private.
+                            await self._emit("item/completed", {"item": {
+                                "id": str(uuid4()), "type": "contextCompaction",
+                            }}, events)
                         elif message.subtype == "session_state_changed":
-                            state = message.data.get("state")
+                            last_state = message.data.get("state")
+                            native_idle = last_state == "idle"
+                            if result is not None and last_state in {"running", "requires_action"}:
+                                further_activity = True
+                        elif (message.subtype == "task_started"
+                              and message.data.get("task_type") in {"local_agent", "local_workflow"}):
+                            further_activity = True
                     elif isinstance(message, UserMessage) and not message.parent_tool_use_id:
                         if message.uuid in self._pending_inputs:
                             self._pending_inputs.remove(message.uuid)
                             result = None
-                            state = None
+                            native_idle = False
+                        elif message.origin and message.origin.get("kind") != "human":
+                            further_activity = True
                         if isinstance(message.content, list):
                             for block in message.content:
                                 if isinstance(block, ToolResultBlock) and block.tool_use_id in tool_ids:
                                     item = tool_ids.pop(block.tool_use_id)
                                     await self._emit("item/completed", {"item": item}, events)
                     elif isinstance(message, AssistantMessage) and not message.parent_tool_use_id:
-                        result = None
-                        state = None
+                        native_idle = False
+                        if result is not None:
+                            further_activity = True
                         self.active_model = message.model
                         for block in message.content:
                             if isinstance(block, TextBlock) and block.text.strip():
@@ -264,15 +338,27 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                         # Background notifications have their own native results.
                         if message.origin is None or message.origin.get("kind") == "human":
                             result = message
-                    # One result is not enough: queued input/steer and native
-                    # background work must reach the CLI's idle boundary first.
+                            result_text = (
+                                message.result or (pending_text[1] if pending_text else "")
+                            ).strip()
+                        else:
+                            further_activity = True
                     async with self._input_lock:
-                        if (result is None or state != "idle"
+                        # Recheck after the wait because steer may have queued
+                        # a new input while the grace period was running.
+                        idle_grace_elapsed = message is None and can_finish_without_idle()
+                        if (result is None or not (native_idle or idle_grace_elapsed)
                                 or (self._pending_inputs and not self._interrupted)):
                             continue
+                        if idle_grace_elapsed:
+                            logger.info(
+                                "Claude Code finished from native result without idle "
+                                "(session=%s turn=%s last_session_state=%s)",
+                                self.thread_id, turn_id, last_state,
+                            )
                         interrupted = self._interrupted or result.terminal_reason in {
                             "aborted_streaming", "aborted_tools"}
-                        final = (result.result or (pending_text[1] if pending_text else "")).strip()
+                        final = result_text
                         status = ("interrupted" if interrupted else "completed"
                                   if not result.is_error and result.subtype == "success" and final
                                   else "failed")
@@ -297,7 +383,14 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                 raise
             finally:
                 self.active_turn_id = None
-                self._terminal.set()
+                try:
+                    if self._delegations:
+                        for task in self._delegations:
+                            if not getattr(task, "cancelling", lambda: False)():
+                                task.cancel()
+                        await finish_cleanup(asyncio.gather(*self._delegations, return_exceptions=True))
+                finally:
+                    self._terminal.set()
 
     async def _permission(self, name, arguments, context):
         if name in {f"mcp__mac__{key}" for key in self.tools}:
@@ -345,10 +438,19 @@ class ClaudeCodeThread(ProjectLeadRuntime):
         finally:
             self._requests -= 1
 
+    async def notify_completion(self, thread_id, turn_id, text):
+        async with self._input_lock:
+            if (self._closed or self._interrupted or
+                    (thread_id, turn_id) != (self.thread_id, self.active_turn_id)):
+                return
+            # SDK hosts may only stamp human provenance. Leave it unset here.
+            await self._send_input(text, human=False)
+
     async def steer(self, turn_id, text):
         async with self._input_lock:
             if not self.active_turn_id or turn_id != self.active_turn_id:
                 raise ProjectLeadRuntimeError("Claude active turn changed; input was not submitted")
+            self._steered = True
             await self._send_input(text)
 
     async def interrupt(self, turn_id=None):

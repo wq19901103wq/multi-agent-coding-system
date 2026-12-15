@@ -160,6 +160,28 @@ class DynamicToolCall(SQLModel, table=True):
     updated_at: datetime = SQLField(default_factory=datetime.utcnow)
 
 
+class AgentTurnRecord(SQLModel, table=True):
+    """Supplement public project rounds and retain native child receipts.
+
+    An empty thread_id links turn_id to an existing ProjectHistoryRound.id.
+    Otherwise the native (thread, turn) pair identifies one child execution.
+    """
+
+    __tablename__ = "agent_turn_records"
+    project_id: str = SQLField(foreign_key="projects.id", primary_key=True)
+    thread_id: str = SQLField(primary_key=True)
+    turn_id: str = SQLField(primary_key=True)
+    provider: str
+    name: str = ""
+    objective: str = ""
+    outcome: str = ""
+    status: str
+    started_at: Optional[datetime] = None
+    finished_at: datetime = SQLField(default_factory=datetime.utcnow)
+    tokens: Optional[int] = None
+    thread_tokens: Optional[int] = None
+
+
 class AgentSession(SQLModel, table=True):
     """Projection of a MAC-owned non-Codex provider session."""
 
@@ -174,7 +196,7 @@ class AgentSession(SQLModel, table=True):
     task_id: Optional[str] = SQLField(default=None, foreign_key="tasks.id", index=True)
     task_name: str = SQLField(index=True)
     provider: str = SQLField(index=True)
-    access: str = SQLField(default="read_only", index=True)
+    access: str = SQLField(index=True)
     objective: str
     native_session_id: Optional[str] = SQLField(default=None, index=True)
     status: str = SQLField(default="pending", index=True)

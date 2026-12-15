@@ -14,6 +14,7 @@ from mac_system.agents.root_runtime import (
     AppServerProtocolError,
     CodexAppServerThread,
     DynamicTool,
+    LeadCapabilities,
     ProjectLeadRuntime,
     ProjectLeadRuntimeContext,
     ProjectLeadRuntimeError,
@@ -72,6 +73,19 @@ def test_project_lead_registry_selects_registered_provider(tmp_path):
     assert registry.create("codex", context) is expected
     with pytest.raises(ProjectLeadRuntimeError, match="not registered: pi"):
         registry.create("pi", context)
+
+
+def test_project_lead_registry_keeps_protocol_features_opt_in():
+    registry = ProjectLeadRuntimeRegistry({"custom": lambda ctx: None})
+    assert registry.display_name("custom") == "custom"
+    assert registry.capabilities("custom") == LeadCapabilities()
+    features = LeadCapabilities(persistent_tools=True, cumulative_usage=True)
+    registry.register("example", lambda ctx: None, display_name="Other", mcp=False,
+                      capabilities=features)
+    assert registry.display_name("example") == "Other"
+    assert registry.capabilities("example") == features
+    assert not registry.supports_mcp("example")
+    assert not registry.capabilities("custom").persistent_tools
 
 
 def test_project_process_does_not_inherit_mac_virtualenv(tmp_path):

@@ -1,12 +1,16 @@
 import asyncio
+import signal
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import psutil
 import pytest
 
 import mac_system.core.root_agent as root
+from mac_system.agents import process_lifecycle
+from mac_system.core import auto_recovery
 from mac_system.agents.root_runtime import CodexAppServerThread, ProjectLeadRuntimeError, ProjectLeadRuntimeRegistry, TurnResult
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.process_lifecycle import host_execution_has_exited
@@ -15,7 +19,7 @@ from mac_system.core.notification_service import reconcile_retried_root_report
 from mac_system.feishu.handlers import handle_text_message, _deliver_to_root
 from mac_system.feishu.card import build_content_card
 from mac_system.models import ProjectOwnerReview, QuestionInteraction, Approval, NotificationOutbox
-from sqlmodel import select
+from sqlmodel import Session, select
 from tests.test_root_agent import root_context
 from tests.test_feishu import ctx, message
 
@@ -24,6 +28,7 @@ from tests.test_feishu import ctx, message
 def reset_registries(monkeypatch):
     monkeypatch.setattr(root, "_PROJECT_WORK", {})
     monkeypatch.setattr(root, "_PROJECT_RESETTING", set())
+    monkeypatch.setattr(root, "_PROJECT_NATIVE_RESET", set())
     monkeypatch.setattr(root, "_PROJECT_RESET_EPOCH", {})
     monkeypatch.setattr(root, "_PROJECT_RESET_TASKS", {})
     monkeypatch.setattr(root, "_SERVICE_LOOP", None)
@@ -143,8 +148,10 @@ async def test_reset_does_not_claim_success_for_unknown_writer(root_context):
 
 
 @pytest.mark.asyncio
-async def test_reset_timeout_and_retry_are_bounded(root_context, monkeypatch):
+@pytest.mark.parametrize("emergency", [False, True])
+async def test_reset_timeout_and_retry_are_bounded(root_context, monkeypatch, emergency):
     session, engine = root_context
+    engine._agent_config = {"codex_multi_agent_mode": "proactive"}
     monkeypatch.setattr(root, "_RESET_WAIT_SECONDS", 0.02)
     release = asyncio.Event()
 
@@ -154,14 +161,37 @@ async def test_reset_timeout_and_retry_are_bounded(root_context, monkeypatch):
 
     runtime = SlowClose()
     root._ROOT_THREADS["proj-root"] = root._RootHandle(runtime, asyncio.get_running_loop(), "codex")
+    reset = engine.emergency_native if emergency else engine.reset_project_runtime
     with pytest.raises(RuntimeError, match="超时"):
-        await asyncio.wait_for(engine.reset_project_runtime("proj-root"), 0.5)
+        await asyncio.wait_for(reset("proj-root"), 0.5)
     assert root._ROOT_THREADS["proj-root"].closing
+    if emergency:
+        assert await engine.multi_agent_mode("proj-root") == ("native", False)
+        with pytest.raises(RuntimeError, match="清理尚未确认"):
+            await engine.multi_agent_mode("proj-root", "proactive")
     release.set()
     # Retry while ownership still exists, allowing it to confirm close.
     await engine.reset_project_runtime("proj-root")
     session.expire_all()
     assert engine.store.ensure("proj-root").status == "idle"
+    if emergency:
+        assert await engine.multi_agent_mode("proj-root") == ("native", False)
+        assert await engine.multi_agent_mode("proj-root", "proactive") == ("proactive", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [True, False])
+async def test_reset_signals_group_once_per_stage_and_checks_survivors(monkeypatch, timed_out):
+    process = Mock(pid=12001, returncode=None)
+    process.wait = AsyncMock(side_effect=[asyncio.TimeoutError(), 0] if timed_out else [0])
+    monkeypatch.setattr(psutil, "Process", Mock(return_value=Mock(children=Mock(return_value=[]))))
+    scan = Mock(return_value=[])
+    monkeypatch.setattr(psutil, "process_iter", scan)
+    signals = []
+    monkeypatch.setattr(process_lifecycle.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+    await process_lifecycle.stop_process_tree(process, isolated_group=True)
+    assert signals == [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL)]
+    scan.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -232,7 +262,8 @@ async def test_reset_failure_returns_red_card(ctx):
 
 
 @pytest.mark.asyncio
-async def test_reset_releases_real_project_lock_and_new_message_runs(root_context, monkeypatch):
+@pytest.mark.parametrize("emergency", [False, True])
+async def test_reset_releases_real_project_lock_and_new_message_runs(root_context, monkeypatch, emergency):
     session, engine = root_context
     entered = asyncio.Event()
     seen = []
@@ -251,14 +282,21 @@ async def test_reset_releases_real_project_lock_and_new_message_runs(root_contex
     await entered.wait()
     queued = asyncio.create_task(engine.run("proj-root", "old-queued"))
     await asyncio.sleep(0)
-    await engine.reset_project_runtime("proj-root")
+    if emergency:
+        with pytest.raises(RuntimeError, match="/multi emergency"):
+            await engine.multi_agent_mode("proj-root", "native")
+        await asyncio.wait_for(engine.emergency_native("proj-root"), 1)
+        assert await engine.multi_agent_mode("proj-root") == ("native", False)
+    else:
+        await engine.reset_project_runtime("proj-root")
     assert old.cancelled() and queued.cancelled()
     assert await asyncio.wait_for(engine.run("proj-root", "new"), 1) == "new-result"
     assert seen == ["old", "new"]
 
 
 @pytest.mark.asyncio
-async def test_next_message_resumes_same_native_conversation(root_context):
+@pytest.mark.parametrize("emergency", [False, True])
+async def test_next_message_resumes_same_native_conversation(root_context, emergency):
     session, engine = root_context
     calls = []
 
@@ -285,11 +323,82 @@ async def test_next_message_resumes_same_native_conversation(root_context):
     engine.store.set_native_thread("proj-root", "kept-thread")
     engine.store.set_turn("proj-root", turn_id=None, status="idle")
     engine.lead_runtime_registry = ProjectLeadRuntimeRegistry({"codex": Lead})
-    await engine.reset_project_runtime("proj-root")
+    if emergency:
+        engine._agent_config = {"codex_multi_agent_mode": "proactive"}
+        await engine.emergency_native("proj-root")
+        assert await engine.multi_agent_mode("proj-root") == ("native", False)
+    else:
+        await engine.reset_project_runtime("proj-root")
     session.expire_all()
     result = await engine.run("proj-root", "check existing work then continue")
     assert result.thread_id == "kept-thread"
     assert calls == [("resume", "kept-thread"), ("run", "check existing work then continue")]
+    assert not engine.service.require_project("proj-root").context.get("auto_recovery_paused")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["queued", "failed", "missing_report"])
+async def test_emergency_cancellation_survives_recovery_scan_and_restart(root_context, signal):
+    session, engine = root_context
+    pid = "proj-root"
+    engine.store.set_native_thread(pid, "kept-thread")
+    if signal == "queued":
+        assert engine.store.pend_queued_request(pid, "cancel this")
+    else:
+        engine.store.begin_turn(pid, user_request="cancel this")
+        engine.store.finish_active_history_round(pid, status=signal)
+        engine.store.set_turn(pid, turn_id=None, status="idle")
+    config = auto_recovery.auto_recovery_config({})
+    scheduled = root._now()
+    with Session(engine.bind) as scanner:
+        [(stale, _)] = auto_recovery.list_disconnected_candidates(scanner, config)
+        scanned_at = stale.updated_at
+        await engine.emergency_native(pid)
+        # A scan in the main process must not overwrite the account worker's reset.
+        assert not auto_recovery.stamp_recovery_attempt(scanner, stale, scanned_at)
+        scanner.commit()
+    root._PROJECT_RESET_EPOCH.clear()
+    root._PROJECT_RESET_TASKS.clear()
+    with Session(engine.bind) as fresh:
+        assert pid not in recover_interrupted_native_turns(fresh)
+        assert not auto_recovery.list_disconnected_candidates(fresh, config)
+    await engine.reset_project_runtime(pid)
+    session.expire_all()
+    project = engine.service.require_project(pid)
+    assert not project.context.get("queued_user_request_ts")
+    assert project.context["codex_multi_agent_mode"] == "native"
+    assert not engine.store.pend_queued_request(pid, "late queue", scheduled_at=scheduled)
+    assert not auto_recovery.list_disconnected_candidates(session, config)
+    assert await engine.run(pid, "stale recovery", request_origin="system_recovery") is None
+    assert engine.store.pend_queued_request(pid, "new request")
+    [(candidate, row)] = auto_recovery.list_disconnected_candidates(session, config)
+    assert (candidate.id, row.last_user_request, row.native_thread_id) == (pid, "new request", "kept-thread")
+    assert await engine.run(pid, "late recovery", request_origin="system_recovery", scheduled_at=scheduled) is None
+    engine.store.begin_turn(pid, user_request="new request")
+    engine.store.finish_active_history_round(pid, status="completed")
+    engine.store.set_turn(pid, turn_id=None, status="idle")
+    assert not auto_recovery.list_disconnected_candidates(session, config)
+    engine.store.begin_turn(pid, user_request="new failure", request_origin="human_aligned")
+    engine.store.finish_active_history_round(pid, status="failed")
+    engine.store.set_turn(pid, turn_id=None, status="idle")
+    assert auto_recovery.list_disconnected_candidates(session, config)
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_emergency_blocks_recovery_and_late_queue(root_context, monkeypatch):
+    session, engine = root_context
+    pid = "proj-root"
+    assert engine.store.pend_queued_request(pid, "cancel")
+    engine.store.set_turn(pid, turn_id=None, status="idle", error="failed")
+    loop = asyncio.new_event_loop()
+    loop.close()
+    monkeypatch.setattr(root, "_SERVICE_LOOP", loop)
+    with pytest.raises(root.ProjectResetError):
+        await engine.emergency_native(pid)
+    session.expire_all()
+    assert not engine.store.pend_queued_request(pid, "while resetting")
+    assert not auto_recovery.list_disconnected_candidates(session, auto_recovery.auto_recovery_config({}))
+    assert engine.store.ensure(pid).last_user_request == "cancel"
 
 
 @pytest.mark.asyncio
@@ -483,3 +592,130 @@ async def test_reset_snapshot_failure_also_keeps_fence(root_context, monkeypatch
     session.expire_all()
     assert engine.service.require_project("proj-root").context["runtime_reset_required"]
     assert "proj-root" in root._PROJECT_RESETTING
+
+
+@pytest.mark.asyncio
+async def test_emergency_blocks_dispatch_before_owner_loop_responds(root_context, monkeypatch):
+    session, engine = root_context
+    engine.store.set_turn("proj-root", turn_id="stuck", status="running")
+    loop = asyncio.new_event_loop()
+    loop.close()
+    monkeypatch.setattr(root, "_SERVICE_LOOP", loop)
+    with pytest.raises(root.ProjectResetError, match="执行线程不可用"):
+        await engine.emergency_native("proj-root")
+    session.expire_all()
+    context = engine.service.require_project("proj-root").context
+    assert context["runtime_reset_required"] is True and context["runtime_reset_host_witness"]
+    assert context["codex_multi_agent_mode"] == "native"
+    root._PROJECT_RESETTING.clear()
+    root._PROJECT_NATIVE_RESET.clear()
+    recover_interrupted_native_turns(session)
+    session.expire_all()
+    row = engine.store.ensure("proj-root")
+    assert row.status == "resetting" and not row.restart_recovery_pending
+    with pytest.raises(RuntimeError, match="清理尚未确认"):
+        await engine.multi_agent_mode("proj-root", "default")
+
+
+@pytest.mark.asyncio
+async def test_emergency_rejects_worker_in_setup_and_child_delegation(root_context, monkeypatch):
+    from contextlib import asynccontextmanager
+    from mac_system.agents import local_mcp
+    from tests.test_root_agent import _dispatch_fixture, _job, _worker_call
+
+    _, engine = root_context
+    entered, release, closing, stopped = (asyncio.Event() for _ in range(4))
+    endpoints = []
+    original = local_mcp.worker_mcp
+
+    class Runtime:
+        async def close(self):
+            closing.set()
+            await stopped.wait()
+
+    @asynccontextmanager
+    async def paused(*args, **kwargs):
+        async with original(*args, **kwargs) as endpoint:
+            endpoints.append(endpoint)
+            entered.set()
+            await release.wait()
+            yield endpoint
+
+    async def run(*args, **kwargs):
+        pytest.fail("worker launched after emergency")
+
+    root._ROOT_THREADS["proj-root"] = root._RootHandle(Runtime(), asyncio.get_running_loop(), "codex")
+    monkeypatch.setattr(local_mcp, "worker_mcp", paused)
+    _, _, send = _dispatch_fixture(root_context, "codex", run)
+    job = asyncio.create_task(send("one", _job("outer", "claude_code")))
+    await asyncio.wait_for(entered.wait(), 3)
+    reset = asyncio.create_task(engine.emergency_native("proj-root"))
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        denied = await _worker_call(endpoints[0], "delegate_tasks", tasks=[_job("inner", "codex")])
+        assert denied["isError"] and "not active" in str(denied)
+        release.set()
+        result = await asyncio.wait_for(job, 3)
+        assert not result["success"] and "not active" in str(result["results"])
+    finally:
+        release.set()
+        stopped.set()
+        await reset
+
+
+@pytest.mark.asyncio
+async def test_emergency_only_affects_selected_project_and_bypasses_steer(ctx):
+    from mac_system.agents.orchestrator import AgentOrchestrator
+
+    async def blocked(*args, **kwargs):
+        pytest.fail("emergency must bypass presentation and steer")
+
+    ctx.bridge.add_reaction = blocked
+    ctx.orchestrator.rotate_root_progress_for_timeline_event = blocked
+    ctx.orchestrator.emergency_native = AgentOrchestrator(ctx.service, runtime=None).emergency_native
+    other, selected = [
+        await ctx.service.create_project(name, "feature", "任务", creator_open_id="ou-user", feishu_chat_id="oc-chat")
+        for name in ("other", "selected")
+    ]
+    ctx.service.upsert_pending_intent("ou-user", None, "awaiting_description", chat_id="oc-chat")
+    await handle_text_message(ctx, message("/multi EMERGENCY"))
+    assert ctx.bridge.cards[-1][2]["header"]["title"]["content"] == "已回退到助手原生策略"
+    ctx.service.session.expire_all()
+    assert selected.context["codex_multi_agent_mode"] == "native"
+    assert not selected.context.get("runtime_reset_required")
+    assert "codex_multi_agent_mode" not in other.context
+    assert ctx.service.get_pending_intent("ou-user", "oc-chat") is None
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_emergency_requires_direct_command_and_reports_unconfirmed_cleanup(ctx):
+    await ctx.service.create_project("site", "feature", "任务", creator_open_id="ou-user", feishu_chat_id="oc-chat")
+    calls = []
+
+    async def fail(project_id):
+        calls.append(project_id)
+        raise root.ProjectResetError("停止超时")
+
+    ctx.orchestrator.emergency_native = fail
+    for key, value in (("parent_id", "om-older"), ("sender_type", "app"), ("message_type", "post"),
+                       ("attachments", [object()]), ("text", "/multi emergency extra")):
+        item = message("/multi emergency")
+        setattr(item, key, value)
+        await handle_text_message(ctx, item)
+        assert ctx.bridge.cards[-1][2]["header"]["title"]["content"] == "应急回退未执行"
+    assert not calls
+    await handle_text_message(ctx, message("/multi emergency"))
+    card = ctx.bridge.cards[-1][2]
+    assert len(calls) == 1 and card["header"]["template"] == "red"
+    assert "清理未确认" in str(card) and "/reset" in str(card)
+
+
+@pytest.mark.asyncio
+async def test_emergency_unsupported_provider_does_not_reset(root_context):
+    session, engine = root_context
+    engine.store.switch_provider("proj-root", "kimi_code")
+    with pytest.raises(RuntimeError, match="暂未接入"):
+        await engine.emergency_native("proj-root")
+    assert not root._PROJECT_RESETTING
+    assert "codex_multi_agent_mode" not in engine.service.require_project("proj-root").context

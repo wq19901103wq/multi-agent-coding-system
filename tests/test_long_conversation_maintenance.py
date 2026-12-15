@@ -288,7 +288,7 @@ def test_drain_checks_every_execution_and_delivery_kind(maintenance_context, kin
         elif kind == "agent":
             session.add(AgentSession(id="agent", project_id="implicit",
                                      root_agent_session_id="root", task_name="cli",
-                                     provider="external", objective="test", status="running"))
+                                     provider="external", access="read_only", objective="test", status="running"))
         else:
             session.add(NotificationOutbox(id="notice", project_id="implicit", recipient_id="chat",
                                            intent_type="report", dedupe_key="sending", status="sending"))

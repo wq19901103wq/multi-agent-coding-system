@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 
+from sqlalchemy import func, update
 from sqlmodel import Session, select
 
 from mac_system.core.project_service import ProjectService
@@ -69,6 +70,8 @@ def _recovery_candidate(
     if project.execution_status in {"running", "owner_reviewing", "waiting_user"}:
         return False
     context = project.context or {}
+    if context.get("runtime_reset_required") or context.get("auto_recovery_paused"):
+        return False
     last_attempt = _parse_iso(context.get(LAST_ATTEMPT_KEY))
     if last_attempt is not None:
         elapsed = (datetime.utcnow() - last_attempt).total_seconds()
@@ -83,6 +86,11 @@ def _recovery_candidate(
     window = datetime.utcnow() - timedelta(
         hours=int(config["failed_round_window_hours"])
     )
+    # A new request can be recovered, but a pre-cancellation failure must
+    # never be the reason to replay it.
+    cancelled_at = _parse_iso(context.get("auto_recovery_cancelled_at"))
+    if cancelled_at is not None:
+        window = max(window, cancelled_at)
     recent_failed = session.exec(
         select(ProjectHistoryRound.id)
         .where(
@@ -116,13 +124,18 @@ def list_disconnected_candidates(
     return candidates
 
 
-def stamp_recovery_attempt(project: Project) -> None:
-    """Remember the recovery attempt for cooldown deduplication."""
-    project.context = {
-        **(project.context or {}),
-        LAST_ATTEMPT_KEY: datetime.utcnow().isoformat(),
-    }
-    project.updated_at = datetime.utcnow()
+def stamp_recovery_attempt(session: Session, project: Project, scanned_at: datetime) -> bool:
+    """Claim only the scanned version, without overwriting a concurrent reset."""
+    now = datetime.utcnow()
+    result = session.execute(
+        update(Project)
+        .where(Project.id == project.id, Project.updated_at == scanned_at)
+        .values(
+            context=func.json_set(Project.context, f"$.{LAST_ATTEMPT_KEY}", now.isoformat()),
+            updated_at=now,
+        ).execution_options(synchronize_session=False)
+    )
+    return result.rowcount == 1
 
 
 def build_disconnected_recovery_trigger(
@@ -138,7 +151,7 @@ def build_disconnected_recovery_trigger(
     """
 
     service = ProjectService(session)
-    history = service.get_project_history_rounds(project.id)[-5:]
+    history = reversed(service.get_project_history_rounds(project.id, limit=5, newest_first=True))
     public = [
         {
             "instructions": r.user_instructions,

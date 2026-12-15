@@ -14,20 +14,23 @@ import json
 import logging
 import re
 import threading
-from contextlib import asynccontextmanager
+import unicodedata
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from concurrent.futures import Future as ConcurrentFuture
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from math import ceil
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
 
+from sqlalchemy import func, update
 from sqlmodel import Session, select
+import jsonschema
 
 from mac_system.agents.root_runtime import (
     AgentEvent,
-    CodexAppServerThread,
     DynamicTool,
     ProjectLeadRuntime,
     ProjectLeadRuntimeContext,
@@ -35,16 +38,17 @@ from mac_system.agents.root_runtime import (
     ProjectLeadRuntimeRegistry,
     ToolContext,
     TurnResult,
-    _turn_error_code,
 )
-from mac_system.agents.kimi_runtime import KimiWireThread
-from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
-from mac_system.agents.dsh_runtime import DshACPThread
-from mac_system.agents.ds_models import (
-    DS_PROVIDERS, alternate_channel, compose_ds_choice, ds_model_catalog, ds_model_runtime,
-    effective_channel, is_quota_failure, is_vision_failure, model_context_key, model_default,
-    parse_ds_choice, read_ds_selection, selection_to_choice, write_ds_selection,
+from mac_system.agents.approval_adapter import (
+    _native_approval_resolution, _native_approval_spec, _request_user_input_response,
 )
+from mac_system.agents.lead_adapters import (
+    ASYNC_CARD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, QUOTA_FALLBACKS, VISION_TARGET,
+    alternate_model, backend_channel, build_lead_registry, changed_model_context,
+    classify_handoff, lead_models, native_error_info, quota_fallback, selected_model,
+    worker_display, worker_model,
+)
+from mac_system.agents.ds_models import DS_PROVIDERS, is_quota_failure, is_vision_failure
 from mac_system.agents.process_lifecycle import snapshot_host_execution, host_execution_has_exited
 from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import Settings, load_agent_config
@@ -52,8 +56,12 @@ from mac_system.core.lock_manager import get_default_lock_manager
 from mac_system.core.provider_status import record_backend_status, unusable_backend
 from mac_system.core.notification_service import (
     deliver_card,
+    plain_report_card,
     is_retryable_delivery_error,
+    reconcile_retried_root_report,
+    retry_notification,
 )
+from mac_system.core.agent_history import NativeReceipts
 from mac_system.core.agent_work_items import settle_item
 from mac_system.core.demand_discovery import (
     demand_discovery_config,
@@ -109,6 +117,7 @@ from mac_system.feishu.card import (
 from mac_system.models import (
     ASYNC_USER_INPUT_STAGE,
     AgentSession,
+    AgentTurnRecord,
     AgentWorkItem,
     Approval,
     EventLog,
@@ -117,18 +126,19 @@ from mac_system.models import (
     ProjectDecision,
     ProjectOwnerReview,
     QuestionInteraction,
+    RootAgentSession,
 )
 from mac_system.utils.formatting import split_markdown_sections
 from mac_system.utils.redaction import redact_secrets, redact_text
 from mac_system.utils.usage import canonical_usage, token_usage_summary
 
 if TYPE_CHECKING:
+    from mac_system.agents.delegation_workspace import _WorkingCopy
     from mac_system.feishu.bridge import FeishuBridge
 
 
 logger = logging.getLogger(__name__)
 _ROOT_PROFILE_VERSION = "codex-native-root-v2"
-_DEFAULT_LEAD_MODEL = model_default("codex")
 _PROGRESS_HEARTBEAT_SECONDS = 60
 _PROGRESS_DELIVERY_BACKOFF_SECONDS = (15, 30, 60, 120)
 _NATIVE_INTERACTION_CARD_RETRY_SECONDS = 15
@@ -141,6 +151,9 @@ class _RootHandle:
     provider: str
     engine: "RootAgentEngine | None" = None
     closing: bool = False
+    shutdown_round_id: str | None = None
+    stop_round_id: str | None = None
+    multi_agent_mode: str | None = None
 
 
 @dataclass
@@ -178,6 +191,10 @@ class _TurnTiming:
     token_latest: dict[str, int] | None = None
     context_input_tokens: int | None = None
     context_compacted: bool = False
+    history_round_id: str | None = None
+    dispatch_recovery: _DispatchRecovery | None = None
+    provider: str | None = None
+    receipts: NativeReceipts = field(default_factory=NativeReceipts)
 
     def mark_once(self, field_name: str) -> None:
         if getattr(self, field_name) is None:
@@ -247,6 +264,7 @@ _OWNER_REVIEW_TASKS: dict[str, asyncio.Task[Any] | ConcurrentFuture[Any]] = {}
 _PROJECT_WORK: dict[str, set[asyncio.Task[Any]]] = {}
 _PROJECT_RESET_EPOCH: dict[str, int] = {}
 _PROJECT_RESETTING: set[str] = set()
+_PROJECT_NATIVE_RESET: set[str] = set()
 _PROJECT_RESET_TASKS: dict[str, asyncio.Task[Any]] = {}
 _RESET_WAIT_SECONDS = 30.0
 
@@ -281,305 +299,6 @@ async def _project_work(project_id: str, epoch: int | None = None):
                 work.discard(task)
                 if not work:
                     _PROJECT_WORK.pop(project_id, None)
-
-
-def _request_user_input_response(
-    selected: dict[str, str],
-) -> dict[str, Any]:
-    return {
-        "answers": {
-            question_id: {"answers": [value] if value else []}
-            for question_id, value in selected.items()
-        }
-    }
-
-
-def _native_approval_spec(
-    method: str,
-    params: dict[str, Any],
-    *,
-    file_changes: list[dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], Callable[[dict[str, str]], dict[str, Any]]]:
-    """Map Codex v2 approval requests to one mobile choice and response.
-
-    The method names and response shapes match Codex app-server 0.144.1.
-    MAC does not classify commands or invent an approval protocol; the
-    isolated Project Owner or the human chooses from Codex's native decisions.
-    """
-
-    provider_name = str(params.get("provider") or "Codex")
-    question_id = "approval_decision"
-    if method == "item/commandExecution/requestApproval":
-        command = redact_text(str(params.get("command") or "未提供命令"))
-        cwd = str(params.get("cwd") or "")
-        reason = str(params.get("reason") or f"{provider_name} 请求在当前沙箱外执行此命令")
-        details = [reason, f"目录：{cwd}" if cwd else ""]
-        for key, label in (
-            ("additionalPermissions", "额外权限"),
-            ("networkApprovalContext", "网络访问范围"),
-        ):
-            if isinstance(params.get(key), dict):
-                details.append(
-                    f"{label}：{json.dumps(params[key], ensure_ascii=False)}"
-                )
-        raw_available = params.get("availableDecisions")
-        exact_decisions = (
-            list(raw_available)
-            if isinstance(raw_available, list) and raw_available
-            else None
-        )
-        if exact_decisions is None:
-            # Older app-server versions omit availableDecisions. Preserve the
-            # documented string decisions and add any explicit policy hints.
-            exact_decisions = [
-                "accept",
-                "acceptForSession",
-                "decline",
-                "cancel",
-            ]
-            proposed_execpolicy = params.get("proposedExecpolicyAmendment")
-            if isinstance(proposed_execpolicy, list) and proposed_execpolicy:
-                exact_decisions.insert(
-                    2,
-                    {
-                        "acceptWithExecpolicyAmendment": {
-                            "execpolicy_amendment": proposed_execpolicy,
-                        }
-                    },
-                )
-            proposed_network = params.get("proposedNetworkPolicyAmendments")
-            if isinstance(proposed_network, list):
-                for amendment in proposed_network:
-                    if isinstance(amendment, dict):
-                        exact_decisions.insert(
-                            -2,
-                            {
-                                "applyNetworkPolicyAmendment": {
-                                    "network_policy_amendment": amendment,
-                                }
-                            },
-                        )
-
-        candidates: list[tuple[str, Any, str]] = []
-        used_labels: set[str] = set()
-
-        def add_candidate(label: str, decision: Any, description: str) -> None:
-            label = label.strip()
-            resolved = label
-            suffix = 2
-            while resolved in used_labels:
-                resolved = f"{label} {suffix}"
-                suffix += 1
-            used_labels.add(resolved)
-            candidates.append((resolved, decision, description))
-
-        string_candidates = {
-            "accept": ("允许本次", "仅允许这一次执行"),
-            "acceptForSession": (
-                "本会话允许",
-                "相同审批在本项目会话中不再重复询问",
-            ),
-            "decline": (
-                "拒绝并继续",
-                f"不执行这条命令，{provider_name} 继续寻找其他方案",
-            ),
-            "cancel": ("拒绝并停止", "不执行并停止当前轮次"),
-        }
-        for decision in exact_decisions:
-            if isinstance(decision, str):
-                presentation = string_candidates.get(decision)
-                if presentation is not None:
-                    add_candidate(presentation[0], decision, presentation[1])
-                continue
-            if not isinstance(decision, dict):
-                continue
-            execpolicy = decision.get("acceptWithExecpolicyAmendment")
-            if isinstance(execpolicy, dict):
-                amendment = execpolicy.get("execpolicy_amendment")
-                if isinstance(amendment, list) and amendment:
-                    summary = " ".join(
-                        " ".join(redact_text(str(part)).split())
-                        for part in amendment
-                    )[:100]
-                    add_candidate(
-                        f"允许规则：{summary}"[:100],
-                        decision,
-                        "持久保存 Codex 命令前缀规则，完整范围见审批详情",
-                    )
-                    rule_label = candidates[-1][0]
-                    prefix = json.dumps(redact_secrets(amendment), ensure_ascii=False)
-                    details.append(
-                        f"「{rule_label}」会保存跨会话规则。后续命令只要匹配以下参数前缀，"
-                        f"即使带有更多参数也可适用。\n```json\n{prefix}\n```"
-                    )
-                continue
-            network_policy = decision.get("applyNetworkPolicyAmendment")
-            if not isinstance(network_policy, dict):
-                continue
-            amendment = network_policy.get("network_policy_amendment")
-            if not isinstance(amendment, dict):
-                continue
-            host = " ".join(
-                redact_text(str(amendment.get("host") or "该主机")).split()
-            )[:80]
-            action = str(amendment.get("action") or "")
-            if action == "allow":
-                label = f"本会话允许访问 {host}"
-                description = f"应用网络规则，后续允许访问 {host}"
-            elif action == "deny":
-                label = f"本会话拒绝访问 {host}"
-                description = f"应用网络规则，后续拒绝访问 {host}"
-            else:
-                label = f"本会话应用 {host} 网络规则"
-                description = f"按 Codex 提议应用 {host} 的网络规则"
-            add_candidate(label[:100], decision, description)
-
-        if not candidates:
-            raise RuntimeError(
-                "Codex command approval offered no supported native decisions"
-            )
-        labels = {label: decision for label, decision, _ in candidates}
-        questions = [{
-            "question_id": question_id,
-            "decision_key": question_id,
-            "kind": "blocking",
-            "question": f"是否允许执行：{command}",
-            "reason": redact_text("\n".join(part for part in details if part)),
-            "options": [
-                {"key": label, "label": label, "description": description}
-                for label, _decision, description in candidates
-            ],
-            "allow_free_text": False,
-            "sensitivity": "internal",
-        }]
-
-        def build(selected: dict[str, str]) -> dict[str, Any]:
-            choice = selected.get(question_id, "")
-            if choice not in labels:
-                raise ValueError("Command approval response did not match a native option")
-            return {"decision": labels[choice]}
-
-        return questions, build
-
-    if method == "item/fileChange/requestApproval":
-        reason = str(params.get("reason") or "Codex 请求写入受保护的文件")
-        grant_root = str(params.get("grantRoot") or "")
-        details = [reason, f"范围：{grant_root}" if grant_root else ""]
-        if file_changes:
-            details.append(f"文件修改（{len(file_changes)} 项）：")
-            for change in file_changes:
-                kind = change.get("kind")
-                kind = kind if isinstance(kind, dict) else {}
-                action = {"add": "新增", "delete": "删除", "update": "修改"}.get(
-                    kind.get("type"), "未知操作"
-                )
-                path = str(change.get("path") or "未提供路径")
-                move_path = kind.get("move_path")
-                details.append(
-                    f"{action}：{path}"
-                    + (f" → {move_path}" if move_path else "")
-                )
-        else:
-            details.append("未取得本次文件修改清单。")
-        labels = {
-            "允许本次": "accept",
-            "本会话允许": "acceptForSession",
-            "拒绝并继续": "decline",
-            "拒绝并停止": "cancel",
-        }
-        questions = [{
-            "question_id": question_id,
-            "decision_key": question_id,
-            "kind": "blocking",
-            "question": "是否允许这次受保护文件修改？",
-            "reason": redact_text("\n".join(part for part in details if part)),
-            "options": [
-                {"key": label, "label": label, "description": description}
-                for label, description in (
-                    ("允许本次", "仅允许这一次修改"),
-                    ("本会话允许", "相同文件在本项目会话中不再重复询问"),
-                    ("拒绝并继续", "不应用修改，Codex 继续处理"),
-                    ("拒绝并停止", "不应用修改并停止当前轮次"),
-                )
-            ],
-            "allow_free_text": False,
-            "sensitivity": "internal",
-        }]
-
-        def build(selected: dict[str, str]) -> dict[str, Any]:
-            choice = selected.get(question_id, "")
-            if choice not in labels:
-                raise ValueError("File approval response did not match a native option")
-            return {"decision": labels[choice]}
-
-        return questions, build
-
-    if method == "item/permissions/requestApproval":
-        requested = params.get("permissions")
-        requested = requested if isinstance(requested, dict) else {}
-        reason = str(params.get("reason") or "Codex 请求额外执行权限")
-        cwd = str(params.get("cwd") or "")
-        questions = [{
-            "question_id": question_id,
-            "decision_key": question_id,
-            "kind": "blocking",
-            "question": "是否授予 Codex 请求的额外权限？",
-            "reason": redact_text("\n".join(part for part in (
-                reason,
-                f"目录：{cwd}" if cwd else "",
-                f"请求权限：{json.dumps(requested, ensure_ascii=False)}",
-            ) if part)),
-            "options": [
-                {"key": "允许本轮", "label": "允许本轮", "description": "权限仅在当前轮次有效"},
-                {"key": "本会话允许", "label": "本会话允许", "description": "权限在当前项目会话中有效"},
-                {"key": "拒绝", "label": "拒绝", "description": "不授予额外权限，Codex 继续处理"},
-            ],
-            "allow_free_text": False,
-            "sensitivity": "internal",
-        }]
-
-        def build(selected: dict[str, str]) -> dict[str, Any]:
-            choice = selected.get(question_id, "")
-            if choice not in {"允许本轮", "本会话允许", "拒绝"}:
-                raise ValueError(
-                    "Permission approval response did not match a native option"
-                )
-            return {
-                "permissions": requested if choice in {"允许本轮", "本会话允许"} else {},
-                "scope": "session" if choice == "本会话允许" else "turn",
-            }
-
-        return questions, build
-
-    raise RuntimeError(f"Unsupported Codex approval request: {method}")
-
-
-def _native_approval_resolution(
-    response: dict[str, Any],
-) -> tuple[str, str]:
-    """Describe the exact native approval result without reclassifying it.
-
-    The copy is derived from Codex's response enum/object, so the visible card
-    cannot claim that work is continuing after a native ``cancel`` response.
-    """
-
-    decision = response.get("decision")
-    if decision == "cancel":
-        return "✅ AI Project Owner 已代你选择，当前轮次已停止", "stopping"
-    if decision == "decline":
-        return "✅ AI Project Owner 已代你选择，已拒绝本次操作并继续处理", "running"
-    if isinstance(decision, dict):
-        network = decision.get("applyNetworkPolicyAmendment")
-        if isinstance(network, dict):
-            amendment = network.get("network_policy_amendment")
-            if isinstance(amendment, dict) and amendment.get("action") == "deny":
-                return (
-                    "✅ AI Project Owner 已代你选择，已拒绝该网络访问并继续处理",
-                    "running",
-                )
-    if "permissions" in response and not response.get("permissions"):
-        return "✅ AI Project Owner 已代你选择，已拒绝额外权限并继续处理", "running"
-    return "✅ AI Project Owner 已代你选择，已允许并继续处理", "running"
 
 
 def register_root_service_loop(loop: asyncio.AbstractEventLoop | None) -> None:
@@ -662,6 +381,36 @@ def _render_owner_human_context(context: list[dict[str, Any]]) -> str:
     return "\n".join(rows)
 
 
+def _cited_delegation_context(
+    service: ProjectService,
+    project_id: str,
+    latest: list[dict[str, Any]],
+    authority_refs: tuple[str, ...],
+) -> str:
+    """Keep a cited assignment visible without skipping a newer correction."""
+    refs = {ref for ref in authority_refs if ":instruction:" in ref}
+    anchor = latest[0].get("source_ref") if latest else None
+    if not refs or (latest and (anchor not in refs or len(refs) == 1)):
+        return ""
+
+    # Use only a contiguous, newest-first prefix of local human instructions.
+    # Never import a parent decision's cached text or truncate a restriction.
+    rows: list[str] = []
+    for history in service.get_project_history_rounds(project_id, limit=5, newest_first=True):
+        for item in _owner_human_context(history, None):
+            ref = item["source_ref"]
+            if ref not in refs or (anchor and ref != anchor):
+                return "\n".join(rows)
+            if anchor:
+                anchor = None
+                continue
+            row = _render_owner_human_context([item])
+            if len(rows) == 3 or len("\n".join([*rows, row])) > 1200:
+                return "\n".join(rows)
+            rows.append(row)
+    return "\n".join(rows)
+
+
 def latest_project_human_context(
     service: ProjectService,
     project_id: str,
@@ -676,16 +425,7 @@ def latest_project_human_context(
         else None
     )
     context: list[dict[str, Any]] = []
-    human_rounds = [
-        row
-        for row in service.get_project_history_rounds(project_id)
-        if any(
-            isinstance(item, dict)
-            and str(item.get("origin") or "").startswith("human")
-            for item in (row.user_instructions or [])
-        )
-    ]
-    for history_round in reversed(human_rounds[-5:]):
+    for history_round in service.recent_human_history_rounds(project_id):
         context.extend(_owner_human_context(history_round, None))
     context.extend(_owner_human_context(None, parent_decision))
 
@@ -769,6 +509,7 @@ def _persist_queued_request(
     project_id: str,
     user_request: str,
     request_origin: str,
+    scheduled_at: datetime,
 ) -> None:
     """Persist a queued human request so a restart cannot drop it.
 
@@ -778,12 +519,12 @@ def _persist_queued_request(
     they are skipped here.
     """
 
-    if request_origin == "owner_audit" or not str(user_request or "").strip():
+    if request_origin not in {"human", "human_aligned"} or not user_request.strip():
         return
     try:
         with Session(bind) as session:
             RootSessionStore(session).pend_queued_request(
-                project_id, user_request
+                project_id, user_request, scheduled_at=scheduled_at
             )
     except Exception:
         logger.warning(
@@ -806,15 +547,17 @@ def schedule_root_turn(
     parent_decision_id: str | None = None,
     reply_context: dict[str, Any] | None = None,
     expected_thread_id: str | None = None,
+    recovery_thread_id: str | None = None,
 ) -> None:
     """Submit a root turn to the application loop and return immediately."""
 
     scheduled_monotonic = monotonic()
+    scheduled_at = _now()
     with _ROOT_THREADS_GUARD:
         if project_id in _PROJECT_RESETTING:
             raise ProjectResetError("项目正在重置，请完成后重新发送。")
         scheduled_epoch = _PROJECT_RESET_EPOCH.get(project_id, 0)
-    _persist_queued_request(bind, project_id, trigger, request_origin)
+    _persist_queued_request(bind, project_id, trigger, request_origin, scheduled_at)
 
     async def execute_inner() -> None:
         bridge = None
@@ -836,11 +579,13 @@ def schedule_root_turn(
                     trigger,
                     actor_open_id=actor_open_id,
                     scheduled_monotonic=scheduled_monotonic,
+                    scheduled_at=scheduled_at,
                     visible_request=visible_request,
                     request_origin=request_origin,
                     parent_decision_id=parent_decision_id,
                     reply_context=reply_context,
                     expected_thread_id=expected_thread_id,
+                    recovery_thread_id=recovery_thread_id,
                 )
         finally:
             if bridge is not None:
@@ -1095,35 +840,184 @@ def _provider_selection_guidance(
     return "\n".join(lines)
 
 
-def _codex_role_overrides(
-    agent_config: dict[str, Any], config_directory: Path,
-) -> dict[str, Any]:
-    """Translate operator config to Codex's official ``agents.<role>`` layer."""
+@dataclass
+class _DispatchBudget:
+    remaining: int = 8  # Per top-level batch, shared across all branches.
+    batch_id: str = field(default_factory=lambda: uuid4().hex)
 
-    configured = agent_config.get("codex_agent_roles")
-    if not isinstance(configured, dict):
-        return {}
-    overrides: dict[str, Any] = {}
-    official_fields = ("description", "config_file", "nickname_candidates")
-    for role_name, raw_role in configured.items():
-        if not isinstance(role_name, str) or not isinstance(raw_role, dict):
-            continue
-        if raw_role.get("enabled", True) is not True:
-            continue
-        role = {
-            field: raw_role[field]
-            for field in official_fields
-            if raw_role.get(field) is not None
-        }
-        config_file = role.get("config_file")
-        if isinstance(config_file, str) and config_file:
-            path = Path(config_file).expanduser()
-            if not path.is_absolute():
-                path = config_directory / path
-            role["config_file"] = str(path.resolve())
-        if role:
-            overrides[f"agents.{role_name}"] = role
-    return overrides
+
+@dataclass
+class _DispatchRecovery:
+    """One caller's registry, bound only for a confirmed restart of the same round."""
+    thread_id: str
+    round_id: str
+    prompt: str = ""
+    restore: Callable | None = None
+    tasks: set[asyncio.Task] = field(default_factory=set)
+
+    def start(self, thread_id, turn_id):
+        if self.restore and self.thread_id == thread_id:
+            restore, self.restore = self.restore, None
+            restore(ToolContext(thread_id, turn_id, uuid4().hex, "delegate_tasks", self.tasks))
+
+    async def close(self):
+        self.restore = None
+        for task in self.tasks:
+            task.cancel()
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+
+
+@dataclass(frozen=True)
+class _DispatchScope:
+    budget: _DispatchBudget
+    parents: tuple[str, ...] = ()
+    parent_id: str | None = None
+    objectives: tuple[str, ...] = ()
+    write_paths: tuple[str, ...] | None = None
+    snapshot: _WorkingCopy | None = None
+    deadline: float | None = None
+    verify_shell: bool = False
+
+
+def _recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
+    """Keep every job addressable, but don't require rereading confirmed patches."""
+    pending, confirmed, available = [], [], []
+    for row in rows:
+        data = row.result
+        state = data.get("integration")
+        # A restarted worker lost its private copy. Its old receipts refer to that copy.
+        if (not fresh_copy and row.access == "workspace_write" and data.get("patch_target")
+                and data.get("patch") and (row.status, state) in (
+                    ("completed", "applied"), ("conflict", "applied_changed"))):
+            confirmed.append((row.task_name, state))
+        elif (not fresh_copy and row.access == "read_only" and row.status == "completed"
+              and data.get("success") is True and data.get("message") and not data.get("error")):
+            # Execution success says nothing about receipt or a reviewer's verdict.
+            available.append((row.task_name, row.provider))
+        else:
+            pending.append((row.task_name, row.provider))
+    prompt = " Do not start duplicates."
+    if pending:
+        prompt += (" Collect these existing jobs via delegate_tasks action=result by task_name "
+                   "(name, assignee): " + json.dumps(pending, ensure_ascii=False))
+    if available:
+        prompt += (" Read-only jobs (name, assignee). Reuse exact results already in this thread. "
+                   "For any missing, incomplete or uncertain result, collect by name via delegate_tasks "
+                   "action=result before proceeding. Never infer approval from completion: "
+                   + json.dumps(available, ensure_ascii=False))
+    if confirmed:
+        prompt += (" Previously applied patches (name, last check). Do not replay. "
+                   "Review current files for applied_changed and verify combined changes. "
+                   "Fetch details by name only if needed: " + json.dumps(confirmed, ensure_ascii=False))
+    return prompt
+
+
+def _restart_dispatch_budget(saved: dict, requested: int, limit: int, parent_deadline: float | None) -> dict:
+    """An interrupted worker loses its private copy. Budget one fresh attempt within both caps."""
+    now = time()
+    remaining = saved["expires"] - now
+    if remaining <= 0 or requested > limit:
+        raise ValueError("原任务已超时或超过当前时限")
+    # A hard exit has no stop timestamp. Charge the gap conservatively, as for old records.
+    started = saved.get("started", saved["expires"] - requested)
+    spent = max(0, saved.get("interrupted_at", now) - started)
+    seconds = min(requested, limit - spent)
+    if parent_deadline is not None:
+        seconds = min(seconds, parent_deadline - monotonic())
+    if seconds <= 0:
+        raise ValueError("父任务或子任务已无续跑时间")
+    return {**saved, "attempt": 1, "remaining_seconds": ceil(remaining), "expires": now + seconds}
+
+
+@dataclass
+class _DispatchJob:
+    call_id: str
+    call: dict
+    task: asyncio.Future
+    cancelling: bool = False
+    announced: bool = False
+    collectors: int = 0
+    offered_patch: str | None = None
+
+    def patch_id(self, item):
+        # Bind the exact bytes and file baseline to this caller's reservation.
+        payload = [self.call["reservation"], item["patch_base"], item["patch"]]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    def terminal_status(self):
+        if self.task.cancelled():
+            return "cancelled"
+        if self.task.exception():
+            return "failed"
+        outcome = self.task.result()[1]
+        if outcome.get("integration", {}).get("status") == "conflict":
+            return "conflict"
+        return "completed" if outcome["success"] else "failed"
+
+
+# One MAC process can run multiple event loops and projects bound to one checkout.
+# Reserve entire batches before any CLI starts. Refuse conflicts without waiting
+# on a parent which is itself waiting for the child.
+_WRITE_GUARD = threading.Lock()
+_WRITE_CLAIMS: dict[Path, str] = {}
+
+
+@contextmanager
+def _claim_writes(workspace: Path, calls: list[dict], scope: _DispatchScope):
+    claims = {}
+    base = workspace.resolve()
+    with _WRITE_GUARD:
+        for task in calls:
+            for path in task.get("write_paths", ()):
+                key = Path(unicodedata.normalize("NFC", str(base / path)).casefold())
+                for other in (*_WRITE_CLAIMS, *claims):
+                    if other == key or key in other.parents or other in key.parents:
+                        # Only the owner may pass a subset of its files down its own branch.
+                        if other not in claims and _WRITE_CLAIMS[other] in scope.parents:
+                            continue
+                        raise ValueError(f"Concurrent write conflict: {path}. Split files or retry later.")
+                claims[key] = task["claim_id"]
+        previous = {k: _WRITE_CLAIMS[k] for k in claims if k in _WRITE_CLAIMS}
+        _WRITE_CLAIMS.update(claims)
+    try:
+        yield
+    finally:
+        with _WRITE_GUARD:
+            for key in claims:
+                _WRITE_CLAIMS.pop(key, None)
+            _WRITE_CLAIMS.update(previous)
+
+
+_DELEGATION_ROUTE = (
+    "Delegate only through MAC MCP list_agents and delegate_tasks. "
+    "Do not use native delegation, legacy external tools or direct CLI calls to delegate. "
+    "If the user names an assignee, use that exact catalog ID. If unavailable or "
+    "unsuccessful, report why without substituting another agent or doing its task locally. "
+)
+
+_DELEGATION_VALUE = (
+    "At start, on resume and as blockers clear, scan all remaining work the user assigned within scope. "
+    "Respect limits, ordering and pauses. Exclude examples and withdrawn work. "
+    "Delegate on request, for necessary independent judgment or clear overall time savings from parallel work "
+    "after startup, context transfer, coordination, waiting, review and merge. "
+    "Keep short tasks, simple searches, counts, small edits, minor follow-ups and immediate blockers local. "
+    "Reuse ongoing work and results. Compare deliverables across the assignment before focusing on one. "
+    "Batch ready, uncovered whole deliverables first if independently verifiable despite shared setup/report. "
+    "Split one only on request, for independent review or if no other whole deliverable qualifies. "
+    "Keep interdependent steps together. Run in parallel. Owners do routine steps and verify results. "
+    "Reuse valid evidence. Check combined changes, gaps and required validations. Use the fewest agents needed. "
+    "Check inputs and environment from available evidence. Reuse list_agents across a batch for access and "
+    "tools to finish and verify. No preflight chat. "
+    "Supply missing inputs first. If no qualified assignee is available, keep optional work local "
+    "and report blocked required delegation. "
+    "Declare all tools needed for execution and verification in requires. "
+    "Budget timeout_seconds for setup and the full task with headroom. Early completion returns immediately. "
+)
+
+
+def _legacy_delegation_disabled(_arguments, _context):
+    raise ValueError("Use MAC MCP list_agents and delegate_tasks in proactive mode.")
 
 
 def _root_profile_key(tools: list[DynamicTool]) -> str:
@@ -1146,12 +1040,7 @@ def _root_profile_key(tools: list[DynamicTool]) -> str:
 
 def _external_progress_label(provider: str, kind: str, detail: str) -> str | None:
     """Translate external CLI progress into concise user-facing activity."""
-    display = {
-        "claude_code": "Claude Code", "dsh": "DeepSeek Harness",
-        "kimi_code": "Kimi Code",
-        "codex": "Codex",
-        "pi": "Pi",
-    }.get(provider, provider)
+    display = worker_display(provider)
     if kind == "thinking":
         return f"{display} 正在分析任务"
     if kind == "commentary":
@@ -1236,7 +1125,7 @@ def _upsert_native_child(
     state.native_child_models[thread_id] = model or state.native_child_models.get(thread_id)
     if existing is None:
         number = sum(row.kind == "native" for row in state.agent_executions.values()) + 1
-        display = f"Codex 子 Agent {number}"
+        display = f"{state.root_provider_name} 子 Agent {number}"
     else:
         display = existing.display
     return _upsert_agent_execution(
@@ -1514,7 +1403,7 @@ def _native_status_card(
     error = payload.get("error")
     if (
         isinstance(error, dict)
-        and error.get("codexErrorInfo") == "serverOverloaded"
+        and native_error_info(error) == "serverOverloaded"
     ):
         if payload.get("willRetry") is True:
             return f"所选模型暂时容量不足，{provider} 正在原生自动重试。", "orange", "running"
@@ -1552,7 +1441,7 @@ def _turn_failure_detail(result: TurnResult) -> str | None:
         elif event.kind == "error":
             error = event.payload.get("error")
         if isinstance(error, dict):
-            error = error.get("message") or error.get("codexErrorInfo")
+            error = error.get("message") or native_error_info(error)
         detail = _compact_text(redact_text(str(error or "")), limit=1_200)
         if detail:
             return detail
@@ -1591,13 +1480,55 @@ class RootAgentEngine:
         self._progress_flush_events: dict[str, asyncio.Event] = {}
         self._progress_min_delivery_interval = 1.5 if feishu_bridge is not None else 0.0
         self._turn_timings: dict[str, _TurnTiming] = {}
+        self._turn_handoffs: dict[str, asyncio.Event] = {}
         self._agent_config = load_agent_config(settings.agent_config_path)
-        self.lead_runtime_registry = lead_runtime_registry or ProjectLeadRuntimeRegistry(
-            {"codex": self._create_codex_lead_runtime,
-             "kimi_code": self._create_kimi_lead_runtime,
-             "claude_code": self._create_claude_lead_runtime,
-             "dsh": self._create_dsh_lead_runtime}
+        self.lead_runtime_registry = lead_runtime_registry or build_lead_registry(
+            lambda: self.settings, lambda: self._agent_config,
         )
+
+    def _project_multi_agent_mode(self, project: Project) -> tuple[str, bool]:
+        # Keep the existing key so project overrides survive provider changes.
+        override = (project.context or {}).get("codex_multi_agent_mode")
+        if override in ("native", "proactive"):
+            return override, False
+        default = self._agent_config.get("codex_multi_agent_mode")
+        return ("proactive" if default == "proactive" else "native"), True
+
+    async def multi_agent_mode(
+        self, project_id: str, action: str = "status"
+    ) -> tuple[str, bool]:
+        """Return the project delegation mode and whether it follows the default."""
+        if action not in ("status", "native", "proactive", "default"):
+            raise ValueError("未知派工模式，设置未更改。")
+        async with get_default_lock_manager().try_acquire(project_id) as acquired:
+            self.session.expire_all()
+            project = self.service.require_project(project_id)
+            durable = self.session.exec(
+                select(RootAgentSession).where(RootAgentSession.project_id == project_id)
+            ).first()
+            context = dict(project.context or {})
+            provider = durable.provider if durable else (
+                context.get("execution_provider") or self.store.default_provider
+            )
+            if not self.lead_runtime_registry.supports_mcp(provider):
+                raise RuntimeError("当前助手暂未接入 MAC 派工工具，无法使用 `/multi`。")
+            if action == "status":
+                return self._project_multi_agent_mode(project)
+            if project_id in _PROJECT_RESETTING or context.get("runtime_reset_required"):
+                raise RuntimeError("清理尚未确认，设置未更改。请先用 /reset 确认停止。")
+            if not acquired or (durable and (
+                durable.status != "idle" or durable.active_turn_id or durable.restart_recovery_pending
+            )):
+                raise RuntimeError("当前项目仍在处理消息，设置未更改。可等本轮结束，或单独发送 /multi emergency 取消当前执行和排队任务并回退。")
+            if action == "default":
+                context.pop("codex_multi_agent_mode", None)
+            else:
+                context["codex_multi_agent_mode"] = action
+            if context != (project.context or {}):
+                project.context = context
+                project.updated_at = _now()
+                self.session.commit()
+            return self._project_multi_agent_mode(project)
 
     async def set_lead_provider(
         self, project_id: str, provider: str
@@ -1625,7 +1556,7 @@ class RootAgentEngine:
                 await self._release_root(project_id, handle.runtime)
             return self.store.switch_provider(project_id, provider)
 
-    async def run(self, project_id: str, trigger: str, **kwargs: Any) -> TurnResult:
+    async def run(self, project_id: str, trigger: str, **kwargs: Any) -> TurnResult | None:
         async with _project_work(project_id):
             return await self._run(project_id, trigger, **kwargs)
 
@@ -1636,12 +1567,14 @@ class RootAgentEngine:
         *,
         actor_open_id: str | None = None,
         scheduled_monotonic: float | None = None,
+        scheduled_at: datetime | None = None,
         visible_request: str | None = None,
         request_origin: str = "human",
         parent_decision_id: str | None = None,
         reply_context: dict[str, Any] | None = None,
         expected_thread_id: str | None = None,
-    ) -> TurnResult:
+        recovery_thread_id: str | None = None,
+    ) -> TurnResult | None:
         project = self.service.require_project(project_id)
         if project.bot_account_id != self.service.bot_account_id:
             self.service.bot_account_id = project.bot_account_id
@@ -1654,6 +1587,20 @@ class RootAgentEngine:
         lock = await get_default_lock_manager().acquire(project_id)
         async with lock:
             self.session.expire_all()
+            # The recovery scanner and the Feishu account run in different
+            # processes. A locally queued recovery may predate the reset.
+            context = self.service.require_project(project_id).context or {}
+            if context.get("runtime_reset_required"):
+                raise ProjectResetError("清理尚未确认，请先重新执行 /reset。")
+            if request_origin == "system_recovery" and (
+                context.get("auto_recovery_paused")
+                or (scheduled_at and scheduled_at.isoformat() <= context.get("auto_recovery_cancelled_at", ""))
+            ):
+                return
+            if recovery_thread_id is not None:
+                recovery = self.store.get_restart_recovery(project_id)
+                if recovery is None or recovery[0] != recovery_thread_id:
+                    return
             if expected_thread_id and not self.store.matches_codex_thread(
                 project_id, expected_thread_id
             ):
@@ -1668,6 +1615,7 @@ class RootAgentEngine:
             root: ProjectLeadRuntime | None = None
             heartbeat: asyncio.Task[None] | None = None
             native_turn_completed = False
+            handoff = self._turn_handoffs[project_id] = asyncio.Event()
             try:
                 if request_origin == "human_aligned":
                     settled_alignment = []
@@ -1694,7 +1642,7 @@ class RootAgentEngine:
                             "选择的全部结果边界。它们共同生效，不得只保留最后一项：]\n"
                             f"{settled_text}"
                         )
-                self.store.begin_turn(
+                begun = self.store.begin_turn(
                     project_id,
                     user_request=current_user_request,
                     actor_open_id=actor_open_id,
@@ -1702,8 +1650,13 @@ class RootAgentEngine:
                     parent_decision_id=parent_decision_id,
                     reply_context=reply_context,
                 )
+                timing = self._turn_timings[project_id]
+                timing.history_round_id = begun.active_history_round_id
+                if recovery_thread_id and begun.active_history_round_id:
+                    timing.dispatch_recovery = _DispatchRecovery(recovery_thread_id, begun.active_history_round_id)
+                timing.provider = begun.provider
                 current = monotonic()
-                provider_name = "Kimi" if self.store.ensure(project_id).provider == "kimi_code" else "Codex"
+                provider_name = self.lead_runtime_registry.display_name(begun.provider)
                 progress_state = _ProgressState(
                     started_monotonic=current,
                     last_event_monotonic=current,
@@ -1731,42 +1684,63 @@ class RootAgentEngine:
                     name=f"mac-progress-{project_id}",
                 )
                 root, result = await self._run_with_failover(
-                    project, trigger, progress_state, expected_thread_id=expected_thread_id
+                    project, trigger, progress_state, expected_thread_id=expected_thread_id,
+                    **({"recovery_thread_id": recovery_thread_id} if recovery_thread_id else {}),
                 )
-                native_turn_completed = True
+                with _ROOT_THREADS_GUARD:
+                    handle = _ROOT_THREADS.get(project_id)
+                    shutdown_round_id = (
+                        handle.shutdown_round_id
+                        if handle is not None and handle.runtime is root
+                        and handle.shutdown_round_id != handle.stop_round_id
+                        else None
+                    )
+                    restart_queued = False
+                    if shutdown_round_id is not None and result.status == "interrupted":
+                        # Commit the continuation before any await or idle projection.
+                        restart_queued = self.store.mark_shutdown_interrupted_for_recovery(
+                            project_id, shutdown_round_id, native_interruption_confirmed=True
+                        )
                 timing = self._turn_timings[project_id]
                 timing.mark_once("turn_completed")
                 progress_state.root_usage = timing.turn_token_usage()
+                reports = self._stage_turn_report(
+                    project, result, user_request=current_user_request,
+                    request_origin=request_origin, parent_decision_id=parent_decision_id,
+                )
+                self.store.finish_active_history_round(
+                    project_id,
+                    status=(
+                        "delivery_pending" if reports
+                        else "missing_report" if result.status == "completed"
+                        else result.status
+                    ),
+                    native_turn_id=result.turn_id,
+                    commit=False,
+                )
+                self.store.set_turn(project_id, turn_id=None, status="idle")
+                native_turn_completed = True
+                if shutdown_round_id is not None:
+                    handle.shutdown_round_id = None
+                handoff.set()
                 await self._stop_progress_heartbeat(heartbeat)
                 heartbeat = None
                 await self._flush_progress_snapshots(project_id)
-                self.store.set_turn(project_id, turn_id=None, status="idle")
-                if result.status in {"interrupted", "declined"}:
-                    self.store.finish_active_history_round(
-                        project_id, status=result.status
-                    )
                 try:
                     await self._publish_turn_status(
                         project,
                         result,
+                        restart_queued=restart_queued,
                         user_request=current_user_request,
                         request_origin=request_origin,
                         parent_decision_id=parent_decision_id,
+                        reports=reports,
                     )
                 except Exception:
                     logger.warning(
                         "Root completion projection failed for %s",
                         project_id,
                         exc_info=True,
-                    )
-                if result.status == "failed":
-                    # ``turn/completed`` with ``status=failed`` is a terminal
-                    # native boundary.  The failure card is useful UI, but it
-                    # must not be the only thing that closes the durable
-                    # project round.  Keep this fallback after projection so a
-                    # card/database error cannot leave ``idle + pending``.
-                    self.store.finish_active_history_round(
-                        project_id, status="failed"
                     )
                 if result.final_message:
                     try:
@@ -1776,6 +1750,7 @@ class RootAgentEngine:
                             visible_request=current_user_request,
                             request_origin=request_origin,
                             parent_decision_id=parent_decision_id,
+                            reports=reports,
                         )
                     except Exception:
                         logger.warning(
@@ -1804,7 +1779,7 @@ class RootAgentEngine:
                         await self._release_root(project_id, root)
                     except Exception:
                         logger.warning(
-                            "Failed to close failed native Codex transport for %s",
+                            "Failed to close failed native Agent transport for %s",
                             project_id,
                             exc_info=True,
                         )
@@ -1832,16 +1807,13 @@ class RootAgentEngine:
                             exc_info=True,
                         )
                 else:
-                    failed_turn_id = self._recover_failed_turn(project_id, reported_exc)
-                    if isinstance(exc, Exception):
-                        await self._publish_failure_safely(
-                            project_id,
-                            reported_exc,
-                            native_turn_id=failed_turn_id,
-                            user_request=current_user_request,
-                            request_origin=request_origin,
-                            parent_decision_id=parent_decision_id,
-                        )
+                    await self._recover_failed_turn(
+                        project_id,
+                        reported_exc,
+                        user_request=current_user_request if isinstance(exc, Exception) else None,
+                        request_origin=request_origin,
+                        parent_decision_id=parent_decision_id,
+                    )
                 timing = self._turn_timings.get(project_id)
                 if timing is not None:
                     timing.mark_once("turn_completed")
@@ -1850,6 +1822,8 @@ class RootAgentEngine:
                     self._persist_turn_timing(project_id, "failed", None)
                 raise
             finally:
+                handoff.set()
+                self._turn_handoffs.pop(project_id, None)
                 await self._stop_progress_heartbeat(heartbeat)
                 self._progress.pop(project_id, None)
                 self._turn_timings.pop(project_id, None)
@@ -1902,7 +1876,7 @@ class RootAgentEngine:
                         raise ProjectThreadChangedError(
                             "原 Codex 会话已切换，这条卡片答复未发送。"
                         )
-                if handle.provider != "codex" or handle.runtime.thread_id != expected_thread_id:
+                if handle.provider != ASYNC_CARD_PROVIDER or handle.runtime.thread_id != expected_thread_id:
                     raise ProjectThreadChangedError(
                         "原 Codex 会话已切换，这条卡片答复未发送。"
                     )
@@ -2014,41 +1988,82 @@ class RootAgentEngine:
         """Stop the current provider work without ending its persistent thread."""
 
         row = self.store.ensure(project_id)
+        turn_id = row.active_turn_id
         with _ROOT_THREADS_GUARD:
             handle = _ROOT_THREADS.get(project_id)
+            if handle is not None:
+                handle.stop_round_id = row.active_history_round_id
         if handle is None:
-            return False
-        current = asyncio.get_running_loop()
-        if handle.loop is current:
-            interrupted = await handle.runtime.interrupt(row.active_turn_id)
+            if not row.restart_recovery_pending:
+                return False
+            self.store.finish_active_history_round(project_id, status="interrupted")
+            self.store.set_turn(
+                project_id, turn_id=None, status="idle", restart_recovery_pending=False
+            )
+            return True
+
+        async def stop_provider_work() -> bool:
+            interrupted = await handle.runtime.interrupt(turn_id)
             if interrupted:
                 await handle.runtime.clean_background_terminals()
-                # The native interrupt acknowledgement is the execution
-                # boundary. Persist it before the Feishu handler confirms the
-                # stop so the card and backend can never disagree while the
-                # owning run coroutine unwinds.
-                self.store.finish_active_history_round(
-                    project_id, status="interrupted"
-                )
-                self.store.set_turn(project_id, turn_id=None, status="idle")
             return interrupted
-        elif handle.loop.is_running():
-            async def stop_provider_work() -> bool:
-                interrupted = await handle.runtime.interrupt(row.active_turn_id)
-                if interrupted:
-                    await handle.runtime.clean_background_terminals()
-                return interrupted
 
+        current = asyncio.get_running_loop()
+        if handle.loop is current:
+            interrupted = await stop_provider_work()
+        elif handle.loop.is_running():
             pending = asyncio.run_coroutine_threadsafe(stop_provider_work(), handle.loop)
             interrupted = await asyncio.wrap_future(pending)
-            if interrupted:
-                self.store.finish_active_history_round(
-                    project_id, status="interrupted"
-                )
-                self.store.set_turn(project_id, turn_id=None, status="idle")
-            return interrupted
         else:
             return False
+        if interrupted:
+            # Persist the explicit stop before Feishu acknowledges it, even
+            # if shutdown reached the same native terminal boundary first.
+            self.store.finish_active_history_round(project_id, status="interrupted")
+            self.store.set_turn(
+                project_id, turn_id=None, status="idle", restart_recovery_pending=False
+            )
+        return interrupted
+
+    def _fence_native(self, project_id: str, witness: dict | None = None) -> None:
+        # Update only the control keys. The running turn has a separate
+        # Session and may still be recording unrelated project information.
+        context = func.json_set(
+            func.json_remove(Project.context, "$.queued_user_request_ts", "$.auto_recovery_last_attempt_ts"),
+            "$.codex_multi_agent_mode", "native",
+            "$.runtime_reset_required", func.json("true"),
+            "$.auto_recovery_paused", func.json("true"),
+            "$.auto_recovery_cancelled_at", _now().isoformat(),
+        )
+        if witness:
+            context = func.json_insert(context, "$.runtime_reset_host_witness",
+                                       func.json(json.dumps(witness)))
+        self.session.execute(
+            update(Project).where(Project.id == project_id).values(
+                context=context, updated_at=_now(),
+            ).execution_options(synchronize_session=False)
+        )
+
+    async def emergency_native(self, project_id: str) -> None:
+        """Disable MAC dispatch at ingress, even if the owner loop is wedged."""
+        await self.multi_agent_mode(project_id, "status")  # Nonblocking capability check.
+        # If the owner loop cannot even begin cleanup, a later /reset still
+        # needs evidence of which old host must have exited after a restart.
+        try:
+            witness = snapshot_host_execution()
+        except Exception:
+            logger.warning("Could not snapshot host at ingress, retrying during reset", exc_info=True)
+            witness = None
+        self._fence_native(project_id, witness)
+        await self.service.log_event(project_id, "WARNING", "Explicit /multi emergency requested")
+        self.session.commit()
+        with _ROOT_THREADS_GUARD:
+            _PROJECT_NATIVE_RESET.add(project_id)
+            _PROJECT_RESETTING.add(project_id)
+        try:
+            await self.reset_project_runtime(project_id)
+        except Exception as exc:
+            raise ProjectResetError(str(exc)) from exc
 
     async def reset_project_runtime(self, project_id: str) -> None:
         """Force-stop only this project's execution; retain native history."""
@@ -2064,7 +2079,8 @@ class RootAgentEngine:
                 self._reset_on_owner_loop(project_id), target
             )
             try:
-                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(pending)), 75)
+                timeout = 10 if project_id in _PROJECT_NATIVE_RESET else 75
+                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(pending)), timeout)
             except asyncio.TimeoutError as exc:
                 raise RuntimeError("重置执行线程未及时响应；清理结果尚未确认，请勿认为已经恢复。") from exc
         else:
@@ -2199,6 +2215,14 @@ class RootAgentEngine:
             context = dict(project.context or {})
             context.pop("runtime_reset_required", None)
             context.pop("runtime_reset_host_witness", None)
+            # A cancelled turn may have flushed an older context during close.
+            if project_id in _PROJECT_NATIVE_RESET:
+                context["codex_multi_agent_mode"] = "native"
+            if project_id in _PROJECT_NATIVE_RESET or context.get("auto_recovery_paused"):
+                context["auto_recovery_paused"] = True
+                context["auto_recovery_cancelled_at"] = _now().isoformat()
+                context.pop("queued_user_request_ts", None)
+                context.pop("auto_recovery_last_attempt_ts", None)
             project.context = context
             self.session.add(project)
             await self.service.log_event(project_id, "INFO", "Project execution reset by explicit /reset", {
@@ -2211,12 +2235,15 @@ class RootAgentEngine:
                     _ROOT_THREADS.pop(project_id, None)
                 _PROJECT_RESET_EPOCH[project_id] += 1
                 _PROJECT_RESETTING.discard(project_id)
+                _PROJECT_NATIVE_RESET.discard(project_id)
         except BaseException as exc:
             self.session.rollback()
             self.session.expire_all()
             row = self.store.set_turn(project_id, turn_id=None, status="resetting", error=str(exc))
             row.restart_recovery_pending = False
             self.session.add(row)
+            if project_id in _PROJECT_NATIVE_RESET:
+                self._fence_native(project_id, old_witness)
             self.session.commit()
             raise
 
@@ -2257,7 +2284,7 @@ class RootAgentEngine:
             await self.service.log_event(
                 project_id,
                 "INFO",
-                "Native Codex thread reset by explicit user command",
+                "Native thread reset by explicit user command",
                 {
                     "old_thread_id": old_thread_id,
                     "new_thread_id": None,
@@ -2270,20 +2297,7 @@ class RootAgentEngine:
     async def list_lead_models(self, project_id: str) -> list[dict[str, Any]]:
         project = self.service.require_project(project_id)
         provider = self.store.ensure(project_id).provider
-        if provider in DS_PROVIDERS:
-            return ds_model_catalog(self.settings)
-        if provider != "codex":
-            raise RuntimeError("当前 /model 仅支持 Codex、Claude Code 和 DSH；不会替你切换执行助手。")
-        # A separate catalog connection cannot disturb the active project
-        # thread, and does not start a model turn or spend inference tokens.
-        catalog = CodexAppServerThread(
-            codex_bin=self.settings.codex_bin, cwd=Path(project.workspace_path),
-            tools=[], startup_timeout_seconds=15, request_timeout_seconds=15,
-        )
-        try:
-            return await asyncio.wait_for(catalog.list_models(), timeout=25)
-        finally:
-            await catalog.close()
+        return await lead_models(self.settings, provider, Path(project.workspace_path))
 
     async def set_lead_model(
         self, project_id: str, model: str | None, *, expected_provider: str | None = None
@@ -2309,34 +2323,11 @@ class RootAgentEngine:
             provider = durable.provider
             if expected_provider is not None and provider != expected_provider:
                 raise RuntimeError("执行助手已变化，请重新发送 `/model`。")
-            if provider not in {"codex", *DS_PROVIDERS}:
-                raise RuntimeError(
-                    "当前 `/model` 仅对 Codex、Claude Code 和 DSH 生效。"
-                )
             if durable.status != "idle" or durable.active_turn_id is not None:
                 raise RuntimeError("当前项目仍在处理消息，请等本轮结束后再切换模型。")
 
-            if provider in DS_PROVIDERS:
-                # DS assistants persist (channel, size), not a wire choice string;
-                # the combined "{channel}-{size}" id only exists on the Feishu boundary.
-                old_channel, old_size = read_ds_selection(project.context, provider)
-                old_model = selection_to_choice((old_channel, old_size))
-                if model:
-                    parsed = parse_ds_choice(model)
-                    if parsed is None:
-                        raise RuntimeError("未知 DS 模型选项，请发送 `/model` 选择渠道和型号。")
-                    ds_model_runtime(self.settings, provider, model)
-                    new_selection: tuple[str | None, str | None] = parsed
-                else:
-                    new_selection = (None, None)
-                unchanged = new_selection == (old_channel, old_size)
-            else:
-                context_key = model_context_key(provider)
-                old_model = (project.context or {}).get(context_key) or None
-                unchanged = (model or model_default(provider)) == (
-                    old_model or model_default(provider))
-                new_selection = None
-            if unchanged:
+            old_model, next_context = changed_model_context(self.settings, provider, project.context, model)
+            if next_context is None:
                 # Already the effective choice: keep the current conversation
                 # and native thread intact instead of detaching them.
                 return old_model, model
@@ -2347,15 +2338,6 @@ class RootAgentEngine:
                 await self._release_root(project_id, handle.runtime)
 
             self.store.clear_native_thread(project_id)
-            next_context = dict(project.context or {})
-            if provider in DS_PROVIDERS:
-                assert new_selection is not None
-                next_context = write_ds_selection(
-                    next_context, provider, *new_selection)
-            elif model is None:
-                next_context.pop(model_context_key(provider), None)
-            else:
-                next_context[model_context_key(provider)] = model
             project.context = {
                 **next_context,
                 "root_thread_reset_pending": True,
@@ -2379,18 +2361,20 @@ class RootAgentEngine:
             return old_model, model
 
     async def _run_with_failover(
-        self, project, trigger, progress_state, *, expected_thread_id: str | None = None
+        self, project, trigger, progress_state, *, expected_thread_id: str | None = None,
+        recovery_thread_id: str | None = None,
     ):
         """Host-visible, one-way takeover after native recovery is exhausted.
 
         Only runtime failures cross this boundary. Delivery/Owner/DB errors
         after a successful turn can never cause a second execution.
         """
-        if not expected_thread_id:
+        pinned_thread_id = recovery_thread_id or expected_thread_id
+        if not pinned_thread_id:
             await self._maybe_restore_quota_failover(project)
         pinned_provider = (project.context or {}).get("execution_provider")
         durable = self.store.ensure(project.id)
-        handoff = {} if expected_thread_id else (durable.provider_handoff or {})
+        handoff = {} if pinned_thread_id else (durable.provider_handoff or {})
         if handoff.get("to_provider") != durable.provider:
             handoff = {}
         if handoff.get("status") == "pending":
@@ -2402,7 +2386,7 @@ class RootAgentEngine:
         async def execute(text):
             nonlocal channel_retried
             provider = self.store.ensure(project.id).provider
-            provider_name = "Kimi" if provider == "kimi_code" else "Codex"
+            provider_name = self.lead_runtime_registry.display_name(provider)
             if progress_state.root_provider_name != provider_name:
                 timing = self._turn_timings[project.id]
                 progress_state.external_usage["previous-root"] = (
@@ -2414,21 +2398,24 @@ class RootAgentEngine:
                 progress_state.executor = f"{provider_name} Root"
                 _start_progress_big_step(progress_state, "故障后接续任务", executor=progress_state.executor)
             root = await self._root_thread(
-                project, expected_thread_id=expected_thread_id
+                project, expected_thread_id=pinned_thread_id
             )
+            if recovery_thread_id and root.thread_id != recovery_thread_id:
+                raise ProjectThreadChangedError("重启前的会话已切换，未启动续跑。")
             if expected_thread_id and (
-                provider != "codex" or root.thread_id != expected_thread_id
+                provider != ASYNC_CARD_PROVIDER or root.thread_id != expected_thread_id
             ):
                 raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
             timing = self._turn_timings[project.id]
+            timing.provider = provider
             timing.thread_ready = monotonic()
             timing.root_thread_id = root.thread_id
-            if self.store.ensure(project.id).provider == "codex":
+            if self.lead_runtime_registry.capabilities(provider).cumulative_usage:
                 timing.token_baseline = self._latest_token_totals(project.id, root.thread_id)
             active_model = getattr(root, "active_model", None)
             progress_state.root_model = active_model
             progress_state.model = active_model
-            if not channel_retried:
+            if not recovery_thread_id and not channel_retried:
                 # Proactive: a fresh quota mark from an earlier failure means
                 # this backend will fail again; switch before wasting a turn.
                 provider_now = self.store.ensure(project.id).provider
@@ -2439,7 +2426,7 @@ class RootAgentEngine:
                         quota_switch = await self._auto_switch_ds_channel(
                             project, stale.detail or "该渠道近期额度受限")
                         switch_label = "当前渠道欠费，已切换渠道重试"
-                    elif provider_now == "kimi_code":
+                    elif provider_now in QUOTA_FALLBACKS:
                         quota_switch = await self._auto_switch_kimi_provider(
                             project, stale.detail or "Kimi 近期额度受限")
                         switch_label = "Kimi 额度受限，已切换助手重试"
@@ -2450,10 +2437,15 @@ class RootAgentEngine:
                         self._update_progress(project.id, label=switch_label, detail="")
                         return await execute(text)
             runtime_error: ProjectLeadRuntimeError | None = None
+            recovery = timing.dispatch_recovery
             try:
-                result = await root.run_turn(text)
+                result = await root.run_turn(text + recovery.prompt if recovery else text)
             except ProjectLeadRuntimeError as exc:
                 runtime_error, result = exc, None
+            finally:
+                if recovery:
+                    timing.dispatch_recovery = None
+                    await recovery.close()
             quota_detail = str(runtime_error) if runtime_error is not None else (
                 (_turn_failure_detail(result) or "") if result is not None and result.status == "failed" else "")
             quota_switch = False
@@ -2463,10 +2455,10 @@ class RootAgentEngine:
                 record_backend_status(
                     self.session, *self._backend_observation(project, provider_now),
                     "quota_exhausted", quota_detail)
-                if provider_now in DS_PROVIDERS:
+                if not recovery_thread_id and provider_now in DS_PROVIDERS:
                     quota_switch = await self._auto_switch_ds_channel(project, quota_detail)
                     switch_label = "当前渠道欠费，已切换渠道重试"
-                elif provider_now == "kimi_code":
+                elif not recovery_thread_id and provider_now in QUOTA_FALLBACKS:
                     quota_switch = await self._auto_switch_kimi_provider(project, quota_detail)
                     switch_label = "Kimi 额度受限，已切换助手重试"
             if quota_switch:
@@ -2475,7 +2467,7 @@ class RootAgentEngine:
                 channel_retried = True
                 self._update_progress(project.id, label=switch_label, detail="")
                 return await execute(text)
-            if not channel_retried and quota_detail and is_vision_failure(quota_detail):
+            if not recovery_thread_id and not channel_retried and quota_detail and is_vision_failure(quota_detail):
                 # A text-only model rejected image input. Switching billing
                 # channel cannot help (the model still cannot see), so move
                 # the project to a vision-capable execution provider.
@@ -2502,7 +2494,7 @@ class RootAgentEngine:
         try:
             root, result = await execute(trigger)
         except (ProjectLeadRuntimeError, OSError) as exc:
-            if expected_thread_id:
+            if pinned_thread_id:
                 raise
             failure_detail = str(exc)
             quota_override = is_quota_failure(failure_detail)
@@ -2513,19 +2505,14 @@ class RootAgentEngine:
             # Retain the adapter's bounded native retries and its successful
             # result. Interrupted/declined turns and normal task failures stay
             # with their provider; only structured infrastructure errors move.
-            if not expected_thread_id and result.status == "failed":
-                error_code = _turn_error_code(result)
+            if not pinned_thread_id and result.status == "failed":
+                eligible, quota_error = classify_handoff(self.store.ensure(project.id).provider, result)
                 failure_detail = _turn_failure_detail(result) or ""
                 quota_override = (
-                    error_code == "usageLimitExceeded"
+                    quota_error
                     or is_quota_failure(failure_detail))
                 if (self._can_failover(project.id, quota_override=quota_override)
-                        and error_code in {
-                            "serverOverloaded", "responseStreamDisconnected",
-                            "responseStreamConnectionFailed", "httpConnectionFailed",
-                            "unauthorized", "usageLimitExceeded", "internalServerError",
-                            "responseTooManyFailedAttempts",
-                        }):
+                        and eligible):
                     reason = failure_detail or "Codex provider unavailable"
                 else:
                     if handoff.get("status") == "pending":
@@ -2547,12 +2534,12 @@ class RootAgentEngine:
         if quota_override:
             handoff_reason += "\n该失败为额度/配额耗尽；配额恢复后会自动切回原助手，无需手动操作。"
         durable = self.store.prepare_provider_handoff(
-            project.id, provider="kimi_code", thread_id=str(uuid4()),
+            project.id, provider=HANDOFF_TARGET, thread_id=str(uuid4()),
             reason=handoff_reason[:1200], public_context=public,
         )
         if quota_override:
             await self._persist_quota_failover(
-                project, pinned_provider or "codex", reason or "")
+                project, pinned_provider or HANDOFF_SOURCE, reason or "")
         await self._flush_progress_snapshots(project.id)
         await self._publish_handoff(project, durable.provider_handoff)
         self._update_progress(project.id, label="Codex 故障，Kimi 正在接续任务", detail="")
@@ -2567,11 +2554,11 @@ class RootAgentEngine:
         # An explicit provider pin normally disables failover; quota/usage
         # exhaustion overrides it because the user chose temporary takeover
         # with alert and automatic revert on recovery.
-        return (self.settings.project_lead_failover_provider == "kimi_code"
+        return (self.settings.project_lead_failover_provider == HANDOFF_TARGET
                 and (not execution_provider or quota_override)
-                and row.provider == "codex"
+                and row.provider == HANDOFF_SOURCE
                 and self.store.can_prepare_provider_handoff(
-                    project_id, provider="kimi_code"
+                    project_id, provider=HANDOFF_TARGET
                 ))
 
     async def _persist_quota_failover(
@@ -2586,8 +2573,8 @@ class RootAgentEngine:
 
         context = {
             **(project.context or {}),
-            "execution_provider": "kimi_code",
-            "project_lead_provider": "kimi_code",
+            "execution_provider": HANDOFF_TARGET,
+            "project_lead_provider": HANDOFF_TARGET,
             "quota_failover": {
                 "original_provider": original_provider,
                 "switched_at": _now().isoformat(),
@@ -2602,8 +2589,8 @@ class RootAgentEngine:
             "WARNING",
             "Temporary quota failover to Kimi; reverts when quota recovers",
             {
-                "from_provider": "codex",
-                "to_provider": "kimi_code",
+                "from_provider": HANDOFF_SOURCE,
+                "to_provider": HANDOFF_TARGET,
                 "original_provider": original_provider,
                 "quota_detail": redact_text(quota_detail or "")[:300],
             },
@@ -2621,7 +2608,7 @@ class RootAgentEngine:
 
         marker = (project.context or {}).get("quota_failover")
         original = marker.get("original_provider") if isinstance(marker, dict) else None
-        if not original or original == "kimi_code":
+        if not original or original == HANDOFF_TARGET:
             return
         if unusable_backend(self.session, original, None) is not None:
             return
@@ -2636,7 +2623,7 @@ class RootAgentEngine:
             self.session.add(project)
             self.session.commit()
             return
-        if durable.provider != "kimi_code":
+        if durable.provider != HANDOFF_TARGET:
             # The user moved elsewhere explicitly; drop the stale marker.
             context = {**(project.context or {})}
             context.pop("quota_failover", None)
@@ -2678,9 +2665,7 @@ class RootAgentEngine:
 
         if self.feishu_bridge is None or not project.feishu_chat_id:
             return
-        label = {"codex": "Codex", "kimi_code": "Kimi",
-                 "claude_code": "Claude Code", "dsh": "DSH"}.get(
-            original_provider, original_provider)
+        label = self.lead_runtime_registry.display_name(original_provider)
         key = f"quota-restore:{project.id}:{datetime.now().astimezone().date().isoformat()}"
         await deliver_card(
             self.service, self.feishu_bridge, dedupe_key=key,
@@ -2698,7 +2683,7 @@ class RootAgentEngine:
     def _handoff_public_context(self, project, trigger):
         # Only the current project's public management history, never native
         # rollouts, reasoning, tool output or another project's conversations.
-        history = self.service.get_project_history_rounds(project.id)[-5:]
+        history = reversed(self.service.get_project_history_rounds(project.id, limit=5, newest_first=True))
         public = [{"instructions": row.user_instructions,
                    "report": row.report_content if row.report_ref else "",
                    "report_status": row.report_status} for row in history]
@@ -2730,12 +2715,10 @@ class RootAgentEngine:
     def _backend_observation(self, project, provider: str) -> tuple[str, str | None]:
         """Provider + effective DS channel identifying the backend in use."""
 
-        if provider in DS_PROVIDERS:
-            channel, _ = read_ds_selection(project.context, provider)
-            if channel is None:
-                channel = effective_channel(self.settings, provider, None)
-            return provider, channel
-        return provider, None
+        return provider, backend_channel(self.settings, provider, project.context)
+
+    def _backend_unavailable(self, provider, channel):
+        return unusable_backend(self.session, provider, channel) is not None
 
     async def _auto_switch_ds_channel(self, project, quota_detail: str) -> bool:
         """Move a Claude/DSH project to another configured billing channel.
@@ -2751,26 +2734,11 @@ class RootAgentEngine:
             return False
         self.session.expire_all()
         project = self.service.require_project(project.id)
-        old_channel, old_size = read_ds_selection(project.context, provider)
-        old_choice = selection_to_choice((old_channel, old_size))
-        channel, rejected = None, set()
-        while True:
-            candidate = alternate_channel(self.settings, provider, old_choice, exclude=rejected)
-            if candidate is None:
-                break
-            if unusable_backend(self.session, provider, candidate) is not None:
-                rejected.add(candidate)
-                continue
-            channel = candidate
-            break
-        new_choice = None
-        if channel is not None:
-            try:
-                new_choice = compose_ds_choice(channel, "flash")
-                ds_model_runtime(self.settings, provider, new_choice)
-            except RuntimeError:
-                new_choice = None
-        if new_choice is None:
+        old_choice = selected_model(provider, project.context)
+        replacement = alternate_model(
+            self.settings, provider, project.context, self._backend_unavailable,
+        )
+        if replacement is None:
             await self._publish_ds_quota_alert(project, provider, quota_detail, None)
             return False
         with _ROOT_THREADS_GUARD:
@@ -2778,9 +2746,9 @@ class RootAgentEngine:
         if handle is not None:
             await self._release_root(project.id, handle.runtime)
         self.store.clear_native_thread(project.id)
-        new_channel, new_size = parse_ds_choice(new_choice) or (None, None)
+        new_choice, next_context = replacement
         project.context = {
-            **write_ds_selection(project.context, provider, new_channel, new_size),
+            **next_context,
             "root_thread_reset_pending": True,
         }
         project.updated_at = _now()
@@ -2810,29 +2778,16 @@ class RootAgentEngine:
         and notifies the user; never silently changes assistants.
         """
 
-        if self.store.ensure(project.id).provider != "kimi_code":
+        provider = self.store.ensure(project.id).provider
+        if provider not in QUOTA_FALLBACKS:
             return False
         self.session.expire_all()
         project = self.service.require_project(project.id)
-        target = target_channel = None
-        for candidate in ("claude_code", "dsh"):
-            if candidate not in self.lead_runtime_registry.available_providers():
-                continue
-            current = effective_channel(self.settings, candidate, None)
-            channels = ([current] if current else []) + [
-                channel for channel in ("volcengine", "deepseek") if channel != current]
-            for channel in channels:
-                if unusable_backend(self.session, candidate, channel) is not None:
-                    continue
-                try:
-                    ds_model_runtime(self.settings, candidate, compose_ds_choice(channel, "flash"))
-                    target, target_channel = candidate, channel
-                    break
-                except RuntimeError:
-                    continue
-            if target is not None:
-                break
-        if target is None:
+        replacement = quota_fallback(
+            self.settings, provider, self.lead_runtime_registry.available_providers(),
+            project.context, self._backend_unavailable,
+        )
+        if replacement is None:
             await self._publish_kimi_quota_alert(project, quota_detail, None)
             return False
         with _ROOT_THREADS_GUARD:
@@ -2841,15 +2796,13 @@ class RootAgentEngine:
             await self._release_root(project.id, handle.runtime)
         durable = self.store.ensure(project.id)
         previous = durable.provider
+        target, target_channel, context = replacement
         durable.provider = target
         durable.native_thread_id = None
         durable.provider_handoff = None
         durable.restart_recovery_pending = False
         durable.last_error = None
         durable.updated_at = _now()
-        context = dict(project.context or {})
-        if target_channel != effective_channel(self.settings, target, None):
-            context = write_ds_selection(context, target, target_channel, "flash")
         project.context = {
             **context,
             "execution_provider": target,
@@ -2885,7 +2838,7 @@ class RootAgentEngine:
 
         if self.store.ensure(project.id).provider not in DS_PROVIDERS:
             return False
-        if "codex" not in self.lead_runtime_registry.available_providers():
+        if VISION_TARGET not in self.lead_runtime_registry.available_providers():
             await self._publish_vision_alert(project, vision_detail, None)
             return False
         self.session.expire_all()
@@ -2896,7 +2849,7 @@ class RootAgentEngine:
             await self._release_root(project.id, handle.runtime)
         durable = self.store.ensure(project.id)
         previous = durable.provider
-        durable.provider = "codex"
+        durable.provider = VISION_TARGET
         durable.native_thread_id = None
         durable.provider_handoff = None
         durable.restart_recovery_pending = False
@@ -2904,8 +2857,8 @@ class RootAgentEngine:
         durable.updated_at = _now()
         project.context = {
             **(project.context or {}),
-            "execution_provider": "codex",
-            "project_lead_provider": "codex",
+            "execution_provider": VISION_TARGET,
+            "project_lead_provider": VISION_TARGET,
         }
         project.updated_at = _now()
         self.session.add(durable)
@@ -2916,12 +2869,12 @@ class RootAgentEngine:
             "Lead provider auto-switched after vision-capability failure",
             {
                 "from_provider": previous,
-                "to_provider": "codex",
+                "to_provider": VISION_TARGET,
                 "vision_detail": redact_text(vision_detail)[:300],
             },
         )
         self.session.commit()
-        await self._publish_vision_alert(project, vision_detail, "codex")
+        await self._publish_vision_alert(project, vision_detail, VISION_TARGET)
         return True
 
     async def _publish_vision_alert(self, project, vision_detail, new_provider):
@@ -2931,11 +2884,12 @@ class RootAgentEngine:
             return
         key = f"vision-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
         if new_provider is not None:
-            title = f"[{self._project_display_name(project)}] 当前模型不支持图片，已切换 Codex"
+            label = self.lead_runtime_registry.display_name(new_provider)
+            title = f"[{self._project_display_name(project)}] 当前模型不支持图片，已切换 {label}"
             body = (
                 f"当前模型返回图片输入不支持（{_compact_text(redact_text(vision_detail), limit=300)}），"
                 f"它只能处理文本。已自动切换到 `{new_provider}`（支持图片），本轮正在新助手上重试，无需操作。"
-                "\n本项目之后继续使用 Codex，不会自动切回；如需换回原助手，发送 `/agent` 切换。"
+                f"\n本项目之后继续使用 {label}，不会自动切回；如需换回原助手，发送 `/agent` 切换。"
             )
         else:
             title = f"[{self._project_display_name(project)}] 当前模型不支持图片告警"
@@ -2985,7 +2939,7 @@ class RootAgentEngine:
 
         if self.feishu_bridge is None or not project.feishu_chat_id:
             return
-        assistant = {"claude_code": "Claude Code", "dsh": "DSH"}.get(provider, provider)
+        assistant = self.lead_runtime_registry.display_name(provider)
         key = f"ds-quota-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
         if new_choice is not None:
             title = f"[{self._project_display_name(project)}] {assistant} 渠道欠费，已自动切换"
@@ -3009,43 +2963,6 @@ class RootAgentEngine:
             subject_id=project.id, lifecycle_status="published", resulting_state="running",
         )
 
-    def _create_kimi_lead_runtime(self, context):
-        return KimiWireThread(
-            kimi_bin=self.settings.kimi_bin, cwd=context.cwd, tools=list(context.tools),
-            event_handler=context.event_handler, server_request_handler=context.server_request_handler,
-            silence_timeout_seconds=self.settings.project_lead_silence_timeout_seconds,
-        )
-
-    def _create_dsh_lead_runtime(self, context):
-        env = {}
-        for field, key in (("deepseek_api_key", "DEEPSEEK_API_KEY"),
-                           ("deepseek_base_url", "DEEPSEEK_BASE_URL")):
-            value = getattr(self.settings, field)
-            if value:
-                env[key] = value
-        model = None
-        if context.lead_model:
-            model, env = ds_model_runtime(self.settings, "dsh", context.lead_model)
-        return DshACPThread(
-            dsh_bin=self.settings.dsh_bin, dsh_home=self.settings.dsh_home,
-            cwd=context.cwd, tools=list(context.tools), env=env, model=model,
-            event_handler=context.event_handler, server_request_handler=context.server_request_handler,
-            silence_timeout_seconds=self.settings.project_lead_silence_timeout_seconds,
-        )
-
-    def _create_claude_lead_runtime(self, context):
-        model = self.settings.claude_model or None
-        env = claude_runtime_env(self.settings)
-        if context.lead_model:
-            model, overrides = ds_model_runtime(self.settings, "claude_code", context.lead_model)
-            env.update(overrides)
-        return ClaudeCodeThread(
-            claude_bin=self.settings.claude_bin, cwd=context.cwd, tools=list(context.tools),
-            event_handler=context.event_handler, server_request_handler=context.server_request_handler,
-            model=model, env=env,
-            silence_timeout_seconds=self.settings.project_lead_silence_timeout_seconds,
-        )
-
     async def _root_thread(
         self, project: Project, *, expected_thread_id: str | None = None
     ) -> ProjectLeadRuntime:
@@ -3053,7 +2970,7 @@ class RootAgentEngine:
         extension_tools = self._extension_tools(project)
         root_profile = _root_profile_key(extension_tools)
         execution_provider = (project.context or {}).get("execution_provider")
-        configured_provider = execution_provider or self.settings.project_lead_provider.strip() or "codex"
+        configured_provider = execution_provider or self.settings.project_lead_provider.strip() or self.store.default_provider
         durable = self.store.ensure(project.id, provider=configured_provider)
         provider = durable.provider
         if execution_provider and provider != execution_provider:
@@ -3061,6 +2978,23 @@ class RootAgentEngine:
                 "Project execution provider does not match its durable session; "
                 "stop the previous runtime and explicitly switch the session first"
             )
+        mode = (self._project_multi_agent_mode(project)[0]
+                if self.lead_runtime_registry.supports_mcp(provider) else None)
+        if mode == "proactive":
+            # Some adapters persist tool specs when a thread starts. Keep the slots
+            # for native rollback, but reject even calls from a resumed old spec.
+            legacy = {"list_external_agents", "run_external_agent", "run_external_agents"}
+            persistent_tools = self.lead_runtime_registry.capabilities(provider).persistent_tools
+            extension_tools = [
+                replace(tool, handler=_legacy_delegation_disabled,
+                        description="Native mode only. In proactive mode use MAC MCP "
+                                    "list_agents and delegate_tasks. " + tool.description)
+                if tool.name in legacy else tool
+                for tool in extension_tools
+                if persistent_tools or tool.name not in legacy
+            ]
+            timing = self._turn_timings.get(project.id)
+            extension_tools.extend(self._delegation_tools(project, recovery=timing and timing.dispatch_recovery))
         runtime_context = ProjectLeadRuntimeContext(
             cwd=Path(project.workspace_path),
             tools=tuple(extension_tools),
@@ -3068,11 +3002,8 @@ class RootAgentEngine:
             server_request_handler=lambda method, params: self._on_server_request(
                 project.id, method, params
             ),
-            lead_model=(
-                selection_to_choice(read_ds_selection(project.context, provider))
-                if provider in DS_PROVIDERS
-                else (project.context or {}).get(model_context_key(provider))
-            ),
+            lead_model=selected_model(provider, project.context),
+            multi_agent_mode=mode,
         )
         with _ROOT_THREADS_GUARD:
             handle = _ROOT_THREADS.get(project.id)
@@ -3080,8 +3011,11 @@ class RootAgentEngine:
             await self._release_root(project.id, handle.runtime)
             handle = None
         root = handle.runtime if handle is not None else None
+        # Delegation guidance is fixed per transport. Rebind on next use, keeping
+        # the native thread even if this resume attempt fails.
+        mode_changed = handle is not None and handle.multi_agent_mode != runtime_context.multi_agent_mode
         if handle is not None and (
-            handle.loop is not current_loop or handle.provider != provider
+            handle.loop is not current_loop or handle.provider != provider or mode_changed
         ):
             await self._release_root(project.id, root)
             root = None
@@ -3090,7 +3024,7 @@ class RootAgentEngine:
             root = self.lead_runtime_registry.create(provider, runtime_context)
             with _ROOT_THREADS_GUARD:
                 _ROOT_THREADS[project.id] = _RootHandle(
-                    root, current_loop, provider, self
+                    root, current_loop, provider, self, multi_agent_mode=runtime_context.multi_agent_mode
                 )
         else:
             root.update_bindings(
@@ -3115,7 +3049,7 @@ class RootAgentEngine:
                         "already has an active writer" in text
                         or "stopped responding" in text
                     )
-                    if writer_locked and not expected_thread_id:
+                    if writer_locked and not expected_thread_id and not mode_changed:
                         # Killing an app-server while its turn is live leaves
                         # the persisted Codex thread with an active writer; a
                         # later resume cannot attach and restart recovery
@@ -3125,7 +3059,7 @@ class RootAgentEngine:
                         await self._release_root(project.id, root)
                         with _ROOT_THREADS_GUARD:
                             _ROOT_THREADS[project.id] = _RootHandle(
-                                root, current_loop, provider, self
+                                root, current_loop, provider, self, multi_agent_mode=runtime_context.multi_agent_mode
                             )
                         self.store.clear_native_thread(project.id)
                         project.context = {
@@ -3161,74 +3095,6 @@ class RootAgentEngine:
                 self.session.add(project)
                 self.session.commit()
         return root
-
-    def _create_codex_lead_runtime(
-        self, context: ProjectLeadRuntimeContext
-    ) -> ProjectLeadRuntime:
-        """Compose the default Project Lead from the Codex-native adapter."""
-
-        role_overrides = _codex_role_overrides(
-            self._agent_config, self.settings.agent_config_path.parent,
-        )
-        return CodexAppServerThread(
-            codex_bin=self.settings.codex_bin,
-            silence_timeout_seconds=self.settings.project_lead_silence_timeout_seconds,
-            continuation_max_attempts=self.settings.codex_continuation_max_attempts,
-            continuation_wait_budget_seconds=(
-                self.settings.codex_continuation_wait_budget_seconds
-            ),
-            continuation_jitter_ratio=self.settings.codex_continuation_jitter_ratio,
-            provider_probe_enabled=self.settings.codex_provider_probe_enabled,
-            proxy_recovery_enabled=self.settings.codex_proxy_recovery_enabled,
-            proxy_recovery_socket=self.settings.codex_proxy_recovery_socket,
-            proxy_recovery_cooldown_seconds=(
-                self.settings.codex_proxy_recovery_cooldown_seconds
-            ),
-            cwd=context.cwd,
-            tools=list(context.tools),
-            # Do not replace or augment Codex's native workflow prompt.
-            developer_instructions=None,
-            event_handler=context.event_handler,
-            server_request_handler=context.server_request_handler,
-            # Match Codex itself: the Project Lead is a coding Agent with its
-            # normal execution environment and native multi-Agent tools.
-            sandbox="workspace-write",
-            approval_policy="on-request",
-            ephemeral=False,
-            environments=None,
-            thread_config={
-                # A per-project ``/model`` choice overrides the built-in
-                # default; the model is fixed when the native thread starts.
-                "model": context.lead_model or _DEFAULT_LEAD_MODEL,
-                "model_reasoning_effort": "xhigh",
-                # The built-in OpenAI provider enables Responses over
-                # WebSocket and cannot be overridden. This environment's
-                # proxy accepts HTTPS but makes every WebSocket turn burn
-                # through Codex's retry budget before falling back. Define an
-                # equivalent authenticated provider through Codex's official
-                # per-thread config surface and select HTTPS from the start.
-                "model_provider": "mac_openai_https",
-                "model_providers.mac_openai_https": {
-                    "name": "OpenAI HTTPS",
-                    "wire_api": "responses",
-                    "requires_openai_auth": True,
-                    "supports_websockets": False,
-                    "stream_max_retries": 10,
-                },
-                "model_auto_compact_token_limit": 80_000,
-                # Codex hides the agent_type parameter and role descriptions by
-                # default. Expose them when the operator registers roles.
-                "features.multi_agent_v2": (
-                    {"enabled": True, "hide_spawn_agent_metadata": False}
-                    if role_overrides else True
-                ),
-                "features.default_mode_request_user_input": True,
-                "sandbox_workspace_write.network_access": True,
-                **role_overrides,
-                **self.settings.chrome_mcp_config(context.cwd),
-            },
-            codex_home=None,
-        )
 
     def _extension_tools(self, project: Project) -> list[DynamicTool]:
         """Expose a stable bridge to MAC's optional coding CLI providers.
@@ -3337,8 +3203,7 @@ class RootAgentEngine:
                 description=(
                     "Run one task with an optional external coding-agent CLI. "
                     "Use list_external_agents for the live provider catalog and "
-                    "selection evidence. Codex native subagents remain available "
-                    "through Codex's own tools."
+                    "selection evidence."
                 ),
                 input_schema={
                     "type": "object",
@@ -3697,16 +3562,791 @@ class RootAgentEngine:
                 "confirm_via": "proposal card / work_item_confirm",
             }
 
+    def _delegation_catalog(self, project_id: str, context: ToolContext, scope: _DispatchScope) -> dict[str, list[str]]:
+        # A stale transport or an old catalog never grants execution rights.
+        with Session(self.bind) as session:
+            current = session.get(Project, project_id)
+            root = RootSessionStore(session).ensure(project_id)
+            if (not current or project_id in _PROJECT_RESETTING
+                    or (current.context or {}).get("runtime_reset_required")
+                    or not context.thread_id or not context.turn_id
+                    or root.native_thread_id != context.thread_id
+                    or root.active_turn_id != context.turn_id
+                    or not self.lead_runtime_registry.supports_mcp(root.provider)
+                    or self._project_multi_agent_mode(current)[0] != "proactive"):
+                raise ValueError("MAC delegation is not active for this session")
+            if scope.parent_id:
+                parent = session.get(AgentSession, scope.parent_id)
+                if (not parent or parent.project_id != project_id or parent.status != "running"
+                        or monotonic() >= scope.deadline):
+                    raise ValueError("Parent task is no longer active")
+            allowed = {"read_only"}
+            if scope.write_paths != ():
+                allowed.add("workspace_write")
+            config = self._agent_config.get("runtimes", {})
+            return {
+                name: sorted(access & allowed)
+                for name, access in self.runtime.delegation_catalog().items()
+                if access & allowed
+                and config.get(name, {}).get("enabled", True)
+                and unusable_backend(session, name, None) is None
+            }
+
+    def _delegation_tools(self, project: Project, scope: _DispatchScope | None = None,
+                          *, recovery: _DispatchRecovery | None = None) -> list[DynamicTool]:
+        limit = max(10, self.settings.agent_timeout_seconds)
+        text = {"type": "string", "minLength": 1, "pattern": r"\S"}
+        fields = {
+            "assignee": {**text, "description": "Exact id you chose from list_agents."},
+            "task_name": {**text, "description": "Unique task name in this project."},
+            "message": {**text, "description": "One complete outcome, required inputs, scope, acceptance criteria "
+                                               "and evidence to return."},
+            "reason": {**text, "maxLength": 300,
+                       "description": "In the user's language, explain the explicit request, need for independent "
+                                      "judgment or which other outcome you will advance in parallel to save time. "
+                                      "If splitting one deliverable, say why that takes priority."},
+            "access": {"type": "string", "enum": ["read_only", "workspace_write"],
+                       "description": "The caller must choose access for each task. No default."},
+            "timeout_seconds": {
+                "type": "integer", "minimum": 10, "maximum": limit,
+                "description": "Execution budget per attempt, separate from result polling. Allow generous "
+                               "time for complex work including setup, tools and validation. The parent deadline "
+                               "and configured total limit still apply across a restart.",
+            },
+        }
+        required = list(fields)
+        fields["requires"] = {
+            "type": "array", "items": text, "uniqueItems": True,
+            "description": "List local tools for the work and its checks. Include shell to run commands or tests. "
+                           "Write access alone does not provide shell or guarantee dependencies in the isolated copy. "
+                           "Retries inherit omitted requirements. Use [] for self-contained text. "
+                           "This grants no permissions.",
+        }
+        fields["retry_of"] = {
+            **text, "description": "For a retry, give the failed task_name from this caller and turn. "
+                                  "Use action=start, a new task_name and the same access and file scope.",
+        }
+        fields["write_paths"] = {
+            "type": "array", "items": text, "minItems": 1, "uniqueItems": True,
+            "description": "Required only for workspace_write. Exact relative Git file paths. "
+                           "Writes run in isolated copies and return a patch for review.",
+        }
+        schema = {
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                "action": {"type": "string", "enum": ["start", "status", "result", "cancel", "apply"]},
+                "task_name": text,
+                "patch_id": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                             "description": "With action=apply and task_name only, after reviewing that result."},
+                "summary_only": {"type": "boolean", "description": "For result, omit diffs and baselines. "
+                                 "Collect full result before applying."},
+                "task_names": {
+                    "type": "array", "items": text, "minItems": 1, "maxItems": 4, "uniqueItems": True,
+                    "description": "For action=result alone. Collect ready results in order without waiting. "
+                                   "Confirmed applied changes return short receipts. Use task_name for details.",
+                },
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 30},
+                "tasks": {
+                    "type": "array", "minItems": 1, "maxItems": 4,
+                    "items": {"type": "object", "additionalProperties": False,
+                              "properties": fields, "required": required},
+                },
+            },
+        }
+
+        def roster(arguments, context):
+            current = scope or _DispatchScope(_DispatchBudget())
+            catalog = self._delegation_catalog(project.id, context, current)
+            if not current.budget.remaining:
+                catalog = {}
+            profiles = self.runtime.provider_profiles()
+            with Session(self.bind) as session:
+                metrics = RootSessionStore(session).provider_metrics(sorted(catalog))
+            return {
+                "agents": [
+                    {"id": name, "access": catalog[name], "tools": list(self.runtime.delegation_tools_for(name)),
+                     "profile": profiles.get(name, {}),
+                     **({"shell": "Require shell for offline checks in a private Git snapshot. "
+                                  "Python 3 standard library, only $TMPDIR writable."}
+                        if self.runtime.uses_verification_shell(name) else {}),
+                     "recent_metrics": metrics.get(name, {})}
+                    for name in sorted(catalog)
+                ],
+                "configured_timeout_limit_seconds": limit,
+                "parent_remaining_seconds": (None if current.deadline is None
+                                             else max(0, int(current.deadline - monotonic()))),
+                "remaining_tasks_in_batch": current.budget.remaining,
+                "permitted_write_paths": current.write_paths,
+                **notices(context),
+            }
+
+        # One registry per caller binding. A sibling cannot collect or cancel
+        # another caller's work, even if it knows the project-wide task name.
+        jobs: dict[tuple[str, str, str], _DispatchJob] = {}
+        synchronous = {}
+
+        def notices(context):
+            # Claim on this caller's event loop before any I/O. A direct
+            # result waiter already receives the entire outcome.
+            ready = []
+            for (thread, turn, name), job in jobs.items():
+                if ((thread, turn) == (context.thread_id, context.turn_id)
+                        and not job.announced and not job.collectors and not job.cancelling
+                        and job.task.done() and not job.task.cancelled()):
+                    job.announced = True
+                    ready.append({"task_name": name, "status": job.terminal_status()})
+            return {"completion_notices": ready} if ready else {}
+
+        def recipient():
+            # Scoped CLI workers share the enclosing turn IDs, never its input
+            # channel. They receive notices on their own MCP replies instead.
+            if scope is not None:
+                return None
+            with _ROOT_THREADS_GUARD:
+                handle = _ROOT_THREADS.get(project.id)
+                if (handle and handle.engine is self and handle.loop is asyncio.get_running_loop()
+                        and handle.multi_agent_mode == "proactive" and not handle.closing
+                        and not handle.stop_round_id and not handle.shutdown_round_id
+                        and project.id not in _PROJECT_RESETTING):
+                    return getattr(handle.runtime, "notify_completion", None)
+
+        async def notify_when_ready(job, context, current, send):
+            await asyncio.wait({job.task})
+            if (job.announced or job.collectors or job.cancelling or job.task.cancelled()
+                    or recipient() != send):
+                return
+            try:
+                self._delegation_catalog(project.id, context, current)
+                ready = notices(context).get("completion_notices")
+                if not ready:
+                    return
+                # No agent output, error, prompt or patch in the input stream.
+                for item in ready:
+                    if not re.fullmatch(r"[\w.-]{1,100}", item["task_name"]):
+                        item["task_name"] = None
+                text = ("<subagent_notification>\n[MAC] Internal task status only. "
+                        "Collect via delegate_tasks action=result with task_name or task_names.\n"
+                        + json.dumps(ready, ensure_ascii=False) + "\n</subagent_notification>")
+                await asyncio.wait_for(send(context.thread_id, context.turn_id, text), timeout=5)
+            except Exception as exc:
+                # Delivery may have succeeded even if its acknowledgement was
+                # lost. Do not replay or change the underlying job's result.
+                logger.warning("MAC completion notice unavailable (%s)", type(exc).__name__)
+
+        def work_key(owner, call):
+            # Preserve formatting inside the task (code, data) and independent reviewers.
+            return (owner, call["provider"], call["access"], tuple(sorted(call["write_paths"])),
+                    call["message"].strip())
+
+        project_path = Path(project.workspace_path).resolve()
+        source = scope.snapshot.path if scope and scope.snapshot else project_path
+
+        def public_results(batch):
+            return [
+                {"assignee": item["provider"], **{k: item.get(k) for k in (
+                    "task_name", "success", "message", "message_truncated", "error", "patch")},
+                 **({"delivery": item["delivery"], "execution_success": True,
+                     "empty_files": item.get("empty_files", [])} if item.get("delivery") else {}),
+                 **({"patch_base": item.get("patch_base")} if item.get("patch") else {})}
+                for item in batch["results"]
+            ]
+
+        async def checked(batch, *, collecting=True):
+            # Keep the raw tool cache intact for a fresh base check at collection.
+            results = public_results(batch)
+            response = {"results": results}
+            patches = [item for item in results if item["patch"]]
+            if patches:
+                from mac_system.agents.delegation_workspace import check_patches
+
+                if collecting:
+                    # Only MAC's durable receipt can attest to prior delivery.
+                    # The worker's message and the cached reply are not evidence.
+                    with Session(self.bind) as session:
+                        store = RootSessionStore(session)
+                        for item in patches:
+                            data = store.get_agent(project.id, item["task_name"]).result
+                            previous = data.get("integration")
+                            if "patch_target" not in data:
+                                if previous == "needs_validation":
+                                    previous = "legacy"
+                                elif data.get("conflict_reason") == "source_changed":
+                                    previous = "unconfirmed"
+                            item["_receipt"] = {"patch_target": data.get("patch_target"),
+                                                "integration": previous, "conflicts": data.get("conflicts")}
+                response["integration"] = await check_patches(source, patches)
+                await self._record_patch_checks(project.id, patches)
+            response["success"] = all(item["success"] for item in results)
+            return response
+
+        async def execute(calls, context, current, *, collecting=True):
+            try:
+                batch = await self._run_external_agents(project, {"agents": calls}, context, delegated=current)
+                return batch, await checked(batch, collecting=collecting)
+            except (Exception, asyncio.CancelledError):
+                await self._record_patch_checks(project.id, calls, interrupted=True)
+                raise
+
+        def schedule(call, context, current, claim, index):
+            child = replace(context, call_id=f"{context.call_id}:job:{index}")
+            task = asyncio.create_task(execute([call], child, current, collecting=False))
+
+            def finished(done):
+                claim.close()
+                # Even cancellation before the coroutine first runs must close
+                # the durable reservation. Normal completions already did so.
+                error = None if done.cancelled() else done.exception()
+                if not done.cancelled() and not error and done.result()[1]["success"]:
+                    return
+                with Session(self.bind) as session:
+                    row = session.get(AgentSession, call["reservation"])
+                    if row and row.status == "pending":
+                        self._finish_interrupted_agent(session, row, done.cancelled(), "派工未启动")
+
+            task.add_done_callback(finished)
+            context.track(task)
+            job = _DispatchJob(context.call_id, call, task)
+            jobs[context.thread_id, context.turn_id, call["task_name"]] = job
+            if send := recipient():
+                context.track(asyncio.create_task(notify_when_ready(job, context, current, send)))
+
+        async def inspect_job(job, current, action, wait_seconds, summary_only=False):
+            task = job.task
+            name = job.call["task_name"]
+            if action == "cancel" and not task.done() and not job.cancelling:
+                with Session(self.bind) as session:
+                    row = session.get(AgentSession, job.call["reservation"])
+                    if row and row.status in ("pending", "running"):
+                        row.result = {**row.result, "cancelled": True}
+                        session.commit()
+                job.cancelling = task.cancel()
+            if wait_seconds and not task.done():
+                # Cancelling the poll must never cancel the work.
+                await asyncio.wait({task}, timeout=wait_seconds)
+            reply = {"task_name": name}
+            if not task.done():
+                reply["status"] = "cancelling" if job.cancelling else "running"
+                state = self._progress.get(project.id)
+                if state:
+                    with Session(self.bind) as session:
+                        row = RootSessionStore(session).get_agent(project.id, name)
+                        step = row and state.agent_executions.get(f"external:{row.id}")
+                        if step and step.activity:
+                            reply["activity"] = _progress_text(step.activity, 160)
+                return reply
+            if task.cancelled():
+                return {**reply, "status": "cancelled", "success": False}
+            if exc := task.exception():
+                return {**reply, "status": "failed", "success": False, "error": redact_text(str(exc))[:500]}
+            raw, outcome = task.result()
+            if action == "result" and "integration" in outcome:
+                item = outcome["results"][0]
+                if outcome["integration"]["status"] != "conflict" or item.get("application"):
+                    with _claim_writes(project_path, [job.call], current):
+                        outcome.update(await checked(raw))
+                elif item.get("conflict_reason"):
+                    # A terminal rejection still needs its reason on a resumed card.
+                    await self._record_patch_checks(project.id, [item])
+            reply["status"] = job.terminal_status()
+            if action == "result":
+                reply.update(outcome)
+                item = outcome["results"][0]
+                if item.get("patch") and item["success"]:
+                    patch_id = job.patch_id(item)
+                    compact = dict(item, patch_id=patch_id, patch_bytes=len(item["patch"].encode()))
+                    if summary_only:
+                        compact.pop("patch")
+                        compact.pop("patch_base")
+                    else:
+                        job.offered_patch = patch_id
+                    reply["results"] = [compact]
+            return reply
+
+        async def apply_job(job, current, context, patch_id):
+            from mac_system.agents.delegation_workspace import apply_reviewed
+
+            call = job.call
+            if (patch_id != job.offered_patch or job.cancelling or call["access"] != "workspace_write"
+                    or (current.write_paths is not None and
+                        (not current.snapshot or not set(call["write_paths"]) <= set(current.write_paths)))):
+                raise ValueError("Collect and review the full result for this task first")
+            raw, outcome = job.task.result()
+            item = raw["results"][0]
+            if not item["success"] or not item.get("patch") or patch_id != job.patch_id(item):
+                raise ValueError("Invalid patch receipt")
+            with _claim_writes(project_path, [call], current):
+                outcome.update(await checked(raw))
+                if outcome["integration"]["status"] == "needs_validation":
+                    # Recheck active caller and persisted scope after the async trial.
+                    catalog = self._delegation_catalog(project.id, context, current)
+                    with Session(self.bind) as session:
+                        row = session.get(AgentSession, call["reservation"])
+                        active = session.get(Project, project.id)
+                        if (not active or Path(active.workspace_path).resolve() != project_path
+                                or not row or row.project_id != project.id or row.task_name != call["task_name"]
+                                or row.status != "completed" or row.access != "workspace_write"
+                                or "workspace_write" not in catalog.get(row.provider, ())
+                                or row.result.get("parent_agent_id") != current.parent_id
+                                or row.result.get("cancelled") or row.result.get("integration") != "needs_validation"
+                                or row.result.get("patch") != item["patch"]
+                                or row.result.get("patch_base") != item["patch_base"]
+                                or set(item["patch_base"]) != set(call["write_paths"])):
+                            raise ValueError("Patch or authorization changed. Recheck the task.")
+                        target = row.result.get("patch_target")
+                    written = await apply_reviewed(source, item["patch"], item["patch_base"], target)
+                    # Git exit alone cannot confirm delivery. This also handles a
+                    # previously applied patch whose reply was lost.
+                    outcome.update(await checked(raw))
+                    if not written and outcome["integration"]["status"] == "needs_validation":
+                        return {"task_name": call["task_name"], "success": False,
+                                "application": "not_applied", "error": "Git could not apply the reviewed patch. "
+                                "Check file permissions, links and the current result before manual integration."}
+                result = outcome["results"][0]
+                applied = outcome["integration"]["status"] == "applied"
+                return {"task_name": call["task_name"], "success": applied,
+                        "application": result.get("application", "not_applied"),
+                        "integration": outcome["integration"],
+                        **({} if applied else {"conflicts": result.get("conflicts", []),
+                                               "error": result.get("error") or
+                                               "Application not confirmed. Check files and result before manual integration."})}
+
+        async def dispatch(arguments, context):
+            jsonschema.validate(arguments, schema)
+            current = scope or _DispatchScope(_DispatchBudget())
+            catalog = self._delegation_catalog(project.id, context, current)
+            action = arguments.get("action")
+            owner = (context.thread_id, context.turn_id)
+            grouped = "task_names" in arguments
+            if action == "apply":
+                if arguments.keys() != {"action", "task_name", "patch_id"}:
+                    raise ValueError("Use apply with only task_name and patch_id")
+                job = jobs.get((*owner, arguments["task_name"]))
+                if not job:
+                    raise ValueError("Unknown task_name for this caller and turn")
+                return await apply_job(job, current, context, arguments["patch_id"])
+            if "patch_id" in arguments or ("summary_only" in arguments and action != "result"):
+                raise ValueError("Only apply accepts patch_id and only result accepts summary_only")
+            if grouped and (action != "result" or arguments.keys() - {"action", "task_names", "summary_only"}):
+                raise ValueError("Use task_names only with action=result and no other arguments.")
+            if action in ("status", "result", "cancel"):
+                if "tasks" in arguments or ("wait_seconds" in arguments and action != "result"):
+                    raise ValueError("Use task_name only. wait_seconds is optional for result.")
+                names = arguments["task_names"] if grouped else [arguments.get("task_name")]
+                selected = [jobs.get((*owner, name)) for name in names]
+                if None in selected:
+                    raise ValueError("Unknown task_name for this caller and turn")
+                replies = []
+                for job in selected:
+                    job.collectors += 1
+                try:
+                    for job in selected:
+                        try:
+                            reply = await inspect_job(job, current, action, arguments.get("wait_seconds", 0),
+                                                      arguments.get("summary_only", False))
+                        except ValueError as exc:
+                            if not grouped:
+                                raise
+                            # A busy file must not hide the other jobs' results.
+                            replies.append({"task_name": job.call["task_name"], "status": "collection_error",
+                                            "success": False, "error": redact_text(str(exc))[:500]})
+                            continue
+                        if job.task.done():
+                            job.announced = True
+                        if not grouped:
+                            return reply
+                        if reply.get("success") and reply.get("integration", {}).get("status") == "applied":
+                            # Keep the cached outcome intact for single-task inspection.
+                            reply = {"task_name": reply["task_name"], "status": reply["status"],
+                                     "success": True, "application": "applied"}
+                        replies.append(reply)
+                    return {"tasks": replies}
+                finally:
+                    for job in selected:
+                        job.collectors -= 1
+            if "tasks" not in arguments or "task_name" in arguments or "wait_seconds" in arguments:
+                raise ValueError("Supply tasks to start a batch")
+            names = [task["task_name"] for task in arguments["tasks"]]
+            if len(set(names)) != len(names):
+                raise ValueError("Each task needs a unique task_name")
+            existing = [jobs.get((*owner, name)) for name in names]
+            if any(existing):
+                if action == "start" and all(job and job.call_id == context.call_id for job in existing):
+                    states = [await inspect_job(job, current, "status", 0) for job in existing]
+                    for job in existing:
+                        if job.task.done():
+                            job.announced = True
+                    return {"tasks": states}
+                raise ValueError("Task name already used. Collect results by task_name.")
+            calls = []
+            if len(names) > current.budget.remaining:
+                raise ValueError("Shared delegation budget exhausted. Finish locally.")
+            for task in arguments["tasks"]:
+                if " ".join(task["message"].split()) in current.objectives:
+                    raise ValueError("Cannot delegate an ancestor's task unchanged")
+                paths = []
+                if task["access"] == "workspace_write":
+                    from mac_system.agents.delegation_workspace import normalize_write_paths
+
+                    paths = normalize_write_paths(task.get("write_paths", []))
+                    if not paths or (current.write_paths is not None and
+                                     not set(paths).issubset(current.write_paths)):
+                        raise ValueError("Write paths must be within your assigned files")
+                elif "write_paths" in task:
+                    raise ValueError("read_only tasks cannot claim files")
+                if task["access"] not in catalog.get(task["assignee"], ()):
+                    raise ValueError("Assignee or access unavailable. Refresh list_agents.")
+                inherited_tools = []
+                if previous := task.get("retry_of"):
+                    prior = jobs.get((*owner, previous))
+                    if (action != "start" or prior is None or prior.cancelling
+                            or prior.call["access"] != task["access"]
+                            or set(prior.call["write_paths"]) != set(paths)
+                            or (await inspect_job(prior, current, "status", 0))["status"] != "failed"):
+                        raise ValueError("retry_of must reference your failed job with the same access and files")
+                    inherited_tools = prior.call["requires"]
+                requires = task.get("requires", inherited_tools)
+                if requires and not set(requires).issubset(self.runtime.delegation_tools_for(task["assignee"])):
+                    raise ValueError("Assignee lacks required tools. Supply the inputs or report the limitation.")
+                calls.append({
+                    "provider": task["assignee"], "selection_reason": task["reason"],
+                    "write_paths": paths, "claim_id": uuid4().hex,
+                    "requires": requires,
+                    **({"retry_of": previous} if previous else {}),
+                    **{k: task[k] for k in ("task_name", "message", "access", "timeout_seconds")},
+                })
+            # Check the whole batch before reservations, including work restored after restart.
+            # A finished task may have different inputs now. Never cache by prompt alone.
+            active = {work_key(owner, job.call): name for (thread, turn, name), job in jobs.items()
+                      if (thread, turn) == owner and not job.task.done()}
+            batch = {}
+            for call in calls:
+                key = work_key(owner, call)
+                if key in batch:
+                    raise ValueError(f"Duplicate of {batch[key]} in this batch. Submit it only once.")
+                if key in active:
+                    raise ValueError(f"Already running. Collect {active[key]} with action=result.")
+                if key in synchronous:
+                    raise ValueError(f"Already running in a synchronous batch. Await {synchronous[key]}.")
+                batch[key] = call["task_name"]
+            if action is None:  # Older clients expect ordered, joint trial results.
+                with _claim_writes(project_path, calls, current):
+                    current.budget.remaining -= len(calls)
+                    synchronous.update(batch)
+                    try:
+                        _, outcome = await execute(calls, context, current)
+                        return outcome
+                    finally:
+                        for key in batch:
+                            del synchronous[key]
+
+            # Reserve the entire batch before scheduling. Each completion releases
+            # its own files, including cancellation before the coroutine starts.
+            with ExitStack() as rollback:
+                claims = []
+                for call in calls:
+                    claim = ExitStack()
+                    claim.enter_context(_claim_writes(project_path, [call], current))
+                    rollback.callback(claim.close)
+                    claims.append(claim)
+                with Session(self.bind) as session:
+                    store = RootSessionStore(session)
+                    if any(store.get_agent(project.id, name) for name in names):
+                        raise ValueError("Task name already exists in this project")
+                    root = store.ensure(project.id)
+                    for call in calls:
+                        call["reservation"] = generate_id("agent")
+                        started = time()
+                        seconds = call["timeout_seconds"]
+                        if current.deadline is not None:
+                            seconds = min(seconds, current.deadline - monotonic())
+                        session.add(AgentSession(
+                            id=call["reservation"], project_id=project.id, root_agent_session_id=root.id,
+                            task_name=call["task_name"], provider=call["provider"], access=call["access"],
+                            objective=call["message"], status="pending", result={
+                                "selection_reason": redact_text(call["selection_reason"])[:300],
+                                "parent_agent_id": current.parent_id, "write_paths": call["write_paths"],
+                                "timeout_seconds": call["timeout_seconds"], "batch_id": current.budget.batch_id,
+                                **({"retry_of": call["retry_of"]} if call.get("retry_of") else {}),
+                                "resume": {"round": root.active_history_round_id, "thread": context.thread_id,
+                                           "workspace": str(project_path), "started": started, "expires": started + seconds,
+                                           "attempt": 0, "requires": call["requires"]},
+                            }))
+                    session.commit()
+                current.budget.remaining -= len(calls)
+                for index, (call, claim) in enumerate(zip(calls, claims)):
+                    schedule(call, context, current, claim, index)
+                rollback.pop_all()
+            return {"tasks": [{"task_name": name, "status": "running"} for name in names]}
+
+        if recovery:
+            # Only the original caller can collect these jobs. Each restarted
+            # worker binds its own direct children through this same path.
+            with Session(self.bind) as session:
+                root = RootSessionStore(session).ensure(project.id)
+                rows = session.exec(select(AgentSession).where(
+                    AgentSession.project_id == project.id, AgentSession.root_agent_session_id == root.id,
+                    AgentSession.result["resume"]["round"].as_string() == recovery.round_id,
+                    AgentSession.result["resume"]["thread"].as_string() == recovery.thread_id,
+                    AgentSession.result["resume"]["workspace"].as_string() == str(project_path),
+                    AgentSession.result["parent_agent_id"].as_string() == (scope.parent_id if scope else None),
+                )).all()
+                budgets = {}
+                if rows and not scope:
+                    for key, used in session.exec(select(
+                            AgentSession.result["batch_id"].as_string(), func.count(AgentSession.id)
+                    ).where(AgentSession.project_id == project.id,
+                            AgentSession.result["batch_id"].as_string().in_({r.result["batch_id"] for r in rows})
+                    ).group_by(AgentSession.result["batch_id"].as_string())):
+                        budgets[key] = _DispatchBudget(max(0, 8 - used), key)
+
+            def restore(context):
+                for index, row in enumerate(rows):
+                    data = row.result
+                    saved = data["resume"]
+                    current = scope or _DispatchScope(budgets[data["batch_id"]])
+                    call = dict(provider=row.provider, task_name=row.task_name, access=row.access,
+                                message=row.objective, selection_reason=data["selection_reason"],
+                                write_paths=data["write_paths"], timeout_seconds=data["timeout_seconds"],
+                                requires=saved.get("requires", []), claim_id=uuid4().hex, reservation=row.id)
+                    error = data.get("error") or row.latest_message
+                    if (row.status == "failed" and data.get("interrupted") and not saved["attempt"]
+                            and not data.get("cancelled") and not data.get("execution_success")
+                            and "success" not in data and "timeout_limit_seconds" not in data):
+                        try:
+                            renewed = _restart_dispatch_budget(saved, call["timeout_seconds"], limit, current.deadline)
+                            catalog = self._delegation_catalog(project.id, context, current)
+                            if row.access not in catalog.get(row.provider, ()):
+                                raise ValueError("原执行者或权限已不可用")
+                            if call["requires"] and not set(call["requires"]).issubset(
+                                    self.runtime.delegation_tools_for(row.provider)):
+                                raise ValueError("原执行者已不支持任务所需的工具")
+                            if row.access == "workspace_write":
+                                from mac_system.agents.delegation_workspace import normalize_write_paths
+                                paths = normalize_write_paths(call["write_paths"])
+                                if current.write_paths is not None and not set(paths).issubset(current.write_paths):
+                                    raise ValueError("写入范围已变化")
+                            with ExitStack() as claim:
+                                claim.enter_context(_claim_writes(project_path, [call], current))
+                                with Session(self.bind) as writer:
+                                    # Atomically consume this interruption once, before launching.
+                                    retry = {**data, "resume": renewed}
+                                    retry.pop("interrupted")
+                                    retry.pop("error", None)
+                                    changed = writer.execute(update(AgentSession).where(
+                                        AgentSession.id == row.id, AgentSession.status == "failed",
+                                        AgentSession.result == data,
+                                    ).values(status="pending", result=retry, latest_message="正在续接子任务"))
+                                    if changed.rowcount != 1:
+                                        raise ValueError("子任务状态已变化")
+                                    writer.commit()
+                                schedule(call, context, current, claim.pop_all(), index)
+                            continue
+                        except ValueError as exc:
+                            error = str(exc)
+                    # Finished work only needs its reply and (if any) a fresh
+                    # patch check on collection. Never re-run a paid execution.
+                    message = data.get("message") or ""
+                    success = row.status == "completed"
+                    raw = {"results": [{**data, "success": success, "provider": row.provider,
+                           "task_name": row.task_name, "message": _compact_text(message, limit=8000) or "",
+                           "message_truncated": len(message) > 8000, "error": None if success else error}]}
+                    outcome = {"success": success, "results": public_results(raw)}
+                    if row.status == "conflict":
+                        item = outcome["results"][0]
+                        item.update(patch=None, conflict_reason=data.get("conflict_reason"),
+                                    conflicts=data.get("conflicts", []))
+                        if data.get("patch") and data.get("integration") in ("unconfirmed", "applied_changed"):
+                            item["application"] = data["integration"]
+                            raw["results"][0].update(success=True, error=None)
+                        elif (data.get("patch") and "patch_target" not in data
+                              and data.get("conflict_reason") == "source_changed"):
+                            # Old receipts cannot distinguish collection from first delivery.
+                            item.update(application="unconfirmed", error="Prior application unknown. Check files.")
+                            raw["results"][0].update(success=True, error=None)
+                        outcome["integration"] = {"status": "conflict"}
+                    elif data.get("patch") and not data.get("cancelled"):
+                        raw["results"][0].update(success=True, error=None)
+                        outcome["integration"] = {"status": "needs_validation"}
+                    future = asyncio.get_running_loop().create_future()
+                    if data.get("cancelled"):
+                        future.cancel()
+                    else:
+                        future.set_result((raw, outcome))
+                    # The recovery prompt already lists persisted terminal jobs.
+                    jobs[context.thread_id, context.turn_id, row.task_name] = _DispatchJob(
+                        context.call_id, call, future, announced=True)
+
+            recovery.prompt = ("\n\n[MAC] Recheck all unfinished deliverables within your assignment. "
+                               "Consider whole deliverables for parallel work before splitting one.")
+            if rows:
+                recovery.restore = restore
+                recovery.prompt += _recovery_job_prompt(rows, fresh_copy=scope is not None)
+
+        async def delegate(arguments, context):
+            reply = await dispatch(arguments, context)
+            if arguments.get("action") == "start":
+                reply["completion_delivery"] = "active_turn" if recipient() else "next_mcp_reply"
+            return {**reply, **notices(context)}
+
+        tools = [
+            DynamicTool("list_agents", "List teammates, access, local tools ([] means text only) and recent outcomes. "
+                        "Use the user's specified assignee without substitution. Otherwise choose "
+                        "an available assignee before calling delegate_tasks.",
+                        {"type": "object", "properties": {}, "additionalProperties": False},
+                        roster, mcp_only=True),
+            DynamicTool("delegate_tasks", "Use action=start with 1–4 tasks to run in the background. "
+                        "Completion notices arrive in the active turn or on the next MAC reply as indicated. "
+                        "Work in parallel without polling. Group ready results with action=result and task_names. "
+                        "Use action=status, result or cancel with one task_name from this caller. "
+                        "After reviewing a background diff, use action=apply with task_name and patch_id. "
+                        "It confirms application, not tests. Never echo the diff into a command. "
+                        "When retrying a failed job, link the new task with retry_of. "
+                        "Only result accepts wait_seconds (0–30, default 0). Collect before finishing "
+                        "or outstanding tasks are cancelled. Omitting action waits for the whole batch. "
+                        + _DELEGATION_VALUE + "The same criteria apply at every level within scope. "
+                        "Specify access. Use disjoint writes. "
+                        "Writes need exact write_paths and return an unapplied patch. Check integration "
+                        "and test combined changes. No automatic reassignment.",
+                        schema, delegate, mcp_only=True),
+        ]
+        if scope and scope.verify_shell and scope.snapshot:
+            from mac_system.agents.verification_shell import verify_shell
+
+            async def verify(arguments, context):
+                self._delegation_catalog(project.id, context, scope)
+                result = await verify_shell(scope.snapshot.path, arguments["command"], scope.deadline - monotonic())
+                return {**result, **notices(context)}
+
+            tools.append(DynamicTool(
+                "verify_shell", "Run an offline shell command in the read-only private snapshot, including "
+                "your current edits. Only $TMPDIR is writable and is discarded after each command. "
+                "Use python3 for Python checks. Inspect exit_code and output.",
+                {"type": "object", "additionalProperties": False, "required": ["command"],
+                 "properties": {"command": {"type": "string", "minLength": 1, "maxLength": 16384}}},
+                verify, mcp_only=True))
+        if scope and scope.write_paths and scope.snapshot:
+            def write_file(arguments, context):
+                self._delegation_catalog(project.id, context, scope)
+                try:
+                    return {**scope.snapshot.write_file(**arguments), **notices(context)}
+                except OSError as exc:
+                    raise ValueError("File missing or unsafe in private copy") from exc
+
+            tools.append(DynamicTool(
+                "write_file", "Write UTF-8 content to one assigned file in your private copy. "
+                "Supply old_text to replace one exact match instead of overwriting the file.",
+                {"type": "object", "additionalProperties": False, "required": ["path", "content"],
+                 "properties": {"path": {"type": "string", "enum": list(scope.write_paths)},
+                                "content": {"type": "string", "maxLength": 65536},
+                                "old_text": {"type": "string", "minLength": 1, "maxLength": 65536}}},
+                write_file, mcp_only=True))
+        return tools
+
+    @staticmethod
+    def _finish_interrupted_agent(session, row, cancelled, reason):
+        data = dict(row.result)
+        round_id = data.get("resume", {}).get("round")
+        with _ROOT_THREADS_GUARD:
+            handle = _ROOT_THREADS.get(row.project_id)
+            if (cancelled and handle and round_id and handle.shutdown_round_id == round_id
+                    and handle.stop_round_id != round_id and not data.get("cancelled")):
+                data["interrupted"] = True
+                data["resume"] = {**data["resume"], "interrupted_at": time()}
+                reason = "服务重启中断了子任务"
+            elif cancelled:
+                data["cancelled"] = True
+        RootSessionStore(session).update_agent(row, status="failed", latest_message=reason, result=data)
+
     def _available_external_providers(self, project: Project) -> set[str]:
         providers = set(self.runtime.available_providers())
         execution_provider = (project.context or {}).get("execution_provider")
         return providers & {execution_provider} if execution_provider else providers
+
+    async def _record_patch_checks(
+        self, project_id: str, items: list[dict], *, interrupted: bool = False,
+    ) -> None:
+        """Project trial results without changing the replayable provider output."""
+        def label(value: str, limit: int) -> str:
+            text = " ".join(redact_text(value).split())
+            if len(text) <= limit:
+                return text
+            return text[:limit // 2] + "…" + text[-(limit // 2 - 1):]
+
+        reasons = {
+            "invalid_base": "缺少有效的文件基线，请重新生成补丁",
+            "source_changed": "文件已变化或无法安全核对，请按现状重新核对",
+            "trial_failed": "补丁无法合并，请核对改动或重新生成",
+        }
+        notices = []
+        with Session(self.bind) as session:
+            store = RootSessionStore(session)
+            for item in items:
+                target = item.pop("_target", None)
+                row = store.get_agent(project_id, item["task_name"])
+                if row is None:
+                    continue
+                result = dict(row.result)
+                claim = result.pop("pending_check", None)
+                if interrupted and claim != item["claim_id"]:
+                    continue
+                reason = item.get("conflict_reason")
+                paths = item.get("conflicts", [])
+                application = item.get("application")
+                if target:
+                    result["patch_target"] = target
+                if interrupted:
+                    integration, status = "interrupted", "failed"
+                    detail = "冲突检查中断，应用情况待核对"
+                elif application == "applied":
+                    integration, status = application, "completed"
+                    detail = "已确认应用，仍需验证"
+                elif reason:
+                    integration, status = application or "conflict", "conflict"
+                    detail = {
+                        "applied_changed": "曾确认已应用，当前文件有变化或无法核对",
+                        "unconfirmed": "文件有变化或无法安全核对，应用情况待核对",
+                    }.get(application, reasons[reason])
+                    if paths:
+                        detail += "（" + label("、".join(paths), 42)
+                        detail += (f" 等 {len(paths)} 项" if len(paths) > 1 else "") + "）"
+                else:
+                    integration, status = "needs_validation", "completed"
+                    detail = "补丁通过冲突检查，待应用和验证"
+                task = label(row.task_name, 32)
+                notice = f"{task} · {detail}".translate(str.maketrans("<>[]", "＜＞［］"))
+                latest = f"成果未采纳 · {notice}" if integration == "conflict" else notice
+                if not interrupted:
+                    result.pop("interrupted", None)
+                result.update(execution_success=True, integration=integration,
+                              success=status == "completed", conflicts=paths, conflict_reason=reason,
+                              error=latest if interrupted else item.get("error"))
+                if row.result == result and row.status == status:
+                    state = self._progress.get(project_id)
+                    if state and f"external:{row.id}" in state.agent_executions:
+                        continue
+                elif claim:
+                    store.update_agent(row, status=status, latest_message=latest, result=result)
+                else:
+                    # Rechecking an existing delivery adds no worker time or usage.
+                    row.status, row.latest_message, row.result = status, latest, result
+                    session.commit()
+                step_status = integration if status == "conflict" else status
+                notices.append((row.id, row.provider, result, step_status, notice, latest))
+        for agent_id, provider, result, status, notice, latest in notices:
+            await self._project_external_agent_activity(
+                project_id, agent_id, provider, result["selection_reason"], latest,
+                step_status=status, public_update=notice, usage=result.get("cost"), usage_final=True,
+                retry_of=result.get("retry_of"),
+            )
+        if notices:
+            await self._flush_progress_snapshots(project_id)
 
     async def _run_external_agent(
         self,
         project: Project,
         arguments: dict[str, Any],
         context: ToolContext,
+        *, delegated: _DispatchScope | None = None,
     ) -> dict[str, Any]:
         """Execute exactly one explicitly selected provider call."""
 
@@ -3714,13 +4354,23 @@ class RootAgentEngine:
         # dynamic tool calls concurrently, and sharing one SQLAlchemy Session
         # across those coroutines would turn supported provider parallelism into
         # unsafe re-entrant transaction state.
-        tool_session = Session(self.bind)
+        # Reading committed IDs must not reopen a transaction for the entire
+        # provider wait. Final status is read and written in a fresh session.
+        tool_session = Session(self.bind, expire_on_commit=False)
         tool_store = RootSessionStore(tool_session)
 
+        owned_id = None
+        timeout_limit = None
+        resume_note = None
+
         async def execute(tool_call_id: str) -> dict[str, Any]:
+            nonlocal owned_id, timeout_limit, resume_note
             provider = str(arguments["provider"])
-            available = self._available_external_providers(project)
-            if provider not in available:
+            if delegated:
+                catalog = self._delegation_catalog(project.id, context, delegated)
+                if arguments["access"] not in catalog.get(provider, ()):
+                    raise ValueError("Assignee or access unavailable. Refresh list_agents.")
+            elif provider not in self._available_external_providers(project):
                 raise ValueError(
                     f"External provider is not currently available: {provider}. "
                     "Call list_external_agents and choose one of its provider ids."
@@ -3747,24 +4397,52 @@ class RootAgentEngine:
                     "HostAutomation",
                 ],
             }[access]
-            agent = tool_store.create_agent(
-                project.id,
-                task_name=task_name,
-                provider=provider,
-                access=access,
-                objective=message,
-                tool_call_id=tool_call_id,
-                selection_reason=selection_reason,
-            )
-            display = {
-                "claude_code": "Claude Code", "dsh": "DeepSeek Harness",
-                "kimi_code": "Kimi Code",
-                "codex": "Codex",
-                "pi": "Pi",
-            }.get(provider, provider)
+            if delegated and arguments.get("reservation"):
+                agent = tool_session.get(AgentSession, arguments["reservation"])
+                if (not agent or agent.status != "pending" or agent.project_id != project.id
+                        or agent.task_name != task_name or agent.provider != provider
+                        or agent.access != access or agent.objective != message
+                        or agent.result.get("cancelled")
+                        or agent.result["parent_agent_id"] != delegated.parent_id
+                        or agent.result["write_paths"] != arguments["write_paths"]):
+                    raise ValueError("Delegation reservation no longer available")
+                agent.result = {**agent.result, "spawn_tool_call_id": tool_call_id}
+            else:
+                agent = tool_store.create_agent(
+                    project.id,
+                    task_name=task_name,
+                    provider=provider,
+                    access=access,
+                    objective=message,
+                    tool_call_id=tool_call_id,
+                    selection_reason=selection_reason,
+                )
+            owned_id = agent.id
+            display = worker_display(provider)
             initial_activity = f"已选择 {display}，正在启动外部任务"
+            lineage = ({"parent_agent_id": delegated.parent_id, "write_paths": arguments["write_paths"],
+                        "batch_id": delegated.budget.batch_id}
+                       if delegated else {})
+            resume = agent.result.get("resume")
+            effective_limit = timeout_seconds
+            if delegated:
+                deadline = monotonic() + timeout_seconds
+                if resume:
+                    deadline = min(deadline, monotonic() + resume["expires"] - time())
+                if delegated.deadline is not None:
+                    deadline = min(deadline, delegated.deadline)
+                effective_limit = max(0, ceil(deadline - monotonic()))
+                if resume and "remaining_seconds" in resume:
+                    resume = {**resume, "limit_seconds": effective_limit}
+                    resume_note = (f"原时限 {timeout_seconds} 秒 · 恢复时还剩 {resume['remaining_seconds']} 秒"
+                                   f" · 续跑时限 {effective_limit} 秒")
+            if resume:
+                lineage["resume"] = resume
+            if previous := agent.result.get("retry_of"):
+                lineage["retry_of"] = previous
             tool_store.update_agent(
-                agent, status="running", latest_message=initial_activity
+                agent, status="running", latest_message=initial_activity,
+                result={**agent.result, **lineage},
             )
             await self._project_external_agent_activity(
                 project.id,
@@ -3773,6 +4451,9 @@ class RootAgentEngine:
                 selection_reason,
                 initial_activity,
                 step_status="running",
+                retry_of=previous,
+                task_name=task_name,
+                resume_note=resume_note,
             )
 
             last_activity = initial_activity
@@ -3802,40 +4483,137 @@ class RootAgentEngine:
                         if kind == "commentary"
                         else None
                     ),
-                    step_status=("completed" if kind == "tool" else "running"),
+                    # Tool completion is not a terminal result from the worker.
+                    step_status="running",
                 )
 
-            result = await self.runtime.execute(
-                agent_type="external",
-                preferred_provider=provider,
-                task_prompt=message,
-                system_prompt="",
-                workspace=Path(project.workspace_path),
-                worktree=Path(project.workspace_path),
-                context_files=[],
-                output_schema=None,
-                allowed_tools=capabilities,
-                readonly_dirs=[],
-                timeout_seconds=timeout_seconds,
-                task_id=agent.id,
-                progress_callback=on_progress,
-            )
+            patch = None
+            patch_base = None
+            delivery = {}
+            try:
+                workspace = Path(project.workspace_path)
+                instruction = ""
+                options = {}
+                async with AsyncExitStack() as stack:
+                    if delegated:
+                        from mac_system.agents import verification_shell
+                        from mac_system.agents.local_mcp import worker_mcp
+
+                        paths = tuple(arguments["write_paths"])
+                        snapshot = delegated.snapshot
+                        if snapshot:
+                            workspace = snapshot.path
+                        # Writers already have a private copy. Use the same disposable
+                        # output space even when their native shell excludes /tmp.
+                        verify = ("shell" in arguments.get("requires", ())
+                                  and verification_shell.AVAILABLE
+                                  and (bool(paths) or self.runtime.uses_verification_shell(provider)))
+                        if paths or verify:
+                            from mac_system.agents.delegation_workspace import isolated_workspace
+
+                            snapshot = await stack.enter_async_context(
+                                isolated_workspace(workspace, list(paths), parent=snapshot)
+                            )
+                            workspace = snapshot.path
+                        child = _DispatchScope(
+                            budget=delegated.budget, parent_id=agent.id,
+                            parents=(*delegated.parents, arguments["claim_id"]),
+                            objectives=(*delegated.objectives, " ".join(message.split())),
+                            write_paths=paths, snapshot=snapshot, deadline=deadline, verify_shell=verify,
+                        )
+                        instruction = _DELEGATION_ROUTE + _DELEGATION_VALUE + (
+                            "Do the assigned analysis or review yourself. Never forward it even rephrased. "
+                            "If blocked, report the missing input or capability to the caller. "
+                            "Follow the requested output format. Keep verification evidence concise "
+                            "(scope, checks, results, gaps). Avoid repeating patches or logs. "
+                            "Use action=start then action=result before finishing. Group ready results with task_names."
+                        )
+                        if verify:
+                            instruction += (" Use MAC verify_shell for offline checks needing temporary files. "
+                                            "Write and check outputs in its private $TMPDIR in the same call. "
+                                            "Report the command and result.")
+                        if paths:
+                            instruction += (" Check the final changes against the acceptance criteria before returning. "
+                                            "Fix in-scope issues and rerun affected checks. Flag skipped or blocked "
+                                            "checks and why. Prefer MAC write_file for scoped edits. "
+                                            "Edit only these files in your isolated copy, do not commit: "
+                                            + json.dumps(paths, ensure_ascii=False))
+                        recovery = (_DispatchRecovery(context.thread_id, resume["round"])
+                                    if resume and resume["attempt"] else None)
+                        tools = self._delegation_tools(project, child, recovery=recovery)
+                        options["mcp_endpoint"] = await stack.enter_async_context(
+                            worker_mcp(tools, context, timeout_seconds))
+                        if paths:
+                            options["mcp_endpoint"]["write_file"] = True
+                        if verify:
+                            options["mcp_endpoint"]["verify_shell"] = True
+                        # Setup may have yielded while the user disabled delegation.
+                        if access not in self._delegation_catalog(project.id, context, delegated).get(provider, ()):
+                            raise ValueError("Assignee or access unavailable. Refresh list_agents.")
+                        if recovery:
+                            stack.push_async_callback(recovery.close)
+                            recovery.start(context.thread_id, context.turn_id)
+                            instruction += recovery.prompt
+                    execution = self.runtime.execute(
+                        agent_type="external",
+                        preferred_provider=provider,
+                        task_prompt=message,
+                        system_prompt=instruction,
+                        workspace=workspace,
+                        worktree=workspace,
+                        context_files=[],
+                        output_schema=None,
+                        allowed_tools=capabilities,
+                        readonly_dirs=[],
+                        timeout_seconds=timeout_seconds,
+                        task_id=agent.id,
+                        progress_callback=on_progress,
+                        **options,
+                    )
+                    result = (await asyncio.wait_for(execution, timeout=deadline - monotonic())
+                              if delegated else await execution)
+                    if delegated and paths and result.success:
+                        patch = await snapshot.patch()
+                        patch_base = snapshot.base
+                        if not patch or snapshot.empty_creations:
+                            reason = "empty_only" if snapshot.empty_creations else "no_changes"
+                            if any(call.get("write_failed") for call in result.tool_calls):
+                                reason = "write_blocked"
+                            delivery = {"delivery": reason, "execution_success": True,
+                                        "empty_files": snapshot.empty_creations}
+                            patch = None
+            except asyncio.TimeoutError as exc:
+                timeout_limit = effective_limit
+                raise RuntimeError("Task deadline exceeded") from exc
             answer = result.raw_result
             if answer is None and result.output_json is not None:
                 answer = json.dumps(result.output_json, ensure_ascii=False)
             answer = redact_text(answer or "")
             failure_detail = None
+            if delivery:
+                failure_detail = {
+                    "write_blocked": "写入失败，未交回有效改动",
+                    "empty_only": "仅新增空文件，请核对是否符合预期",
+                    "no_changes": "未交回文件改动，请核对是否无需修改",
+                }[delivery["delivery"]]
             if not result.success:
+                if (result.failure or {}).get("message") == "Task timed out":
+                    timeout_limit = effective_limit
+                    lineage["timeout_limit_seconds"] = timeout_limit
                 if result.failure:
                     failure_detail = redact_text(
                         json.dumps(result.failure, ensure_ascii=False)
                     )
+                elif delegated:
+                    failure_detail = "Worker failed without a structured error"
                 elif result.logs:
                     failure_detail = _compact_text(
                         redact_text(result.logs), limit=4_000
                     )
             stored_payload = {
-                "success": result.success,
+                **lineage,
+                **delivery,
+                "success": result.success and not delivery,
                 "provider": provider,
                 "selection_reason": selection_reason,
                 "task_name": task_name,
@@ -3843,8 +4621,20 @@ class RootAgentEngine:
                 "message": answer,
                 "error": failure_detail,
                 "cost": result.cost_info,
-                "tool_calls": result.tool_calls,
+                "tool_calls": ([{"name": item.get("name") or item.get("tool") or item.get("type")}
+                                for item in result.tool_calls] if delegated else result.tool_calls),
             }
+            status = "completed" if result.success else "failed"
+            latest = answer or failure_detail
+            if delivery:
+                status, latest = "failed", failure_detail
+                stored_payload["integration"] = delivery["delivery"]
+            if patch:
+                status, latest = "running", "已生成补丁，等待冲突检查"
+                stored_payload.update(success=None, execution_success=True, integration="pending",
+                                      pending_check=arguments["claim_id"], patch_target={})
+                if resume:
+                    stored_payload.update(patch=patch, patch_base=patch_base)
             # Finish any in-flight card transaction before committing the
             # authoritative provider result. This keeps presentation writes
             # from turning a successful provider execution into a failed Root
@@ -3856,14 +4646,14 @@ class RootAgentEngine:
                     raise RuntimeError(f"external agent session disappeared: {agent.id}")
                 RootSessionStore(result_session).update_agent(
                     persisted_agent,
-                    status="completed" if result.success else "failed",
-                    latest_message=answer or failure_detail,
+                    status=status,
+                    latest_message=latest,
                     result=stored_payload,
                 )
             completion_activity = (
-                f"{display} 已完成外部任务，结果已返回主助手"
+                f"{display} 已完成外部任务，结果已返回派工方"
                 if result.success
-                else f"{display} 未完成外部任务，错误已返回主助手"
+                else f"{display} 未完成外部任务，错误已返回派工方"
             )
             estimated_cost = (result.cost_info or {}).get("estimated_cost_usd")
             if isinstance(estimated_cost, (int, float)):
@@ -3881,26 +4671,34 @@ class RootAgentEngine:
                 agent.id,
                 provider,
                 selection_reason,
-                completion_activity,
+                latest if patch or delivery else completion_activity,
                 observed_detail=(
                     f"工具调用：{len(result.tool_calls)} 次"
                     if result.tool_calls
                     else "未调用工具"
                 ),
-                narrative=(answer or failure_detail or "")[:1_200] or None,
-                step_status="completed" if result.success else "failed",
+                narrative=None if delegated or timeout_limit is not None else (latest or "")[:1_200] or None,
+                step_status="undelivered" if delivery else status,
+                public_update=(f"{_progress_text(task_name, 40)} · {failure_detail}"
+                               .translate(str.maketrans("<>[]", "＜＞［］")) if delivery else None),
+                timeout_limit=timeout_limit,
+                resume_note=resume_note,
+                task_name=task_name,
+                retry_of=previous,
                 usage=result.cost_info,
                 usage_final=True,
             )
             await self._flush_progress_snapshots(project.id)
             return {
-                "success": result.success,
+                **delivery,
+                "success": result.success and not delivery,
                 "provider": provider,
                 "selection_reason": selection_reason,
                 "task_name": task_name,
                 "timeout_seconds": timeout_seconds,
                 "message": _compact_text(answer, limit=8_000) or "",
                 "message_truncated": len(answer) > 8_000,
+                **({"patch": patch, "patch_base": patch_base} if patch is not None else {}),
                 "error": failure_detail,
                 "cost": result.cost_info,
                 "tool_activity": _external_tool_summary(result.tool_calls),
@@ -3910,6 +4708,26 @@ class RootAgentEngine:
             return await tool_store.execute_tool_once(
                 project.id, context, arguments, execute
             )
+        except (Exception, asyncio.CancelledError) as exc:
+            # A cancellation can also arrive while projecting progress. Only
+            # close our own unfinished row. Patch checks own pending results.
+            if owned_id:
+                with Session(self.bind) as session:
+                    row = session.get(AgentSession, owned_id)
+                    if row and row.status == "running" and not row.result.get("pending_check"):
+                        cancelled = isinstance(exc, asyncio.CancelledError)
+                        reason = "已取消" if cancelled else (redact_text(str(exc))[:4000] or "执行失败")
+                        if timeout_limit is not None and not cancelled:
+                            row.result = {**row.result, "timeout_limit_seconds": timeout_limit}
+                        self._finish_interrupted_agent(session, row, cancelled, reason)
+                        notice = _progress_text(row.task_name, 32) + (" · 已取消" if cancelled else " · 执行失败")
+                        await self._project_external_agent_activity(
+                            project.id, row.id, row.provider, row.result["selection_reason"], notice,
+                            step_status="interrupted" if cancelled else "failed", public_update=notice,
+                            resume_note=resume_note,
+                            task_name=row.task_name, timeout_limit=None if cancelled else timeout_limit,
+                        )
+            raise
         finally:
             tool_session.close()
 
@@ -3918,11 +4736,12 @@ class RootAgentEngine:
         project: Project,
         arguments: dict[str, Any],
         context: ToolContext,
+        *, delegated: _DispatchScope | None = None,
     ) -> dict[str, Any]:
         """Execute one native batch request as concurrent provider calls."""
 
         agents = arguments.get("agents")
-        if not isinstance(agents, list) or not 2 <= len(agents) <= 4:
+        if not isinstance(agents, list) or not (1 if delegated else 2) <= len(agents) <= 4:
             raise ValueError("run_external_agents requires two to four agent tasks")
         task_names = [
             str(agent.get("task_name") or "")
@@ -3932,7 +4751,9 @@ class RootAgentEngine:
         if len(task_names) != len(agents) or len(set(task_names)) != len(task_names):
             raise ValueError("Each parallel external agent needs a unique task_name")
 
-        batch_session = Session(self.bind)
+        # Keep the committed call ID available without holding a connection
+        # while the batch awaits its workers.
+        batch_session = Session(self.bind, expire_on_commit=False)
         batch_store = RootSessionStore(batch_session)
 
         async def execute(_tool_call_id: str) -> dict[str, Any]:
@@ -3946,12 +4767,14 @@ class RootAgentEngine:
                 )
                 calls.append(
                     self._run_external_agent(
-                        project, dict(agent_arguments), child_context
+                        project, dict(agent_arguments), child_context, delegated=delegated
                     )
                 )
             raw_results = await asyncio.gather(*calls, return_exceptions=True)
             results: list[dict[str, Any]] = []
             for agent_arguments, raw_result in zip(agents, raw_results):
+                if isinstance(raw_result, asyncio.CancelledError):
+                    raise raw_result
                 if isinstance(raw_result, Exception):
                     results.append(
                         {
@@ -3967,7 +4790,7 @@ class RootAgentEngine:
                     results.append(raw_result)
             return {
                 "success": all(result.get("success") is True for result in results),
-                "parallel": True,
+                "parallel": len(results) > 1,
                 "results": results,
             }
 
@@ -3985,10 +4808,9 @@ class RootAgentEngine:
         if task is None:
             return
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        await asyncio.wait({task})
+        if not task.cancelled():
+            task.result()
 
     async def _progress_heartbeat(self, project_id: str) -> None:
         """Refresh elapsed/staleness fields without inventing Agent activity."""
@@ -4018,7 +4840,12 @@ class RootAgentEngine:
         state = self._progress.get(project_id)
         if state is None:
             current = monotonic()
+            timing = self._turn_timings.get(project_id)
+            provider = timing.provider if timing and timing.provider else self.store.default_provider
+            name = self.lead_runtime_registry.display_name(provider)
             state = _ProgressState(
+                root_provider_name=name,
+                executor=f"{name} Root",
                 started_monotonic=current,
                 last_event_monotonic=current,
                 last_event_at=datetime.now().astimezone(),
@@ -4123,6 +4950,12 @@ class RootAgentEngine:
                     meta=timing.profile(status=status, turn_id=turn_id),
                 )
                 profile_session.add(row)
+                if timing.history_round_id and timing.provider:
+                    profile_session.merge(AgentTurnRecord(
+                        project_id=project_id, thread_id="", turn_id=timing.history_round_id,
+                        provider=timing.provider, status=status,
+                        tokens=canonical_usage(timing.turn_token_usage()).get("totalTokens"),
+                    ))
                 profile_session.commit()
                 prune_redundant_native_event_snapshots(
                     profile_session, project_id=project_id
@@ -4214,7 +5047,8 @@ class RootAgentEngine:
         """Coalesce UI updates without blocking Codex's native event stream."""
 
         state = self._progress.get(project_id)
-        if state is not None and state.projection_suspended:
+        if state is not None and (state.projection_suspended or state.restarting):
+            self._pending_progress_delivery.pop(project_id, None)
             return
 
         self._pending_progress_delivery[project_id] = event_identity
@@ -4348,6 +5182,14 @@ class RootAgentEngine:
         # delivery throttle; the next real Codex event may be immediate.
         self._progress_last_delivery.pop(project_id, None)
 
+    def _pause_progress_for_restart(self, project_id: str) -> None:
+        state = self._progress.get(project_id)
+        if state is not None:
+            state.restarting = True
+            self._pending_progress_delivery.pop(project_id, None)
+            if wake := self._progress_flush_events.get(project_id):
+                wake.set()
+
     async def _flush_progress_snapshots(self, project_id: str) -> None:
         """Wait until the latest queued UI state is durably projected."""
 
@@ -4393,8 +5235,27 @@ class RootAgentEngine:
         step_status: str = "running",
         usage: dict[str, Any] | None = None,
         usage_final: bool = False,
+        public_update: str | None = None,
+        task_name: str = "",
+        retry_of: str | None = None,
+        timeout_limit: int | None = None,
+        resume_note: str | None = None,
     ) -> None:
         """Update the shared progress card from actual external CLI events."""
+        def task_label(name: str) -> str:
+            return _progress_text(name, 40).translate(str.maketrans("<>[]", "＜＞［］"))
+
+        if timeout_limit is not None:
+            public_update = task_label(task_name)
+            if not resume_note:
+                public_update += f" · 时限 {timeout_limit} 秒"
+            activity = f"任务超时 · {public_update}" + (f" · {resume_note}" if resume_note else "")
+        elif resume_note and not public_update:
+            public_update = task_label(task_name)
+        elif retry_of and step_status == "running":
+            activity = f"正在重试 {task_label(retry_of)}"
+        elif retry_of and task_name and step_status in {"completed", "failed"}:
+            public_update = task_label(task_name)
         if narrative is not None:
             narrative = " ".join(redact_text(narrative).split())[:1_200]
         self._update_progress(
@@ -4406,23 +5267,16 @@ class RootAgentEngine:
         )
         state = self._progress.get(project_id)
         if state is not None:
-            display = {
-                "claude_code": "Claude Code", "dsh": "DeepSeek Harness",
-                "kimi_code": "Kimi Code",
-                "codex": "Codex CLI",
-                "pi": "Pi",
-            }.get(provider, provider)
+            display = worker_display(provider)
             profile = self.runtime.provider_profiles().get(provider, {})
-            model = str(profile.get("model") or "").strip() or None
-            if provider == "claude_code":
-                model = self.settings.claude_model or model
+            model = worker_model(provider, profile, self.settings)
             execution_key = f"external:{agent_id}"
             is_new_execution = execution_key not in state.agent_executions
             running_before = any(
                 execution.status == "running"
                 for execution in state.agent_executions.values()
             )
-            _upsert_agent_execution(
+            execution = _upsert_agent_execution(
                 state,
                 execution_key,
                 display=display,
@@ -4433,6 +5287,13 @@ class RootAgentEngine:
                 detail=observed_detail,
                 selection_reason=selection_reason,
             )
+            if public_update is not None:
+                execution.public_update = public_update
+            if resume_note:
+                execution.resume_note = resume_note
+            if retry_of is not None:
+                execution.retry_of = task_label(retry_of)
+            execution.timed_out = timeout_limit is not None
             if agent_id not in state.external_usage:
                 state.external_usage[agent_id] = (display, None)
             if usage_final:
@@ -4463,10 +5324,10 @@ class RootAgentEngine:
                 detail=observed_detail,
                 agent_id=execution_key,
             )
-            if step_status in {"completed", "failed", "interrupted"}:
+            if step_status in {"completed", "failed", "interrupted", "conflict", "unconfirmed", "applied_changed", "undelivered"}:
                 _complete_progress_big_step(
                     state,
-                    step_status,
+                    "failed" if step_status in {"conflict", "unconfirmed", "applied_changed", "undelivered"} else step_status,
                     agent_id=execution_key,
                 )
         self._queue_progress_snapshot(
@@ -4610,18 +5471,27 @@ class RootAgentEngine:
                     event_store.set_turn(
                         project_id, turn_id=durable.turn_id, status="running"
                     )
+                    if timing and timing.dispatch_recovery and timing.history_round_id == native.active_history_round_id:
+                        timing.dispatch_recovery.start(durable.thread_id, durable.turn_id)
                 if (
                     durable.kind == "item/completed"
                     and durable.thread_id
-                    and native.provider == "codex"
+                    and native.provider == ASYNC_CARD_PROVIDER
                     and durable.thread_id == native.native_thread_id
                 ):
                     await self._publish_async_question(
                         ProjectService(event_session), project_id, durable
                     )
+                if (state and timing and timing.root_thread_id
+                        and timing.provider in (None, native.provider)
+                        and self.lead_runtime_registry.capabilities(native.provider).native_children):
+                    timing.receipts.record(
+                        event_session, project_id, timing.root_thread_id, event,
+                        state.native_child_baselines, provider=native.provider,
+                    )
         except Exception:
             logger.warning(
-                "Dropped native Codex event projection for %s (%s)",
+                "Dropped native Agent event projection for %s (%s)",
                 project_id,
                 durable.kind,
                 exc_info=True,
@@ -4691,7 +5561,7 @@ class RootAgentEngine:
                 interaction_id,
                 interaction_id,
                 questions,
-                "Codex",
+                self.lead_runtime_registry.display_name(ASYNC_CARD_PROVIDER),
                 ASYNC_USER_INPUT_STAGE,
                 project_name=self._project_display_name(project),
                 chat_id=project.feishu_chat_id,
@@ -4720,7 +5590,7 @@ class RootAgentEngine:
             self._project_native_child_activity(project_id, state, event.thread_id, event)
             return
 
-        provider = state.root_provider_name if state else "Codex"
+        provider = state.root_provider_name if state else "Agent"
         item = event.payload.get("item")
         if event.kind in {"item/started", "item/completed"} and isinstance(item, dict):
             activity = _native_activity_card(event.kind, item, provider)
@@ -4873,22 +5743,12 @@ class RootAgentEngine:
             return
         self._queue_progress_snapshot(project_id, event_identity=f"child:{thread_id}:{event.kind}")
 
-    async def _publish_turn_status(
-        self,
-        project: Project,
-        result: TurnResult,
-        *,
-        user_request: str,
-        request_origin: str = "human",
-        parent_decision_id: str | None = None,
-    ) -> None:
-        """Close the shared progress projection when the native turn finishes."""
-
+    @staticmethod
+    def _turn_status_details(result: TurnResult):
         label, color, lifecycle = _turn_completion_card(result.status)
         failure_detail = (
             _turn_failure_detail(result) if result.status == "failed" else None
         )
-        failure_content = ""
         retry_payload = next(
             (
                 event.payload for event in reversed(result.events)
@@ -4903,35 +5763,34 @@ class RootAgentEngine:
             and retry_payload.get("phase") == "exhausted"
         ):
             label = "本轮未完成，自动续跑已停止。"
-        failure_report_title = ""
-        failure_report_ref = ""
-        if result.status == "failed":
-            failure_content = label
-            if failure_detail:
-                failure_content += f"\n\n**失败原因**：{failure_detail}"
-            if retry_summary:
-                failure_content += f"\n\n**自动续跑**：{retry_summary}"
-            failure_content += (
-                "\n\n项目仍保持可继续状态；任务未标记为完成。"
+        return label, color, lifecycle, retry_payload, failure_detail, retry_summary
+
+    async def _publish_turn_status(
+        self,
+        project: Project,
+        result: TurnResult,
+        *,
+        user_request: str,
+        request_origin: str = "human",
+        parent_decision_id: str | None = None,
+        reports: list[NotificationOutbox] | None = None,
+        restart_queued: bool = False,
+    ) -> None:
+        """Close the shared progress projection when the native turn finishes."""
+
+        # Startup owns the live card once a continuation is durable. A terminal
+        # "interrupted" edit competes with recovery and can outlive the client.
+        if restart_queued and result.status == "interrupted":
+            return
+        label, color, lifecycle, retry_payload, failure_detail, retry_summary = (
+            self._turn_status_details(result)
+        )
+        if result.status == "failed" and reports is None:
+            reports = self._stage_turn_report(
+                project, result, user_request=user_request,
+                request_origin=request_origin, parent_decision_id=parent_decision_id,
             )
-            failure_report_ref = f"root-status:{result.turn_id}:report"
-            failure_report_title = (
-                f"[{self._project_display_name(project)}] 本轮未完成"
-            )
-            # Persist the provider's terminal result independently of Feishu
-            # availability.  This also attaches the native turn id and clears
-            # the active history pointer before the project returns idle.
-            self.service.record_project_history_report(
-                project.id,
-                native_turn_id=result.turn_id,
-                title=failure_report_title,
-                content=failure_content,
-                report_ref=failure_report_ref,
-                report_status="failed",
-                fallback_user_request=user_request,
-                request_origin=request_origin,
-                parent_decision_id=parent_decision_id,
-            )
+            self.session.commit()
         if self.feishu_bridge is None or not project.feishu_chat_id:
             return
         progress_label = (
@@ -5007,51 +5866,17 @@ class RootAgentEngine:
                 project.id,
                 exc_info=True,
             )
-        if result.status == "failed":
+        if result.status == "failed" and reports:
+            notice = reports[0]
             try:
-                await deliver_card(
-                    self.service,
-                    self.feishu_bridge,
-                    dedupe_key=failure_report_ref,
-                    recipient_id=project.feishu_chat_id,
-                    recipient_type="chat_id",
-                    intent_type="report",
-                    card=build_content_card(
-                        failure_report_title,
-                        failure_content,
-                        color="red",
-                    ),
-                    project_id=project.id,
-                    projection_key=failure_report_ref,
-                    subject_type="root_turn",
-                    subject_id=result.turn_id,
-                    lifecycle_status="failed",
-                    resulting_state="idle",
-                )
+                message_id = await retry_notification(self.service, self.feishu_bridge, notice)
+                reconcile_retried_root_report(self.service, notice, message_id=message_id)
             except Exception:
-                # The outbox owns delivery retries. Keep the public history
-                # tied to this exact turn without claiming it was delivered.
-                self.service.record_project_history_report(
-                    project.id,
-                    native_turn_id=result.turn_id,
-                    title=failure_report_title,
-                    content=failure_content,
-                    report_ref=failure_report_ref,
-                    report_status="delivery_pending",
-                    fallback_user_request=user_request,
-                    request_origin=request_origin,
-                    parent_decision_id=parent_decision_id,
-                )
                 logger.warning(
                     "Root failure report is pending durable delivery for %s",
                     project.id,
                     exc_info=True,
                 )
-                return
-            # Provider/runtime failures are terminal transport facts, not a
-            # project-management decision.  Sending them through Owner turns
-            # the same unchanged failure into an autonomous retry loop.
-            return
 
     async def _on_server_request(
         self, project_id: str, method: str, params: dict[str, Any]
@@ -5062,9 +5887,10 @@ class RootAgentEngine:
             "item/commandExecution/requestApproval",
             "item/fileChange/requestApproval",
             "item/permissions/requestApproval",
+            "mcpServer/elicitation/request",
         }:
             return await self._request_native_approval(project_id, method, params)
-        raise RuntimeError(f"Unsupported Codex server request: {method}")
+        raise RuntimeError(f"Unsupported Agent server request: {method}")
 
     async def _project_owner_decide(
         self,
@@ -5817,6 +6643,16 @@ class RootAgentEngine:
                 authority_round, None, fallback_text=human_request
             )[:1]
             rendered_instruction = _render_owner_human_context(latest_instruction)
+            if self._project_multi_agent_mode(project)[0] == "proactive":
+                cited = _cited_delegation_context(
+                    self.service, project.id, latest_instruction, result.authority_refs
+                )
+                if cited:
+                    rendered_instruction += (
+                        ("\n\n" if rendered_instruction else "")
+                        + "近期引用（新到旧），仅用于辨认当前决定下仍有效的交办范围。"
+                        "遵守最新限制，示例、已撤回和未交办的事项不得执行。\n" + cited
+                    )
             trigger = (
                 (f"{rendered_instruction}\n\n" if rendered_instruction else "")
                 + f"[AI Project Owner 自动续推]\n当前决定：{result.decision}\n"
@@ -6180,6 +7016,8 @@ class RootAgentEngine:
             details=details,
             owner_review=owner_review,
         )
+        if report_card.get("plain_report"):
+            card = plain_report_card(card)
         try:
             await deliver_card(
                 projection_service,
@@ -6210,40 +7048,12 @@ class RootAgentEngine:
                 exc_info=True,
             )
 
-    async def _queue_delivered_report_review(
-        self,
-        project: Project,
-        *,
-        turn_id: str,
-        title: str,
-        content: str,
-        user_request: str,
-        request_origin: str = "human",
-        parent_decision_id: str | None = None,
-        service: ProjectService | None = None,
-        report_card: dict[str, Any] | None = None,
+    async def _schedule_delivered_report_review(
+        self, project: Project, review: ProjectOwnerReview,
     ) -> None:
-        """Persist then schedule report review outside the Root project lock."""
-
-        review_service = service or self.service
-        if not review_service.is_project_owner_enabled(project.id):
-            return
-        source_id = f"report:{turn_id}"
-        review = review_service.ensure_project_owner_review_job(
-            project.id,
-            request_item_id=source_id,
-            native_turn_id=turn_id,
-            title=title,
-            content=content,
-            user_request=user_request,
-            report_card=report_card,
-            request_origin=request_origin,
-            parent_decision_id=parent_decision_id,
-        )
+        """Refresh the report card and schedule its already durable review."""
         if review.status == "pending":
-            await self._sync_report_owner_review_card(
-                project, review, service=review_service
-            )
+            await self._sync_report_owner_review_card(project, review)
             schedule_project_owner_review(
                 self.bind,
                 self.runtime,
@@ -6295,7 +7105,7 @@ class RootAgentEngine:
             current.id,
             current.id,
             questions,
-            "Kimi" if self.store.ensure(project.id).provider == "kimi_code" else "Codex",
+            self.lead_runtime_registry.display_name(self.store.ensure(project.id).provider),
             "native_approval",
             state="ROOT_AGENT_WAITING_USER",
             project_name=self._project_display_name(project),
@@ -6326,6 +7136,11 @@ class RootAgentEngine:
                 "Native approval could not be switched to user confirmation",
                 exc_info=True,
             )
+
+    def _approval_provider(self, project_id, params):
+        return str(params.get("provider") or self.lead_runtime_registry.display_name(
+            self.store.ensure(project_id).provider
+        ))
 
     def _native_file_changes(
         self, project_id: str, params: dict[str, Any]
@@ -6418,6 +7233,112 @@ class RootAgentEngine:
             retrying = True
             await asyncio.sleep(_NATIVE_INTERACTION_CARD_RETRY_SECONDS)
 
+    async def _apply_automatic_native_approval(
+        self,
+        project: Project,
+        request_key: str,
+        questions: list[dict[str, Any]],
+        response_builder: Callable[[dict[str, str]], dict[str, Any]],
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        question = questions[0]
+        question_id = question["question_id"]
+        options = question["options"]
+        responses = {
+            option["key"]: response_builder({question_id: option["key"]})
+            for option in options
+        }
+        # Prefer an approval for this request or turn. Never select a
+        # session cache or an amendment to native execution/network rules.
+        turn_grant = responses.get("允许本轮")
+        if turn_grant is not None:
+            choice = "允许本轮" if turn_grant["permissions"] else "拒绝"
+        else:
+            choices = {
+                response["decision"]: key for key, response in responses.items()
+                if isinstance(response["decision"], str)
+            }
+            choice = choices.get("accept") or choices.get("decline") or choices.get("cancel")
+        if choice is None:
+            raise RuntimeError("Native approval has no supported one-time response")
+
+        chat_id = project.feishu_chat_id
+        if self.feishu_bridge is not None and chat_id:
+            await self._rotate_progress_for_timeline_event(project.id)
+        existing = self.service.get_project_decision_by_request_item_id(
+            project.id, request_key
+        )
+        if existing is not None and existing.status == "applied":
+            return dict(existing.answer_payload or {})
+
+        source = "approval_policy"
+        response = responses[choice]
+        note, resulting_state = _native_approval_resolution(
+            response, actor="已按项目设置自动处理"
+        )
+        turn_id = params.get("turnId") or self.store.ensure(project.id).active_turn_id
+        authority_ref = (project.approval_config or {}).get("authority_ref")
+        authority_refs = [authority_ref] if isinstance(authority_ref, str) else []
+        try:
+            interaction = await self.service.create_question_interaction(
+                project.id, None, 1, "ACTIVE", "root_agent", "native_approval",
+                request_key, questions, request_item_id=request_key,
+                requested_to=source, escalated_to_user=False, commit=False,
+            )
+            (stored_question,) = self.service.get_questions_for_interaction(interaction.id)
+            await self.service.submit_question_answer(
+                stored_question.id, choice, choice, False, source,
+                answer_source=source, source_refs=authority_refs, commit=False,
+            )
+            await self.service.resolve_question_interaction(
+                interaction.id, resolution_source=source, commit=False,
+            )
+            self.service.create_project_decision(
+                project.id, request_item_id=request_key, native_turn_id=turn_id,
+                question=question["question"], options=options, decision=choice,
+                rationale="按项目已启用的自动审批设置答复原生请求。",
+                impact=note, reversible=False, confidence="high",
+                answer_payload=response, context_refs=[interaction.id],
+                authority_refs=authority_refs, actor_model=None, actor_usage=None,
+                decision_type="approval", commit=False,
+            )
+            if self.feishu_bridge is not None and chat_id:
+                card = build_question_batch_card(
+                    interaction.id, interaction.id, questions,
+                    self._approval_provider(project.id, params), "native_approval",
+                    state="ROOT_AGENT_WAITING_USER",
+                    project_name=self._project_display_name(project),
+                    chat_id=chat_id, chat_type=project.feishu_chat_type,
+                    submitted_answers={question_id: choice}, resolution_note=note,
+                )
+                receipt = self.service.enqueue_notification(
+                    dedupe_key=f"root-native-approval-auto:{project.id}:{request_key}",
+                    recipient_id=chat_id, recipient_type="chat_id",
+                    intent_type="question", project_id=project.id,
+                    payload={
+                        "card": card,
+                        "projection_key": f"question:{interaction.id}",
+                        "subject_type": "question_interaction",
+                        "subject_id": interaction.id,
+                        "lifecycle_status": "answered",
+                        "selected_action": choice,
+                        "resolved_by": source,
+                        "resulting_state": resulting_state,
+                    },
+                )
+            else:
+                self.session.commit()
+                return response
+        except Exception:
+            self.session.rollback()
+            raise
+
+        try:
+            await retry_notification(self.service, self.feishu_bridge, receipt)
+        except Exception:
+            logger.warning("Automatic approval receipt delivery failed", exc_info=True)
+        return response
+
     async def _request_native_approval(
         self,
         project_id: str,
@@ -6428,13 +7349,22 @@ class RootAgentEngine:
 
         project = self.service.require_project(project_id)
         item_id = str(params.get("itemId") or "").strip()
+        if method == "mcpServer/elicitation/request":
+            # The official MCP params have no itemId. Each live RPC gets a
+            # host-only interaction identity; never reuse another tool's answer.
+            item_id = f"mcp-elicitation:{uuid4().hex}"
         callback_id = str(params.get("approvalId") or item_id).strip()
         if not item_id or not callback_id:
-            raise RuntimeError("Codex approval request is incomplete")
+            raise RuntimeError("Native approval request is incomplete")
         request_key = f"native-approval:{method}:{callback_id}"
+        existing = self.service.get_project_decision_by_request_item_id(
+            project.id, request_key
+        )
+        if existing is not None and existing.status == "applied":
+            return dict(existing.answer_payload or {})
         questions, response_builder = _native_approval_spec(
             method,
-            params,
+            {**params, "provider": self._approval_provider(project.id, params)},
             file_changes=(
                 self._native_file_changes(project_id, params)
                 if method == "item/fileChange/requestApproval"
@@ -6445,11 +7375,13 @@ class RootAgentEngine:
             {**question, "request_kind": "approval"} for question in questions
         ]
 
-        existing = self.service.get_project_decision_by_request_item_id(
-            project.id, request_key
-        )
-        if existing is not None and existing.status == "applied":
-            return dict(existing.answer_payload or {})
+        if (
+            (project.approval_config or {}).get("mode") == "auto"
+            and method != "mcpServer/elicitation/request"
+        ):
+            return await self._apply_automatic_native_approval(
+                project, request_key, questions, response_builder, params,
+            )
         owner_first = bool(
             self.feishu_bridge is not None
             and project.feishu_chat_id
@@ -6498,7 +7430,7 @@ class RootAgentEngine:
                 interaction.id,
                 interaction.id,
                 questions,
-                str(params.get("provider") or "Codex"),
+                self._approval_provider(project.id, params),
                 "native_approval",
                 state="ROOT_AGENT_WAITING_USER",
                 project_name=self._project_display_name(project),
@@ -6633,7 +7565,7 @@ class RootAgentEngine:
         item_id = str(params.get("itemId") or "").strip()
         raw_questions = params.get("questions") or []
         if not item_id or not raw_questions:
-            raise RuntimeError("Codex request_user_input request is incomplete")
+            raise RuntimeError("Native request_user_input request is incomplete")
 
         questions: list[dict[str, Any]] = []
         for raw in raw_questions:
@@ -6918,6 +7850,104 @@ class RootAgentEngine:
                 if current is pending:
                     _PENDING_USER_REQUESTS.pop(item_id, None)
 
+    def _stage_turn_report(
+        self,
+        project: Project,
+        result: TurnResult,
+        *,
+        user_request: str,
+        request_origin: str,
+        parent_decision_id: str | None,
+    ) -> list[NotificationOutbox]:
+        """Stage every report page in the transaction that closes the turn."""
+
+        project_name = self._project_display_name(project)
+        if result.status == "completed" and result.final_message:
+            title = f"[{project_name}] 本轮结果"
+            color = "blue"
+            prefix = f"root-result:{result.turn_id}"
+            content = rewrite_project_file_links(
+                sanitize_result_content(result.final_message), project, self.settings
+            )
+            state = self._progress.get(project.id)
+            if state is not None and content.strip():
+                collaboration = _collaboration_summary(state, final=True)
+                if collaboration:
+                    content = f"{content.rstrip()}\n\n{collaboration}"
+        elif result.status == "failed":
+            title = f"[{project_name}] 本轮未完成"
+            color = "red"
+            prefix = f"root-status:{result.turn_id}:report"
+            label, _, _, _, detail, retry_summary = self._turn_status_details(result)
+            content = label
+            if detail:
+                content += f"\n\n**失败原因**：{detail}"
+            if retry_summary:
+                content += f"\n\n**自动续跑**：{retry_summary}"
+            state = self._progress.get(project.id)
+            if state and any(step.status in {"conflict", "unconfirmed", "applied_changed"} or step.timed_out or step.retry_of
+                             for step in state.agent_executions.values()):
+                content += "\n\n" + _collaboration_summary(state, final=True)
+            content += "\n\n项目仍保持可继续状态；任务未标记为完成。"
+        else:
+            return []
+
+        if self.feishu_bridge is None or not project.feishu_chat_id:
+            if color == "blue":
+                self.service.enqueue_notification(
+                    dedupe_key=prefix,
+                    recipient_id=project.feishu_chat_id or project.id,
+                    recipient_type="chat_id",
+                    intent_type="report",
+                    payload={"title": title, "content": content, "kind": "result"},
+                    project_id=project.id,
+                    commit=False,
+                )
+            else:
+                self.service.record_project_history_report(
+                    project.id, native_turn_id=result.turn_id,
+                    title=title, content=content, report_ref=f"report:{result.turn_id}",
+                    report_status="failed", fallback_user_request=user_request,
+                    request_origin=request_origin, parent_decision_id=parent_decision_id,
+                    commit=False,
+                )
+            return []
+
+        chunks = split_markdown_sections(content) if color == "blue" else [content]
+        notices = []
+        for page, chunk in enumerate(chunks, start=1):
+            key = f"{prefix}:{page}" if color == "blue" else prefix
+            payload = {
+                "card": build_content_card(title, chunk, page=page, total=len(chunks), color=color),
+                "projection_key": key,
+                "subject_type": "root_turn",
+                "subject_id": result.turn_id,
+                "lifecycle_status": result.status,
+                "resulting_state": "idle",
+                "root_result_page": page,
+            }
+            if page == len(chunks):
+                payload["root_report"] = {
+                    "title": title,
+                    "content": content,
+                    "last_page": chunk,
+                    "total": len(chunks),
+                    "color": color,
+                    "user_request": user_request,
+                    "request_origin": request_origin,
+                    "parent_decision_id": parent_decision_id,
+                }
+            notices.append(self.service.enqueue_notification(
+                dedupe_key=key,
+                recipient_id=project.feishu_chat_id,
+                recipient_type="chat_id",
+                intent_type="report",
+                payload=payload,
+                project_id=project.id,
+                commit=False,
+            ))
+        return notices
+
     async def _publish_final(
         self,
         project: Project,
@@ -6926,222 +7956,154 @@ class RootAgentEngine:
         visible_request: str = "",
         request_origin: str = "human",
         parent_decision_id: str | None = None,
+        reports: list[NotificationOutbox] | None = None,
     ) -> None:
-        # Codex may emit public commentary before a tool call and retain that
-        # text as ``final_message`` when the turn is later interrupted. It is
-        # progress evidence, not a successful final answer. The terminal
-        # progress projection already reports interrupted/failed faithfully.
+        # Interrupted native turns may carry partial commentary. Only a
+        # completed turn produces a success report.
         if result.status != "completed":
             return
-        raw_content = result.final_message or ""
-        content = sanitize_result_content(raw_content)
-        content = rewrite_project_file_links(
-            content, project, self.settings
-        )
-        state = self._progress.get(project.id)
-        if state is not None and content.strip():
-            collaboration = _collaboration_summary(state, final=True)
-            if collaboration:
-                content = f"{content.rstrip()}\n\n{collaboration}"
-        if self.feishu_bridge is None or not project.feishu_chat_id:
-            self.service.enqueue_notification(
-                dedupe_key=f"root-result:{result.turn_id}",
-                recipient_id=project.feishu_chat_id or project.id,
-                recipient_type="chat_id",
-                intent_type="report",
-                payload={
-                    "title": f"[{self._project_display_name(project)}] 本轮结果",
-                    "content": content,
-                    "kind": "result",
-                },
-                project_id=project.id,
+        if reports is None:
+            reports = self._stage_turn_report(
+                project, result, user_request=visible_request,
+                request_origin=request_origin, parent_decision_id=parent_decision_id,
             )
-            timing = self._turn_timings.get(project.id)
-            if timing is not None:
-                timing.mark_once("final_card")
-            return
-        chunks = split_markdown_sections(content)
-        if not chunks:
-            return
-        delivered_chunks = 0
-        last_message_id: str | None = None
-        for index, chunk in enumerate(chunks, start=1):
-            card = build_content_card(
-                f"[{self._project_display_name(project)}] 本轮结果",
-                chunk,
-                page=index,
-                total=len(chunks),
-                color="blue",
-            )
+            self.session.commit()
+        for notice in reports:
             try:
-                message_id = await deliver_card(
-                    self.service,
-                    self.feishu_bridge,
-                    dedupe_key=f"root-result:{result.turn_id}:{index}",
-                    recipient_id=project.feishu_chat_id or project.id,
-                    recipient_type="chat_id",
-                    intent_type="report",
-                    card=card,
-                    project_id=project.id,
-                    projection_key=f"root-result:{result.turn_id}:{index}",
-                    subject_type="root_turn",
-                    subject_id=result.turn_id,
-                    lifecycle_status="completed",
-                    resulting_state="idle",
-                )
-                delivered_chunks += 1
-                if index == len(chunks):
-                    last_message_id = message_id
+                if not await retry_notification(self.service, self.feishu_bridge, notice):
+                    return
             except Exception:
+                self.session.rollback()
                 logger.warning("Root result card delivery failed", exc_info=True)
-        if delivered_chunks == len(chunks):
-            timing = self._turn_timings.get(project.id)
-            if timing is not None:
-                # The user-visible report is complete here. Owner review runs
-                # afterwards and is measured separately as post-processing.
-                timing.mark_once("final_card")
-            review_context: dict[str, Any] = {}
-            if request_origin != "human":
-                review_context["request_origin"] = request_origin
-            if parent_decision_id:
-                review_context["parent_decision_id"] = parent_decision_id
-            await self._queue_delivered_report_review(
-                project,
-                turn_id=result.turn_id,
-                title=f"[{self._project_display_name(project)}] 本轮结果",
-                content=content,
-                user_request=visible_request,
-                report_card={
-                    "title": f"[{self._project_display_name(project)}] 本轮结果",
-                    "content": chunks[-1],
-                    "page": len(chunks),
-                    "total": len(chunks),
-                    "color": "blue",
-                    "projection_key": f"root-result:{result.turn_id}:{len(chunks)}",
-                    "message_id": last_message_id,
-                },
-                **review_context,
+                return
+        timing = self._turn_timings.get(project.id)
+        if timing is not None:
+            timing.mark_once("final_card")
+        if not reports:
+            return
+        final_notice = reports[-1]
+        try:
+            review = reconcile_retried_root_report(
+                self.service, final_notice, message_id=final_notice.provider_message_id,
             )
+        except Exception:
+            self.session.rollback()
+            raise
+        if review is not None:
+            await self._schedule_delivered_report_review(project, review)
 
-    def _recover_failed_turn(self, project_id: str, exc: BaseException) -> str | None:
-        """Recover durable UI state without relying on the failed Session."""
+    async def _recover_failed_turn(
+        self,
+        project_id: str,
+        exc: Exception,
+        *,
+        user_request: str | None = None,
+        request_origin: str = "human",
+        parent_decision_id: str | None = None,
+    ) -> None:
+        """Commit a failure and its delivery intent together with the idle state."""
 
-        native_turn_id = None
         try:
             self.session.rollback()
         except Exception:
             logger.warning("Failed to roll back Root Agent Session", exc_info=True)
         try:
             with Session(self.bind) as recovery_session:
+                service = ProjectService(
+                    recovery_session, bot_account_id=self.service.bot_account_id
+                )
+                project = service.require_project(project_id)
                 recovery_store = RootSessionStore(recovery_session)
                 native_turn_id = recovery_store.ensure(project_id).active_turn_id
-                recovery_store.set_turn(
-                    project_id,
-                    turn_id=None,
-                    status="idle",
-                    error=str(exc),
-                    reason=f"Root Agent failed: {exc}",
-                )
+                error = redact_text(str(exc))[:1200]
+                failure_id = generate_id("root-failure")
+                history = notice = None
+                if user_request is not None:
+                    title = f"[{self._project_display_name(project)}] 本轮未完成"
+                    visible_error = _compact_text(error, limit=1_200)
+                    content = (
+                        "项目助手未能完成本轮工作；项目未被标记为完成。"
+                        "系统已记录错误，可以直接重试。"
+                    )
+                    if visible_error:
+                        content += f"\n\n**错误信息**：{visible_error}"
+                    report_key = f"{failure_id}:report"
+                    history = service.record_project_history_report(
+                        project_id,
+                        native_turn_id=native_turn_id or "",
+                        title=title,
+                        content=content,
+                        report_ref=report_key,
+                        report_status="failed",
+                        fallback_user_request=user_request,
+                        request_origin=request_origin,
+                        parent_decision_id=parent_decision_id,
+                        commit=False,
+                    )
+                    if self.feishu_bridge is not None and project.feishu_chat_id:
+                        notice = service.enqueue_notification(
+                            dedupe_key=report_key,
+                            recipient_id=project.feishu_chat_id,
+                            recipient_type="chat_id",
+                            intent_type="report",
+                            payload={
+                                "card": build_content_card(title, content, color="red"),
+                                "projection_key": report_key,
+                                "subject_type": "root_turn",
+                                "subject_id": project_id,
+                                "lifecycle_status": "failed",
+                                "resulting_state": "idle",
+                            },
+                            project_id=project_id,
+                            commit=False,
+                        )
                 recovery_session.add(EventLog(
                     project_id=project_id,
                     level="ERROR",
                     message="Root turn failed",
                     meta={
                         "error_type": type(exc).__name__,
-                        "error": redact_text(str(exc))[:1200],
+                        "error": error,
                     },
                 ))
-                recovery_session.commit()
+                recovery_store.set_turn(
+                    project_id,
+                    turn_id=None,
+                    status="idle",
+                    error=error,
+                    reason=f"Root Agent failed: {error}",
+                )
+                if history is not None:
+                    try:
+                        if (self._agent_config.get("demand_discovery") or {}).get(
+                            "enabled", True
+                        ):
+                            propose_failed_round(
+                                service,
+                                project_id=project_id,
+                                history=history,
+                                error_text=visible_error,
+                                enabled=demand_discovery_config(self._agent_config)["enabled"],
+                            )
+                    except Exception:
+                        recovery_session.rollback()
+                        logger.warning("Demand discovery failed to propose work item", exc_info=True)
+                if notice is not None:
+                    await self._publish_failure(project, service, failure_id, notice)
         except Exception:
             logger.error(
                 "Failed to recover durable Root Agent state for %s",
                 project_id,
                 exc_info=True,
             )
-        return native_turn_id
-
-    async def _publish_failure_safely(
-        self,
-        project_id: str,
-        exc: Exception,
-        *,
-        native_turn_id: str | None = None,
-        user_request: str,
-        request_origin: str = "human",
-        parent_decision_id: str | None = None,
-    ) -> None:
-        """Publish failure from an independent transaction boundary."""
-
-        try:
-            with Session(self.bind) as delivery_session:
-                service = ProjectService(delivery_session)
-                project = service.require_project(project_id)
-                await self._publish_failure(
-                    project,
-                    exc,
-                    service=service,
-                    native_turn_id=native_turn_id,
-                    user_request=user_request,
-                    request_origin=request_origin,
-                    parent_decision_id=parent_decision_id,
-                )
-        except Exception:
-            logger.warning("Root failure projection failed", exc_info=True)
 
     async def _publish_failure(
         self,
         project: Project,
-        exc: Exception,
-        *,
-        service: ProjectService | None = None,
-        native_turn_id: str | None = None,
-        user_request: str,
-        request_origin: str = "human",
-        parent_decision_id: str | None = None,
+        delivery_service: ProjectService,
+        failure_id: str,
+        notice: NotificationOutbox,
     ) -> None:
-        delivery_service = service or self.service
-        failure_id = generate_id("root-failure")
-        visible_error = _compact_text(redact_text(str(exc)), limit=1_200)
-        failure_content = (
-            "项目助手未能完成本轮工作；项目未被标记为完成。"
-            "系统已记录错误，可以直接重试。"
-            f"\n\n**错误信息**：{visible_error}"
-            if visible_error
-            else (
-                "项目助手未能完成本轮工作；项目未被标记为完成。"
-                "系统已记录错误，可以直接重试。"
-            )
-        )
-        failure_projection_key = f"root-failure:{failure_id}:report"
-        # Close the durable round before attempting delivery. An exception is
-        # still a reportable failure when Feishu is unavailable; an empty turn
-        # id preserves any native id already attached to the history round.
-        history = delivery_service.record_project_history_report(
-            project.id,
-            native_turn_id=native_turn_id or "",
-            title=f"[{self._project_display_name(project)}] 本轮未完成",
-            content=failure_content,
-            report_ref=failure_projection_key,
-            report_status="failed",
-            fallback_user_request=user_request,
-            request_origin=request_origin,
-            parent_decision_id=parent_decision_id,
-        )
-        try:
-            if (self._agent_config.get("demand_discovery") or {}).get(
-                "enabled", True
-            ):
-                propose_failed_round(
-                    delivery_service,
-                    project_id=project.id,
-                    history=history,
-                    error_text=visible_error or "",
-                    enabled=demand_discovery_config(self._agent_config)["enabled"],
-                )
-        except Exception:
-            logger.warning("Demand discovery failed to propose work item", exc_info=True)
-        if self.feishu_bridge is None or not project.feishu_chat_id:
-            return
         try:
             self._update_progress(
                 project.id,
@@ -7192,27 +8154,10 @@ class RootAgentEngine:
                 resulting_state="idle",
             )
         except Exception:
+            delivery_service.session.rollback()
             logger.warning("Root failure progress projection failed", exc_info=True)
         try:
-            await deliver_card(
-                delivery_service,
-                self.feishu_bridge,
-                dedupe_key=f"{failure_id}:report",
-                recipient_id=project.feishu_chat_id,
-                recipient_type="chat_id",
-                intent_type="report",
-                card=build_content_card(
-                    f"[{self._project_display_name(project)}] 本轮未完成",
-                    failure_content,
-                    color="red",
-                ),
-                project_id=project.id,
-                projection_key=failure_projection_key,
-                subject_type="root_turn",
-                subject_id=project.id,
-                lifecycle_status="failed",
-                resulting_state="idle",
-            )
+            await retry_notification(delivery_service, self.feishu_bridge, notice)
         except Exception:
             logger.warning("Root failure card delivery failed", exc_info=True)
 
@@ -7297,35 +8242,51 @@ def resolve_root_user_input(
     return True
 
 
+async def pause_root_progress_for_restart() -> set[str]:
+    """Return projects whose owner loop could not confirm a pause in time."""
+    current = asyncio.get_running_loop()
+    with _ROOT_THREADS_GUARD:
+        handles = list(_ROOT_THREADS.items())
+
+    async def pause_owner(project_id, handle):
+        if handle.engine is None:
+            return
+        if handle.loop is current:
+            handle.engine._pause_progress_for_restart(project_id)
+            return
+        if not handle.loop.is_running():
+            return project_id
+
+        async def pause():
+            handle.engine._pause_progress_for_restart(project_id)
+
+        work = pause()
+        try:
+            ack = asyncio.run_coroutine_threadsafe(work, handle.loop)
+        except RuntimeError:
+            work.close()
+            return project_id
+        future = asyncio.wrap_future(ack)
+        done, _ = await asyncio.wait({future}, timeout=2)
+        if not done:
+            future.cancel()
+            return project_id
+        if future.cancelled() or future.exception() is not None:
+            return project_id
+
+    skipped = {p for p in await asyncio.gather(*(pause_owner(*pair) for pair in handles)) if p}
+    if skipped:
+        logger.warning("Skipping restart forecast for %d unconfirmed progress pauses", len(skipped))
+    return skipped
+
+
 async def close_root_threads() -> None:
     """Stop active native turns, then close their transports during shutdown."""
 
     current = asyncio.get_running_loop()
     with _ROOT_THREADS_GUARD:
         handles = list(_ROOT_THREADS.items())
-    shutdown_rounds: dict[str, tuple[Any, str]] = {}
-    for project_id, handle in handles:
-        if handle.engine is None:
-            continue
-        try:
-            with Session(handle.engine.bind) as session:
-                row = RootSessionStore(session).ensure(project_id)
-                if (
-                    row.status in {"running", "owner_reviewing", "waiting_user"}
-                    and row.active_history_round_id
-                ):
-                    shutdown_rounds[project_id] = (
-                        handle.engine.bind,
-                        row.active_history_round_id,
-                    )
-        except Exception:
-            logger.warning(
-                "Could not capture active Root round before shutdown: %s",
-                project_id,
-                exc_info=True,
-            )
-
-    async def interrupt_before_close(handle: _RootHandle) -> None:
+    async def interrupt_before_close(project_id: str, handle: _RootHandle) -> None:
         """Use Codex's terminal interrupt boundary before ending its process.
 
         Killing an app-server while its turn is live leaves the persisted Codex
@@ -7336,15 +8297,45 @@ async def close_root_threads() -> None:
         arrive during shutdown.
         """
 
-        turn_id = handle.runtime.active_turn_id
-        if not turn_id:
-            return
+        async def interrupt_on_owner_loop() -> None:
+            engine = handle.engine
+            handoff = engine._turn_handoffs.get(project_id) if engine is not None else None
+            turn_id = handle.runtime.active_turn_id
+            delivery = None
+            if engine is not None and (turn_id or (handoff and not handoff.is_set())):
+                try:
+                    with Session(engine.bind) as session:
+                        row = RootSessionStore(session).ensure(project_id)
+                        if row.status in {"running", "owner_reviewing", "waiting_user"}:
+                            with _ROOT_THREADS_GUARD:
+                                handle.shutdown_round_id = row.active_history_round_id
+                            state = engine._progress.get(project_id)
+                            if state and handle.shutdown_round_id and handle.shutdown_round_id != handle.stop_round_id:
+                                # Drop only superseded snapshots. Let a post already
+                                # in flight finish before the account transport closes.
+                                engine._pause_progress_for_restart(project_id)
+                                delivery = engine._progress_delivery_tasks.get(project_id)
+                except Exception:
+                    logger.warning(
+                        "Could not capture active Root round before shutdown: %s",
+                        project_id,
+                        exc_info=True,
+                    )
+            if turn_id:
+                await handle.runtime.interrupt(turn_id)
+            if handoff is not None:
+                # The provider reader can clear active_turn_id before the
+                # Root coroutine has committed the result or continuation.
+                await handoff.wait()
+            if delivery and not delivery.done():
+                await asyncio.wait({delivery}, timeout=2)
+
         try:
             if handle.loop is current:
-                await asyncio.wait_for(handle.runtime.interrupt(turn_id), timeout=20)
+                await asyncio.wait_for(interrupt_on_owner_loop(), timeout=20)
             elif handle.loop.is_running():
                 pending = asyncio.run_coroutine_threadsafe(
-                    handle.runtime.interrupt(turn_id), handle.loop
+                    interrupt_on_owner_loop(), handle.loop
                 )
                 await asyncio.wait_for(asyncio.wrap_future(pending), timeout=20)
             else:
@@ -7360,27 +8351,53 @@ async def close_root_threads() -> None:
     # Do this before cancelling host tasks.  Their readers receive the native
     # terminal event that clears Codex's writer ownership.
     await asyncio.gather(
-        *(interrupt_before_close(handle) for _, handle in handles),
+        *(interrupt_before_close(project_id, handle) for project_id, handle in handles),
         return_exceptions=True,
     )
 
     with _ROOT_TURN_TASKS_GUARD:
         turn_tasks = list(_ROOT_TURN_TASKS)
         _ROOT_TURN_TASKS.clear()
-    joins: list[asyncio.Future[Any]] = []
+    with _ROOT_THREADS_GUARD:
+        active_tasks = {task for tasks in _PROJECT_WORK.values() for task in tasks}
     for task in turn_tasks:
-        task.cancel()
-        if isinstance(task, asyncio.Future):
-            if task.get_loop() is current:
-                joins.append(task)
+        if isinstance(task, asyncio.Task):
+            active_tasks.add(task)
         else:
-            joins.append(asyncio.wrap_future(task))
-    if joins:
-        await asyncio.gather(*joins, return_exceptions=True)
+            # A cancelled thread-safe proxy is not evidence that the Task
+            # exited. Its running Task is also registered in _PROJECT_WORK.
+            task.cancel()
+    tasks_by_loop: dict[asyncio.AbstractEventLoop, set[asyncio.Task[Any]]] = {}
+    for task in active_tasks - {asyncio.current_task()}:
+        tasks_by_loop.setdefault(task.get_loop(), set()).add(task)
 
-    for project_id, (bind, history_round_id) in shutdown_rounds.items():
+    async def cancel_and_join(tasks: set[asyncio.Task[Any]]) -> None:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        _, pending = await asyncio.wait(tasks, timeout=10)
+        if pending:
+            logger.warning("%d Root host tasks did not stop before shutdown", len(pending))
+
+    joins = []
+    for loop, tasks in tasks_by_loop.items():
+        if loop is current:
+            joins.append(cancel_and_join(tasks))
+        elif loop.is_running():
+            pending = asyncio.run_coroutine_threadsafe(cancel_and_join(tasks), loop)
+            joins.append(asyncio.wrap_future(pending))
+    for result in await asyncio.gather(*joins, return_exceptions=True):
+        if isinstance(result, BaseException):
+            logger.warning("Could not join Root host tasks before shutdown", exc_info=result)
+
+    for project_id, handle in handles:
+        with _ROOT_THREADS_GUARD:
+            history_round_id = handle.shutdown_round_id
+            stop_round_id = handle.stop_round_id
+        if handle.engine is None or not history_round_id or history_round_id == stop_round_id:
+            continue
         try:
-            with Session(bind) as session:
+            with Session(handle.engine.bind) as session:
                 if RootSessionStore(session).mark_shutdown_interrupted_for_recovery(
                     project_id, history_round_id
                 ):

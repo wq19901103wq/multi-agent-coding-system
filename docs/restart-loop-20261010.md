@@ -20,7 +20,7 @@
 
 ## 防止再次发生
 
-经用户授权的重启走 `bash scripts/restart_server_once.sh <固定操作ID>`：
+以下记录当时 GUI 会话的一次性重启入口 `bash scripts/restart_server_once.sh <固定操作ID>`。当前系统域服务见[服务托管与维护](../README.md#服务托管与维护)。
 
 - 停服前先持久化抢占操作 ID，同一操作最多尝试一次。
 - 停服前只读预检 `.env`、端口和启动文件；失败不会停止正常服务。

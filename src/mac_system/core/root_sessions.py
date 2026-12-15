@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Any, Callable
 
@@ -204,7 +205,8 @@ class RootSessionStore:
                 self.session.add(history)
         self.session.add(project)
         self.session.add(row)
-        return self.set_turn(project_id, turn_id=None, status="idle")
+        self.session.commit()
+        return row
 
     def finish_provider_handoff(self, project_id: str, status: str) -> None:
         row = self.ensure(project_id)
@@ -221,6 +223,7 @@ class RootSessionStore:
         status: str,
         error: str | None = None,
         reason: str | None = None,
+        restart_recovery_pending: bool | None = None,
     ) -> RootAgentSession:
         """Persist the native turn and its user-facing Project projection atomically.
 
@@ -233,6 +236,8 @@ class RootSessionStore:
         row.active_turn_id = turn_id
         row.status = status
         row.last_error = error
+        if restart_recovery_pending is not None:
+            row.restart_recovery_pending = restart_recovery_pending
         row.updated_at = _now()
         project = self.session.get(Project, project_id)
         if project is None:
@@ -283,6 +288,15 @@ class RootSessionStore:
             or active_history.report_status != "pending"
             or request_origin != "system_recovery"
         ):
+            # A graceful shutdown can close the public round before restart.
+            # Only carry its jobs over for the queued recovery, never new input.
+            previous = None
+            if (request_origin == "system_recovery" and row.restart_recovery_pending
+                    and not row.active_history_round_id and row.native_thread_id):
+                previous = self.session.exec(
+                    select(ProjectHistoryRound).where(ProjectHistoryRound.project_id == project_id)
+                    .order_by(ProjectHistoryRound.sequence.desc()).limit(1)
+                ).first()
             if active_history is not None and active_history.report_status == "pending":
                 history_service.finish_unreported_project_history_round(
                     active_history.id
@@ -295,8 +309,17 @@ class RootSessionStore:
                 parent_decision_id=parent_decision_id,
                 reply_context=reply_context,
                 native_thread_id=row.native_thread_id,
+                commit=previous is None,
             )
             row.active_history_round_id = active_history.id
+            if (previous and previous.report_status == "interrupted"
+                    and previous.native_thread_id in (None, row.native_thread_id)):
+                for agent in self.session.exec(select(AgentSession).where(
+                    AgentSession.project_id == project_id, AgentSession.root_agent_session_id == row.id,
+                    AgentSession.result["resume"]["round"].as_string() == previous.id,
+                    AgentSession.result["resume"]["thread"].as_string() == row.native_thread_id,
+                )):
+                    agent.result = {**agent.result, "resume": {**agent.result["resume"], "round": active_history.id}}
         if (
             row.last_user_request and request_origin != "owner_audit"
         ) or not row.last_user_request:
@@ -307,11 +330,17 @@ class RootSessionStore:
         project_row = self.session.get(Project, project_id)
         self.consume_queued_request(project_row)
         if project_row is not None:
+            if (request_origin in {"human", "human_aligned"} and user_request.strip()
+                    and (project_row.context or {}).get("auto_recovery_paused")):
+                context = dict(project_row.context)
+                context.pop("auto_recovery_paused")
+                project_row.context = context
             project_row.updated_at = _now()
         self.session.add(row)
         if project_row is not None:
             self.session.add(project_row)
-        self.session.commit()
+        # The recovery marker (or queued message) and running state must change
+        # in the same commit, so another restart cannot lose the request.
         return self.set_turn(project_id, turn_id=None, status="running")
 
     def append_history_instruction(
@@ -335,7 +364,12 @@ class RootSessionStore:
         )
 
     def finish_active_history_round(
-        self, project_id: str, *, status: str
+        self,
+        project_id: str,
+        *,
+        status: str,
+        native_turn_id: str | None = None,
+        commit: bool = True,
     ) -> ProjectHistoryRound | None:
         """Close the active public history round at a known terminal boundary."""
 
@@ -345,11 +379,16 @@ class RootSessionStore:
         history = ProjectService(self.session).finish_unreported_project_history_round(
             row.active_history_round_id,
             status=status,
+            commit=False,
         )
+        if history is not None and native_turn_id:
+            history.native_turn_id = native_turn_id
+            self.session.add(history)
         row.active_history_round_id = None
         row.updated_at = _now()
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return history
 
     def get_restart_recovery(
@@ -371,6 +410,8 @@ class RootSessionStore:
             or not row.native_thread_id
             or project is None
             or project.status != "active"
+            or (project.context or {}).get("runtime_reset_required")
+            or (project.context or {}).get("auto_recovery_paused")
         ):
             return None
         return (
@@ -380,7 +421,9 @@ class RootSessionStore:
             row.last_parent_decision_id,
         )
 
-    def pend_queued_request(self, project_id: str, user_request: str) -> bool:
+    def pend_queued_request(
+        self, project_id: str, user_request: str, *, scheduled_at: datetime | None = None
+    ) -> bool:
         """Persist a scheduled-but-not-yet-run human request for recovery.
 
         ``schedule_root_turn`` runs tasks as in-memory asyncio coroutines;
@@ -394,18 +437,31 @@ class RootSessionStore:
         row = self.ensure(project_id)
         if row.status != "idle" or row.active_turn_id is not None:
             return False
-        row.last_user_request = str(user_request or "").strip() or row.last_user_request
+        request = str(user_request or "").strip()
+        if not request:
+            return False
+        # A delayed writer must not undo an emergency cancellation, even
+        # when the Feishu worker has already finished cleaning up.
+        stamp = (scheduled_at or _now()).isoformat()
+        result = self.session.execute(
+            Project.__table__.update().where(
+                Project.id == project_id,
+                func.coalesce(func.json_extract(Project.context, "$.runtime_reset_required"), 0) == 0,
+                func.coalesce(func.json_extract(Project.context, "$.auto_recovery_cancelled_at"), "") < stamp,
+            ).values(
+                context=func.json_set(
+                    func.json_remove(Project.context, "$.auto_recovery_paused"),
+                    "$.queued_user_request_ts", stamp,
+                ),
+                updated_at=_now(),
+            )
+        )
+        if result.rowcount != 1:
+            self.session.rollback()
+            return False
+        row.last_user_request = request
         row.last_request_origin = "human"
-        project = self.session.get(Project, project_id)
-        if project is None:
-            raise ValueError(f"Project not found: {project_id}")
-        project.context = {
-            **(project.context or {}),
-            "queued_user_request_ts": datetime.utcnow().isoformat(),
-        }
-        project.updated_at = _now()
         self.session.add(row)
-        self.session.add(project)
         self.session.commit()
         return True
 
@@ -420,7 +476,11 @@ class RootSessionStore:
         }
 
     def mark_shutdown_interrupted_for_recovery(
-        self, project_id: str, history_round_id: str
+        self,
+        project_id: str,
+        history_round_id: str,
+        *,
+        native_interruption_confirmed: bool = False,
     ) -> bool:
         """Remember a gracefully interrupted turn after its terminal event.
 
@@ -459,7 +519,13 @@ class RootSessionStore:
         round_still_open = (
             row.active_history_round_id == history_round_id
             and history.report_status == "pending"
-            and row.status in {"running", "idle"}
+            and (
+                row.status in {"running", "idle"}
+                or (
+                    native_interruption_confirmed
+                    and row.status in {"waiting_user", "owner_reviewing"}
+                )
+            )
         )
         if not (gracefully_closed or round_still_open):
             return False
@@ -535,9 +601,9 @@ class RootSessionStore:
             value = executor(existing.id)
             if hasattr(value, "__await__"):
                 value = await value
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             existing.status = "failed"
-            existing.error_message = str(exc)
+            existing.error_message = str(exc) or "Cancelled"
             existing.updated_at = _now()
             self.session.add(existing)
             self.session.commit()
@@ -575,7 +641,7 @@ class RootSessionStore:
         samples: dict[str, list[AgentSession]] = {provider: [] for provider in providers}
         rows = self.session.exec(
             select(AgentSession)
-            .where(AgentSession.status.in_(("completed", "failed")))
+            .where(AgentSession.status.in_(("completed", "failed", "conflict")))
             .order_by(AgentSession.created_at.desc())
         ).all()
         for row in rows:
@@ -600,7 +666,9 @@ class RootSessionStore:
             metric: dict[str, float | int] = {
                 "sample_count": len(provider_rows),
                 "completed_count": sum(
-                    row.status == "completed" for row in provider_rows
+                    # A rejected patch can still be a successful provider run.
+                    row.result.get("execution_success", row.status == "completed")
+                    for row in provider_rows
                 ),
                 "average_duration_seconds": round(
                     sum(durations) / len(durations), 1
@@ -837,8 +905,13 @@ def recover_interrupted_external_agents(session: Session) -> list[str]:
     message = "External provider execution was interrupted by MAC service restart"
     for row in rows:
         row.status = "failed"
-        row.latest_message = message
-        row.result = {**(row.result or {}), "error": message, "interrupted": True}
+        result = dict(row.result or {})
+        if result.pop("pending_check", None):
+            result.update(success=False, integration="interrupted")
+            row.latest_message = "服务重启中断了冲突检查，应用情况待核对"
+        else:
+            row.latest_message = message
+        row.result = {**result, "error": row.latest_message, "interrupted": True}
         row.updated_at = _now()
         session.add(row)
     session.commit()

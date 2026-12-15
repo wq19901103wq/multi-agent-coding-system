@@ -1,5 +1,6 @@
 {
   "version": "2.0",
+  "codex_multi_agent_mode": "proactive",
   "runtimes": {
     "claude_code": {
       "enabled": true,

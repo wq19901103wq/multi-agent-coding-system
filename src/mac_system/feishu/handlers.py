@@ -119,6 +119,7 @@ _KNOWN_COMMANDS = {
     "/agents",
     "/agent",
     "/owner",
+    "/multi",
     "/newthread",
     "/model",
     "/bind",
@@ -193,54 +194,6 @@ def _card_reply_context(
     if result:
         context["result"] = result
     return context
-
-
-_COMMAND_ALIASES = {
-    "/h": "/help",
-    "/m": "/menu",
-    "/c": "/create",
-    "/ls": "/projects",
-    "/proj": "/projects",
-    "/s": "/switch",
-    "/use": "/switch",
-    "/i": "/current",
-    "/info": "/current",
-    "/n": "/newthread",
-    "/new": "/newthread",
-    "/o": "/bind",
-    "/open": "/bind",
-    "/b": "/bind",
-    "/close": "/unbind",
-    "/u": "/unbind",
-    "/p": "/pause",
-    "/r": "/resume",
-    "/x": "/cancel",
-    "/stop": "/cancel",
-}
-_KNOWN_COMMANDS = {
-    "/help",
-    "/menu",
-    "/create",
-    "/projects",
-    "/list",
-    "/switch",
-    "/current",
-    "/newthread",
-    "/bind",
-    "/unbind",
-    "/pause",
-    "/resume",
-    "/cancel",
-}
-
-
-def _canonical_command(text: str) -> str:
-    command = text.partition(" ")[0].lower()
-    return _COMMAND_ALIASES.get(command, command)
-
-
-def _is_known_command(text: str) -> bool:
-    return _canonical_command(text) in _KNOWN_COMMANDS
 
 
 @dataclass
@@ -1000,6 +953,39 @@ async def _deliver_decision_adjustment(
     )
 
 
+def _is_emergency_request(text: str) -> bool:
+    return text.casefold().split(maxsplit=2)[:2] == ["/multi", "emergency"]
+
+
+async def _handle_emergency_native(ctx: FeishuHandlerContext, msg: TextMessage) -> None:
+    if (msg.sender_type != "user" or msg.message_type != "text" or msg.parent_id
+            or msg.attachments or len(msg.text.split()) != 2):
+        await _send_card(ctx, msg.open_id, "应急回退未执行",
+                         "请确认当前项目，单独发送 /multi emergency，勿引用消息或附带其他内容。", color="orange")
+        return
+    project = _active_project(ctx, msg.open_id)
+    if project is None:
+        await _send_card(ctx, msg.open_id, "应急回退未执行", "请先创建或切换项目。", color="orange")
+        return
+    project_id, name = project.id, project.name or project.id
+    try:
+        ctx.service.delete_pending_intent(msg.open_id, _chat_id(ctx, msg.open_id))
+        await ctx.orchestrator.emergency_native(project_id)
+    except ProjectResetError as exc:
+        await _send_card(ctx, msg.open_id, "已停用 MAC 派工，清理未确认",
+                         f"{name} 已设为原生模式。{redact_text(str(exc))}\n\n"
+                         "清理可能仍在进行。请在该项目用 /multi 查看，如仍显示清理未确认，用 /reset 重试。", color="red")
+        return
+    except Exception as exc:
+        ctx.service.session.rollback()
+        await _send_card(ctx, msg.open_id, "应急回退未确认",
+                         f"{name} · {redact_text(str(exc))}\n\n可用 /multi 查询设置。", color="red")
+        return
+    await _send_card(ctx, msg.open_id, "已回退到助手原生策略",
+                     f"{name} 已停用 MAC 派工，当前执行已停止，旧排队任务已取消。\n\n"
+                     "保留项目文件和原会话，不自动重跑。可发送下一条消息继续。", color="green")
+
+
 async def handle_text_message(
     ctx: FeishuHandlerContext, msg: TextMessage
 ) -> None:
@@ -1015,6 +1001,9 @@ async def handle_text_message(
             await _send_card(ctx, msg.open_id, "合并转发未读取", str(exc), color="orange")
             return
     text = msg.text.strip()
+    if _is_emergency_request(text):
+        await _handle_emergency_native(ctx, msg)
+        return
     if msg.attachments:
         names = [f"[{'照片' if item.kind == 'image' else '文件'}：{' '.join(item.name.split())}]" for item in msg.attachments]
         text = "\n".join(([text] if text else []) + names)
@@ -1251,14 +1240,6 @@ async def _handle_command(
     if pending is not None:
         ctx.service.delete_pending_intent(open_id, chat_id)
 
-    # An explicit command supersedes a prior menu prompt in this chat. Without
-    # this, tapping “返回” and later typing ordinary text can unexpectedly
-    # create a Project or interpret the message as a filesystem path.
-    chat_id = _chat_id(ctx, open_id)
-    pending = ctx.service.get_pending_intent(open_id, chat_id)
-    if pending is not None:
-        ctx.service.delete_pending_intent(open_id, chat_id)
-
     if command in {"/help", "/menu"}:
         if command == "/menu":
             await _send_interactive(
@@ -1278,8 +1259,11 @@ async def _handle_command(
                     "- `/use` 或 `/s` 加项目名 / 仓库名 / ID 前缀 / 绝对路径：切换或打开项目\n"
                     "- `/info` 或 `/i`：当前项目、目录和状态\n"
                     "- `/agents` 或 `/a`：查看可用 Coding-Agent\n"
+                    "- 私聊发送 `/agents history [页码]` 查看当前项目的任务历史，`/agents stats` 查看各助手的回执统计\n"
                     "- `/agent`：查看项目执行助手；`/agent codex`、`/agent kimi` 切换后续消息\n"
                     "- `/owner` 或 `/ow`：查看 Owner；加 `on` / `off` 可启用或关闭\n"
+                    "- `/multi` 查看本项目派工模式，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 跟随默认\n"
+                    "- 卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务\n"
                     "- `/new` 或 `/n`：清空当前项目对话（目录不变）\n"
                     "- `/model`：显示可点击的模型选项；也可 `/model 模型名`，`default` 恢复默认\n"
                     "- `/open` 或 `/o` 加目录：打开已有 Git 项目\n"
@@ -1329,7 +1313,10 @@ async def _handle_command(
         return
 
     if command == "/agents":
-        await _show_agents(ctx, open_id)
+        if argument:
+            await _show_agent_history(ctx, open_id, argument)
+        else:
+            await _show_agents(ctx, open_id)
         return
 
     if command == "/agent":
@@ -1385,6 +1372,34 @@ async def _handle_command(
             "当前任务不会重跑；下一条普通消息进入新助手的项目会话。"
             "旧助手会话保留，但对话历史不会自动迁移；项目目录保持不变。",
             color="green",
+        )
+        return
+
+    if command == "/multi":
+        project = _active_project(ctx, open_id)
+        if project is None:
+            await _send_card(ctx, open_id, "项目派工模式", "请先创建或切换项目。", color="orange")
+            return
+        usage = (
+            "`/multi native` 回退到助手原生策略，仍可使用子 Agent。\n"
+            "卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务。\n"
+            "`/multi proactive` 恢复 MAC 按需派工。\n"
+            "`/multi default` 跟随全局默认。"
+        )
+        action = argument.casefold() or "status"
+        try:
+            mode, inherited = await ctx.orchestrator.root_multi_agent_mode(project.id, action)
+        except (ValueError, RuntimeError) as exc:
+            await _send_card(ctx, open_id, "项目派工模式", f"{exc}\n\n{usage}", color="orange")
+            return
+        label = "MAC 按需派工" if mode == "proactive" else "助手原生策略"
+        source = "跟随全局默认" if inherited else "项目单独设置"
+        if (project.context or {}).get("runtime_reset_required"):
+            source += "，清理未确认，请用 /reset 重试"
+        await _send_card(
+            ctx, open_id, "项目派工模式" if action == "status" else "派工设置已确认",
+            f"**{project.name or project.id}** · {label} `{mode}`（{source}）\n\n"
+            f"当前项目中支持 MAC 派工的助手共用此设置。更改模式从下一轮生效，保留原会话。\n\n{usage}",
         )
         return
 
@@ -2011,6 +2026,37 @@ async def _show_current(ctx: FeishuHandlerContext, open_id: str) -> None:
         ctx, open_id, "当前项目", "\n\n".join(lines),
         link=("打开协作看板", workflow_url) if workflow_url else None,
     )
+
+
+async def _show_agent_history(ctx: FeishuHandlerContext, open_id: str, argument: str) -> None:
+    from mac_system.core.agent_history import render_agent_history
+
+    if ctx.chat_type != "p2p":
+        await _send_card(ctx, open_id, "Coding-Agent", "请在私聊中查询任务历史和回执统计。")
+        return
+    project = _active_project(ctx, open_id)
+    if project is None or not ctx.service.user_can_access_project(open_id, project.id):
+        await _send_card(ctx, open_id, "Coding-Agent", "请先创建或切换到有权限的项目。", color="orange")
+        return
+
+    match argument.casefold().split():
+        case ["history"]:
+            page, stats = 1, False
+        case ["history", value] if len(value) <= 9 and value.isdecimal() and int(value) > 0:
+            page, stats = int(value), False
+        case ["stats"]:
+            page, stats = 1, True
+        case _:
+            await _send_card(
+                ctx, open_id, "Coding-Agent 查询用法",
+                "发送 `/agents history` 查看第一页，`/agents history 2` 查看第二页。"
+                "页码须为正整数。\n\n发送 `/agents stats` 查看回执统计。",
+                color="orange",
+            )
+            return
+    body = render_agent_history(ctx.service.session, project.id, page=page, stats=stats)
+    title = "Coding-Agent 回执统计" if stats else "Coding-Agent 任务历史"
+    await _send_card(ctx, open_id, title, body)
 
 
 async def _show_agents(ctx: FeishuHandlerContext, open_id: str) -> None:

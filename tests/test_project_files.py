@@ -97,6 +97,45 @@ def test_rewrite_card_returns_copy_and_rewrites_nested_markdown(tmp_path):
     )
 
 
+def test_report_images_become_signed_links_before_feishu_rendering(tmp_path):
+    project, settings = _project(tmp_path), _settings()
+    image = tmp_path / "探索 (对照).png"
+    image.touch()
+    url = build_project_file_url(project, image, settings)
+    assert url is not None
+    text = (
+        f"![探索]( {image} )\n"
+        f'![](<{image.name}> "图一")\n'
+        f"![已有签名]({url})\n"
+        "![外链](https://example.com/graph.png?q=2)\n"
+        "![原生](img_v3_02ab-1234-5678)\n"
+        '[官网](https://example.com "网页")'
+    )
+    rewritten = rewrite_project_file_links(text, project, settings)
+    assert rewritten == (
+        f"[探索]({url})\n[查看图片]({url})\n[已有签名]({url})\n"
+        "[外链](https://example.com/graph.png?q=2)\n"
+        "![原生](img_v3_02ab-1234-5678)\n"
+        '[官网](https://example.com "网页")'
+    )
+    assert rewrite_project_file_links(rewritten, project, settings) == rewritten
+
+
+def test_unavailable_images_keep_caption_without_publishing_paths(tmp_path):
+    project = _project(tmp_path)
+    (tmp_path / ".env").touch()
+    outside = tmp_path.parent / "outside.png"
+    outside.touch()
+    (tmp_path / "escape.png").symlink_to(outside)
+    for path in (
+        ".env", "../outside.png", "escape.png", "missing.png", str(outside),
+        "http://127.0.0.1/plot.png", "https://[bad", "data:image/png;base64,abc",
+    ):
+        assert rewrite_project_file_links(
+            f"![图]( {path} )", project, _settings()
+        ) == "图（尚未发布为手机可访问链接）"
+
+
 def test_mobile_report_never_publishes_host_only_links(tmp_path):
     project = _project(tmp_path)
     outside = tmp_path.parent / "outside.html"

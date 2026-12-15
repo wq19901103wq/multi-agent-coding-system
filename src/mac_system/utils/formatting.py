@@ -9,6 +9,9 @@ from typing import Any
 # card payload limit; keeping chunks at ~3 k characters leaves headroom for
 # JSON escaping and the card envelope.
 DEFAULT_CARD_MARKDOWN_MAX_CHARS = 2800
+# Each page uses one Markdown element, which has a tighter limit than the card.
+# https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/rich-text
+MAX_MARKDOWN_TABLES = 4
 
 # Plain text messages are limited to 10 000 UTF-8 bytes by Feishu; 4 k chars is
 # a safe conservative chunk for mixed CJK/Latin content.
@@ -57,13 +60,38 @@ def split_markdown_sections(
     text: str | None,
     max_chars: int = DEFAULT_CARD_MARKDOWN_MAX_CHARS,
 ) -> list[str]:
-    """Split Markdown text into card-sized chunks at section boundaries.
-
-    Tries to keep sections together; only splits a section if it alone exceeds
-    ``max_chars``.  Returns at least one chunk.
-    """
+    """Keep the table limit and the character budget independent."""
     if not text:
         return ["（暂无内容）"]
+    pages: list[str] = []
+    lines = text.splitlines(keepends=True)
+    start = tables = 0
+    fence = ""
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+            continue
+        if match := re.match(r"`{3,}|~{3,}", stripped):
+            fence = match.group()
+            continue
+        if not i or "|" not in stripped or "|" not in lines[i - 1]:
+            continue
+        cells = stripped.strip("|").split("|")
+        if not all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells):
+            continue
+        if tables == MAX_MARKDOWN_TABLES:
+            # Keep the header on the same page as its delimiter and data.
+            pages.extend(_split_markdown_by_size("".join(lines[start:i - 1]).rstrip("\r\n"), max_chars))
+            start, tables = i - 1, 0
+        tables += 1
+    pages.extend(_split_markdown_by_size("".join(lines[start:]), max_chars))
+    return pages
+
+
+def _split_markdown_by_size(text: str, max_chars: int) -> list[str]:
+    """Prefer section boundaries, then paragraphs for oversized sections."""
     if len(text) <= max_chars:
         return [text]
 

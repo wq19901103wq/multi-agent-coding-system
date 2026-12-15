@@ -11,7 +11,11 @@ import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import mac_system.core.root_agent as root_agent_module
+from mac_system.agents.claude_runtime import ClaudeCodeThread
+from mac_system.agents.codex_adapter import _codex_role_overrides
 from mac_system.agents.root_runtime import (
+    LeadCapabilities,
+    _DELEGATION_GUIDANCE,
     AgentEvent,
     AppServerProtocolError,
     CodexAppServerThread,
@@ -27,7 +31,9 @@ from mac_system.core.auto_recovery import build_disconnected_recovery_trigger
 from mac_system.core.notification_service import (
     deliver_card,
     pending_maintenance_audits,
+    pending_root_report_reconciliation,
     reconcile_maintenance_audit,
+    reconcile_retried_root_report,
     retry_notification,
 )
 from mac_system.core.project_service import ProjectService
@@ -38,7 +44,6 @@ from mac_system.core.root_agent import (
     RootAgentEngine,
     _ProgressState,
     _TurnTiming,
-    _codex_role_overrides,
     _external_progress_label,
     _external_tool_summary,
     _native_activity_card,
@@ -312,6 +317,36 @@ def test_restart_recovery_trigger_keeps_exact_human_reply_context():
     assert "回复对象：样本生成接口要切到哪里" in trigger
 
 
+def test_resume_recent_instructions_and_public_reports_keep_distinct_windows(root_context):
+    from sqlalchemy import inspect
+
+    session, engine = root_context
+    for n in range(1, 23):
+        origin = "human" if n <= 6 else "project_owner"
+        instructions = [{"text": f"request-{n:02}", "origin": origin}]
+        if n == 20:
+            instructions.append({"origin": "human_steer", "text": "暂停导出", "reply_to": {"request": "是否导出？"}})
+        session.add(ProjectHistoryRound(
+            id=f"history-{n}", sequence=n, project_id="proj-root", request_origin=origin,
+            user_instructions=instructions, report_content=f"public-{n:02}", report_ref=f"report:{n}",
+        ))
+    session.commit()
+    session.expunge_all()
+    recent = engine.service.recent_human_history_rounds("proj-root")
+    assert [row.id for row in recent] == ["history-20", "history-6", "history-5", "history-4", "history-3"]
+    assert all("report_content" in inspect(row).unloaded for row in recent)
+    words = root_agent_module.latest_project_human_context(engine.service, "proj-root")
+    assert [item["text"] for item in words] == ["暂停导出", "request-06", "request-05", "request-04", "request-03"]
+    assert words[0]["source_ref"] == "history-20:instruction:2"
+    assert words[0]["reply_to"]["request"] == "是否导出？"
+    project = session.get(Project, "proj-root")
+    for trigger in (engine._handoff_public_context(project, "继续"),
+                    build_disconnected_recovery_trigger(project, RootAgentSession(last_user_request="继续"), session)):
+        assert "public-17" not in trigger
+        assert [trigger.index(f"public-{n}") for n in range(18, 23)] == sorted(
+            trigger.index(f"public-{n}") for n in range(18, 23))
+
+
 def test_native_approval_resolution_matches_native_outcome():
     assert root_agent_module._native_approval_resolution(
         {"decision": "cancel"}
@@ -334,10 +369,15 @@ def test_native_approval_resolution_matches_native_outcome():
 
 
 @pytest.fixture
-def root_context(tmp_path):
+def root_context(tmp_path, request):
     with root_agent_module._ROOT_THREADS_GUARD:
         root_agent_module._ROOT_THREADS.clear()
-    db = create_engine("sqlite:///:memory:")
+    if getattr(request, "param", None) == "pooled":
+        db = create_engine(
+            f"sqlite:///{tmp_path / 'pool.db'}", pool_size=6, max_overflow=0, pool_timeout=0.2
+        )
+    else:
+        db = create_engine("sqlite:///:memory:")
     SQLModel.metadata.create_all(db)
     workspace = tmp_path / "project"
     workspace.mkdir()
@@ -365,6 +405,24 @@ def root_context(tmp_path):
         root_agent_module._ROOT_THREADS.clear()
 
 
+@pytest.mark.parametrize("provider,name,mcp", [
+    ("codex", "Codex", True), ("kimi_code", "Kimi", False),
+    ("claude_code", "Claude Code", True), ("dsh", "DeepSeek Harness", True),
+])
+def test_adapter_identity_for_progress_and_approval(root_context, provider, name, mcp):
+    _, engine = root_context
+    registry = engine.lead_runtime_registry
+    assert registry.supports_mcp(provider) is mcp
+    assert registry.display_name(provider) == name
+    assert registry.capabilities(provider).cumulative_usage is (provider == "codex")
+    engine.store.ensure("proj-root", provider=provider)
+    engine._turn_timings["proj-root"] = _TurnTiming(scheduled=1, run_started=1, provider=provider)
+    engine._update_progress("proj-root", label="接续")
+    state = engine._progress["proj-root"]
+    assert (state.root_provider_name, state.executor) == (name, f"{name} Root")
+    assert engine._approval_provider("proj-root", {}) == name
+
+
 def test_continuation_settings_apply_only_to_codex_lead(root_context):
     _session, engine = root_context
     engine.settings = Settings(
@@ -377,8 +435,8 @@ def test_continuation_settings_apply_only_to_codex_lead(root_context):
         tools=(),
     )
 
-    codex = engine._create_codex_lead_runtime(context)
-    kimi = engine._create_kimi_lead_runtime(context)
+    codex = engine.lead_runtime_registry.create("codex", context)
+    kimi = engine.lead_runtime_registry.create("kimi_code", context)
 
     assert codex.continuation_max_attempts == 2
     assert codex.continuation_wait_budget_seconds == 90
@@ -393,8 +451,9 @@ def test_claude_lead_uses_native_settings_and_host_bindings(root_context):
                                ANTHROPIC_AUTH_TOKEN="test-only-token",
                                ANTHROPIC_BASE_URL="https://provider.example")
     context = ProjectLeadRuntimeContext(cwd=Path("/project"), tools=())
-    runtime = engine._create_claude_lead_runtime(context)
+    runtime = engine.lead_runtime_registry.create("claude_code", context)
     assert runtime.provider_id == "claude_code"
+    assert runtime.append_system_prompt is None
     assert runtime.claude_bin == "/native/claude"
     assert runtime.active_model == "configured-model"
     assert runtime.cwd == context.cwd
@@ -637,7 +696,7 @@ async def test_human_request_enters_root_without_owner_preflight(
         async def close(self):
             return None
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     result = await engine.run(project.id, "当前工作目录是什么？")
 
@@ -800,6 +859,120 @@ async def test_shutdown_queues_gracefully_interrupted_root_for_recovery(root_con
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal_status", "explicit_stop", "already_terminal", "should_recover"),
+    [
+        ("interrupted", False, False, True),
+        ("completed", False, False, False),
+        ("interrupted", True, False, False),
+        ("completed", False, True, False),
+    ],
+)
+async def test_shutdown_recovery_before_terminal_projection_finishes(
+    root_context, monkeypatch, terminal_status, explicit_stop, already_terminal, should_recover
+):
+    _session, engine = root_context
+    project_id = "proj-root"
+    engine.store.set_native_thread(project_id, "thread-1")
+    native_started = asyncio.Event()
+    native_terminal = asyncio.Event()
+    projecting_terminal = asyncio.Event()
+    continue_shutdown = asyncio.Event()
+    stop_requested = asyncio.Event()
+
+    class RunningRoot:
+        active_turn_id = "turn-running"
+
+        async def interrupt(self, _turn_id=None):
+            assert not already_terminal
+            if explicit_stop and not stop_requested.is_set():
+                stop_requested.set()
+                await projecting_terminal.wait()
+                return True
+            self.active_turn_id = None
+            native_terminal.set()
+            await continue_shutdown.wait()
+            return True
+
+        async def clean_background_terminals(self):
+            return None
+
+        async def close(self):
+            return None
+
+    runtime = RunningRoot()
+
+    async def run_native_turn(*_args, **_kwargs):
+        engine.store.set_turn(
+            project_id, turn_id=runtime.active_turn_id, status="waiting_user"
+        )
+        with root_agent_module._ROOT_THREADS_GUARD:
+            root_agent_module._ROOT_THREADS[project_id] = root_agent_module._RootHandle(
+                runtime, asyncio.get_running_loop(), "codex", engine=engine
+            )
+        native_started.set()
+        await native_terminal.wait()
+        return runtime, TurnResult(
+            thread_id="thread-1",
+            turn_id="turn-running",
+            status=terminal_status,
+            final_message=None,
+            events=(),
+        )
+
+    async def block_terminal_projection(*_args, **_kwargs):
+        assert _kwargs["restart_queued"] is should_recover
+        projecting_terminal.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(engine, "_run_with_failover", run_native_turn)
+    monkeypatch.setattr(engine, "_publish_turn_status", block_terminal_projection)
+    run = asyncio.create_task(engine.run(project_id, "继续用户请求"))
+    with root_agent_module._ROOT_TURN_TASKS_GUARD:
+        root_agent_module._ROOT_TURN_TASKS.add(run)
+    stop = shutdown = None
+    try:
+        await asyncio.wait_for(native_started.wait(), 2)
+        if already_terminal:
+            runtime.active_turn_id = None
+        if explicit_stop:
+            stop = asyncio.create_task(engine.interrupt(project_id))
+            await asyncio.wait_for(stop_requested.wait(), 2)
+        shutdown = asyncio.create_task(root_agent_module.close_root_threads())
+        if already_terminal or explicit_stop:
+            # A manual interrupt can be the only provider call. Deliver its
+            # native terminal event while the stop acknowledgement is pending.
+            handle = root_agent_module._ROOT_THREADS[project_id]
+            async def wait_for_handoff():
+                while handle.shutdown_round_id is None:
+                    await asyncio.sleep(0)
+            await asyncio.wait_for(wait_for_handoff(), 2)
+            assert not shutdown.done()
+            runtime.active_turn_id = None
+            native_terminal.set()
+        await asyncio.wait_for(projecting_terminal.wait(), 2)
+        with Session(engine.bind) as restarted_session:
+            store = root_agent_module.RootSessionStore(restarted_session)
+            assert store.ensure(project_id).status == "idle"
+            assert bool(store.get_restart_recovery(project_id)) is should_recover
+        if stop is not None:
+            assert await asyncio.wait_for(stop, 2)
+        continue_shutdown.set()
+        await asyncio.wait_for(shutdown, 2)
+        assert run.cancelled()
+        with Session(engine.bind) as restarted_session:
+            store = root_agent_module.RootSessionStore(restarted_session)
+            assert bool(store.get_restart_recovery(project_id)) is should_recover
+    finally:
+        with root_agent_module._ROOT_TURN_TASKS_GUARD:
+            root_agent_module._ROOT_TURN_TASKS.discard(run)
+        tasks = [task for task in (run, stop, shutdown) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def test_turn_timing_profile_contains_only_elapsed_protocol_milestones():
     timing = _TurnTiming(scheduled=100.0, run_started=100.125)
     timing.thread_ready = 100.5
@@ -957,7 +1130,7 @@ async def test_oversized_resumed_thread_runs_original_messages_without_host_comp
         async def close(self):
             return None
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", Root)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", Root)
 
     await engine.run(project.id, "先查看，不要修改文件")
     await engine.run(project.id, "继续查看当前状态")
@@ -1083,7 +1256,7 @@ async def test_root_uses_native_codex_environment_and_multi_agent(
         async def close(self):
             return None
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     await engine.run("proj-root", "优化项目")
 
@@ -1099,7 +1272,10 @@ async def test_root_uses_native_codex_environment_and_multi_agent(
         "list_open_work_items",
         "settle_work_item",
         "propose_demand",
+        "list_agents",
+        "delegate_tasks",
     ]
+    assert [t.name for t in captured["tools"] if t.mcp_only] == ["list_agents", "delegate_tasks"]
     assert captured["developer_instructions"] is None
     assert captured["thread_config"] == {
         "model": "gpt-6.2-sol",
@@ -1112,55 +1288,13 @@ async def test_root_uses_native_codex_environment_and_multi_agent(
             "supports_websockets": False,
             "stream_max_retries": 10,
         },
-        "model_auto_compact_token_limit": 80_000,
-        "features.multi_agent_v2": {"enabled": True, "hide_spawn_agent_metadata": False},
+        "features.multi_agent_v2": {
+            "enabled": True,
+            "disable_native_tools": True,
+            "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE,
+        },
         "features.default_mode_request_user_input": True,
         "sandbox_workspace_write.network_access": True,
-        "agents.analyst": {
-            "description": (
-                "Use for a bounded, independent requirements or architecture "
-                "analysis when a separate view adds value. Return findings and "
-                "tradeoffs; do not implement the change."
-            )
-        },
-        "agents.reviewer": {
-            "description": (
-                "Use for independent verification of completed work against the "
-                "user's request and observable test evidence. Report actionable "
-                "findings; do not reimplement the change."
-            )
-        },
-        "agents.delivery_acceptance": {
-            "description": (
-                "On-demand delivery acceptance for a user-facing change ready for "
-                "focused verification or deployed with acceptance still pending. "
-                "When independent execution adds value, call spawn_agent with "
-                "agent_type=delivery_acceptance and fork_turns=none. Hand off the "
-                "delivery scope and expected behavior, exact target and entry "
-                "points, authorized checks, and any deployment operation ID and "
-                "evidence paths. Ask for scenario results, evidence references, "
-                "and blockers. Keep detailed logs in the child."
-            ),
-            "config_file": (
-                "/Users/yihanwang/multi-agent-coding-system/"
-                "agent_roles/delivery_acceptance.toml"
-            ),
-            "nickname_candidates": ["Delivery Acceptance Agent"],
-        },
-        "agents.git": {
-            "description": (
-                "On-demand Git delivery for actions already authorized by the "
-                "user. Call spawn_agent with agent_type=git and fork_turns=none. "
-                "Hand off only the worktree, approved paths or exact commit, "
-                "allowed actions, destination refs, and verification summary. "
-                "Keep diffs and command logs in the child; request only the "
-                "commit, publication or merge evidence, and actionable blockers."
-            ),
-            "config_file": (
-                "/Users/yihanwang/multi-agent-coding-system/agent_roles/git.toml"
-            ),
-            "nickname_candidates": ["Git Agent"],
-        },
     }
     root = session.exec(select(RootAgentSession)).one()
     assert root.native_thread_id == "root-thread"
@@ -1193,6 +1327,10 @@ async def test_root_uses_persisted_project_lead_provider_through_registry(root_c
 
         async def run_turn(self, text, *, output_schema=None):
             turns.append(text)
+            state = engine._progress["proj-root"]
+            assert (state.root_provider_name, state.executor, state.root_model) == (
+                "Pi", "Pi Root", "alternative-model",
+            )
             return TurnResult(
                 thread_id=self.thread_id,
                 turn_id="alternative-turn",
@@ -1210,9 +1348,8 @@ async def test_root_uses_persisted_project_lead_provider_through_registry(root_c
         async def close(self):
             return None
 
-    engine.lead_runtime_registry = ProjectLeadRuntimeRegistry(
-        {"pi": AlternativeLead}
-    )
+    engine.lead_runtime_registry = ProjectLeadRuntimeRegistry()
+    engine.lead_runtime_registry.register("pi", AlternativeLead, display_name="Pi")
     engine.store.ensure("proj-root", provider="pi")
 
     await engine.run("proj-root", "由替代 Project Lead 执行")
@@ -1257,7 +1394,7 @@ async def test_project_messages_resume_the_same_native_root_thread(
         async def close(self):
             return None
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     await engine.run("proj-root", "第一轮")
     await engine.run("proj-root", "第二轮")
@@ -1304,7 +1441,7 @@ async def test_provider_contract_change_never_replaces_persistent_root_thread(
         async def close(self):
             return None
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     root = await engine._root_thread(project)
 
@@ -1346,7 +1483,7 @@ async def test_every_turn_seeds_a_big_step_from_the_user_request(
         async def close(self):
             return None
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     await engine.run(
         "proj-root",
@@ -1358,11 +1495,10 @@ async def test_every_turn_seeds_a_big_step_from_the_user_request(
 
 
 @pytest.mark.asyncio
-async def test_runtime_exception_reviews_failure_with_current_visible_request(
+async def test_runtime_exception_records_failure_with_current_visible_request(
     root_context, monkeypatch
 ):
-    _session, engine = root_context
-    published: list[dict[str, object]] = []
+    session, engine = root_context
 
     class FailingRoot(_FakeLeadBindings):
         def __init__(self, **kwargs):
@@ -1381,11 +1517,7 @@ async def test_runtime_exception_reviews_failure_with_current_visible_request(
         async def close(self):
             return None
 
-    async def publish_failure(_project_id, _exc, **kwargs):
-        published.append(kwargs)
-
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FailingRoot)
-    monkeypatch.setattr(engine, "_publish_failure_safely", publish_failure)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FailingRoot)
 
     with pytest.raises(RuntimeError, match="provider connection closed"):
         await engine.run(
@@ -1394,14 +1526,9 @@ async def test_runtime_exception_reviews_failure_with_current_visible_request(
             visible_request="继续完成项目",
         )
 
-    assert published == [
-        {
-            "native_turn_id": None,
-            "user_request": "继续完成项目",
-            "request_origin": "human",
-            "parent_decision_id": None,
-        }
-    ]
+    history = session.exec(select(ProjectHistoryRound)).one()
+    assert [instruction["text"] for instruction in history.user_instructions] == ["继续完成项目"]
+    assert history.report_status == "failed"
 
 
 @pytest.mark.asyncio
@@ -1431,17 +1558,17 @@ async def test_runtime_exception_persists_failure_without_report_delivery(
         async def close(self):
             return None
 
-    async def fail_delivery(*_args, **_kwargs):
-        raise RuntimeError("Feishu unavailable")
+    class UnavailableBridge:
+        async def _send_interactive(self, *_args, **_kwargs):
+            raise httpx.PoolTimeout("Feishu unavailable")
 
     if delivery_failure:
         project = session.get(Project, "proj-root")
         project.feishu_chat_id = "oc-chat"
         session.add(project)
         session.commit()
-        engine.feishu_bridge = object()
-        monkeypatch.setattr(root_agent_module, "deliver_card", fail_delivery)
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FailingRoot)
+        engine.feishu_bridge = UnavailableBridge()
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FailingRoot)
 
     with pytest.raises(RuntimeError, match="connection closed"):
         await engine.run(
@@ -1456,11 +1583,103 @@ async def test_runtime_exception_persists_failure_without_report_delivery(
     assert history.native_turn_id == "turn-transport-failed"
     assert history.report_status == "failed"
     assert history.completed_at is not None
-    assert history.report_ref.startswith("root-failure:")
+    assert history.report_ref.startswith("root-failure_")
     assert "connection closed" in history.report_content
     assert "sk-secret-value" not in history.report_content
     assert root.status == "idle"
     assert root.active_history_round_id is None
+    with Session(engine.bind) as restarted_session:
+        reports = restarted_session.exec(select(NotificationOutbox).where(
+            NotificationOutbox.intent_type == "report",
+        )).all()
+        if not delivery_failure:
+            assert reports == []
+            return
+        report, = reports
+        assert report.status == "failed"
+        assert report.dedupe_key == history.report_ref
+
+        class RecoveredBridge:
+            async def _send_interactive(self, recipient, card, **_kwargs):
+                assert recipient == "oc-chat"
+                assert "connection closed" in str(card)
+                return "om-recovered-failure"
+
+        assert await retry_notification(
+            ProjectService(restarted_session), RecoveredBridge(), report,
+        ) == "om-recovered-failure"
+
+
+@pytest.mark.asyncio
+async def test_sent_final_report_survives_restart_before_reconciliation(root_context, monkeypatch):
+    session, engine = root_context
+
+    class RecordingBridge:
+        async def _send_interactive(self, recipient, card, **_kwargs):
+            assert recipient == "oc-chat"
+            return "om-delivered-report"
+
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.add(project)
+    session.commit()
+    engine.store.set_native_thread(project.id, "thread-report")
+    engine.store.begin_turn(project.id, user_request="交付这个结果")
+    engine.store.set_turn(project.id, turn_id="turn-report", status="running")
+    engine.feishu_bridge = RecordingBridge()
+    result = TurnResult(
+        thread_id="thread-report",
+        turn_id="turn-report",
+        status="completed",
+        final_message="已经完成",
+        events=(),
+    )
+    notice, = engine._stage_turn_report(
+        project,
+        result,
+        user_request="交付这个结果",
+        request_origin="human",
+        parent_decision_id=None,
+    )
+    engine.store.finish_active_history_round(
+        project.id, status="delivery_pending", native_turn_id=result.turn_id, commit=False
+    )
+    engine.store.set_turn(project.id, turn_id=None, status="idle")
+    assert await retry_notification(engine.service, engine.feishu_bridge, notice)
+    history_id = session.exec(select(ProjectHistoryRound)).one().id
+    assert session.exec(select(ProjectOwnerReview)).all() == []
+    engine.store.begin_turn(project.id, user_request="新一轮")
+    active_history_id = engine.store.ensure(project.id).active_history_round_id
+
+    with Session(engine.bind) as restarted_session:
+        service = ProjectService(restarted_session)
+        sent_report, = pending_root_report_reconciliation(service)
+        delivered_id = sent_report.provider_message_id
+        record_report = service.record_project_history_report
+
+        def fail_before_review(*args, **kwargs):
+            record_report(*args, **kwargs)
+            restarted_session.flush()
+            raise RuntimeError("interrupted before review was saved")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "record_project_history_report", fail_before_review)
+            with pytest.raises(RuntimeError, match="interrupted before review"):
+                reconcile_retried_root_report(service, sent_report, message_id=delivered_id)
+        restarted_session.rollback()
+        assert restarted_session.get(ProjectHistoryRound, history_id).report_status == "delivery_pending"
+        sent_report, = pending_root_report_reconciliation(service)
+        review = reconcile_retried_root_report(service, sent_report, message_id=delivered_id)
+        assert review is not None
+        assert review.input_payload["history_round_id"] == history_id
+        assert review.input_payload["report_card"]["message_id"] == delivered_id
+        assert pending_root_report_reconciliation(service) == []
+        assert reconcile_retried_root_report(service, sent_report, message_id=delivered_id) is None
+        assert restarted_session.get(ProjectHistoryRound, history_id).report_content == "已经完成"
+        assert restarted_session.get(ProjectHistoryRound, active_history_id).report_status == "pending"
+        store = root_agent_module.RootSessionStore(restarted_session)
+        assert store.ensure(project.id).active_history_round_id == active_history_id
+        assert len(restarted_session.exec(select(ProjectOwnerReview)).all()) == 1
 
 
 @pytest.mark.asyncio
@@ -1504,7 +1723,7 @@ async def test_failed_native_turn_closes_history_even_without_feishu(
         async def close(self):
             return None
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FailedRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FailedRoot)
 
     result = await engine.run("proj-root", "继续完成当前主线")
 
@@ -1515,6 +1734,10 @@ async def test_failed_native_turn_closes_history_even_without_feishu(
     assert history.report_status == "failed"
     assert history.completed_at is not None
     assert "stream disconnected" in history.report_content
+    from mac_system.core.agent_history import render_agent_history
+    rendered = render_agent_history(session, "proj-root")
+    assert "Codex · 会话" in rendered and "执行失败" in rendered
+    assert "继续完成当前主线" in rendered and rendered.count("第 1 轮") == 1
     assert root.status == "idle"
     assert root.active_history_round_id is None
 
@@ -1631,7 +1854,7 @@ async def test_explicit_new_thread_replaces_history_without_changing_project(
         async def close(self):
             closed.append(self.thread_id)
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     await engine.run("proj-root", "第一轮")
     project_before = session.get(Project, "proj-root")
@@ -1647,7 +1870,7 @@ async def test_explicit_new_thread_replaces_history_without_changing_project(
     assert session.get(Project, "proj-root").workspace_path == workspace_before
     event = session.exec(
         select(EventLog).where(
-            EventLog.message == "Native Codex thread reset by explicit user command"
+            EventLog.message == "Native thread reset by explicit user command"
         )
     ).one()
     assert event.meta == {
@@ -1736,7 +1959,7 @@ async def test_set_lead_model_replaces_thread_and_applies_to_new_runtime(
         async def close(self):
             pass
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     await engine.run("proj-root", "第一轮")
     history_before = session.exec(select(ProjectHistoryRound)).all()
@@ -1786,7 +2009,7 @@ async def test_set_lead_model_rejects_unsupported_provider(root_context):
     session, engine = root_context
     engine.store.ensure("proj-root", provider="kimi_code")
 
-    with pytest.raises(RuntimeError, match="仅对 Codex、Claude Code 和 DSH 生效"):
+    with pytest.raises(RuntimeError, match="不支持 /model"):
         await engine.set_lead_model("proj-root", "gpt-6-astra")
 
     assert "lead_model" not in (session.get(Project, "proj-root").context or {})
@@ -1825,7 +2048,7 @@ async def test_set_lead_model_same_choice_keeps_current_thread(
         async def close(self):
             pass
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     await engine.run("proj-root", "第一轮")
 
@@ -2426,7 +2649,7 @@ async def test_native_collaboration_visible_in_feishu_progress_and_result(
     async def skip_owner(*args, **kwargs):
         pass
 
-    monkeypatch.setattr(engine, "_queue_delivered_report_review", skip_owner)
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", skip_owner)
     await engine._publish_final(
         project, TurnResult("root-thread", "root-turn", "completed", "最终核对结果。", ()),
     )
@@ -2649,22 +2872,30 @@ def test_progress_card_reports_elapsed_and_stale_wait_without_fake_activity():
         status="running",
     )
 
-    fresh = _progress_card_body(state, now_monotonic=125.0)
+    fresh = _progress_card_body(
+        state,
+        now_monotonic=125.0,
+        now_at=state.last_event_at + timedelta(seconds=10),
+    )
     assert "已用 25 秒" in fresh
-    assert "最近活动" in fresh
-    assert "10 秒前" in fresh
+    assert "卡片更新 01:02:13** · 最近执行活动 01:02:03（10 秒前）" in fresh
     assert "子 Agent：运行中 2，已完成 1" in fresh
     assert "**执行步骤**" in fresh
     assert "✅ 定位消息完成状态" in fresh
     assert "▶️ 补充回归测试" in fresh
     assert "**当前步骤详情**" in fresh
     assert "正在运行相关测试" in fresh
-    assert "等待模型或工具返回" not in fresh
+    assert "当前任务进度待确认" not in fresh
 
-    stale = _progress_card_body(state, now_monotonic=150.0)
+    stale = _progress_card_body(
+        state,
+        now_monotonic=150.0,
+        now_at=state.last_event_at + timedelta(seconds=35),
+    )
     assert "已用 50 秒" in stale
-    assert "35 秒前" in stale
-    assert "暂未收到新的 Codex 事件" in stale
+    assert "卡片更新 01:02:38** · 最近执行活动 01:02:03（35 秒前）" in stale
+    assert "暂未收到新的执行事件，当前任务进度待确认" in stale
+    assert "本轮仍在运行" not in stale
 
 
 def test_progress_card_excludes_time_waiting_for_user():
@@ -2983,10 +3214,11 @@ async def test_progress_projection_backs_off_after_transport_failure(root_contex
     assert state.next_delivery_attempt_monotonic > monotonic()
 
 
-def test_failed_root_turn_records_redacted_cause(root_context):
+@pytest.mark.asyncio
+async def test_failed_root_turn_records_redacted_cause(root_context):
     session, engine = root_context
 
-    engine._recover_failed_turn(
+    await engine._recover_failed_turn(
         "proj-root", RuntimeError("upstream reset; api_key=sk-secret-value")
     )
 
@@ -3355,10 +3587,10 @@ async def test_completed_report_is_published_before_owner_review(
     engine.feishu_bridge = RecordingBridge()
     reviewed = []
 
-    async def review(_project, **kwargs):
-        reviewed.append((len(engine.feishu_bridge.cards), kwargs))
+    async def review(_project, job):
+        reviewed.append((len(engine.feishu_bridge.cards), job.id))
 
-    monkeypatch.setattr(engine, "_queue_delivered_report_review", review)
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", review)
     await engine._publish_final(
         project,
         TurnResult(
@@ -3373,21 +3605,125 @@ async def test_completed_report_is_published_before_owner_review(
 
     assert len(engine.feishu_bridge.cards) == 1
     assert "汇报正文" in str(engine.feishu_bridge.cards[0][2])
-    assert reviewed == [(1, {
-        "turn_id": "turn-report-review",
+    job = session.exec(select(ProjectOwnerReview)).one()
+    assert reviewed == [(1, job.id)]
+    assert job.native_turn_id == "turn-report-review"
+    assert job.input_payload["user_request"] == "只汇报当前状态，不要继续执行"
+    assert job.input_payload["report_card"] == {
         "title": "[个人 Agent] 本轮结果",
         "content": "汇报正文",
-        "user_request": "只汇报当前状态，不要继续执行",
-        "report_card": {
-            "title": "[个人 Agent] 本轮结果",
-            "content": "汇报正文",
-            "page": 1,
-            "total": 1,
-            "color": "blue",
-            "projection_key": "root-result:turn-report-review:1",
-            "message_id": "om-1",
-        },
-    })]
+        "page": 1,
+        "total": 1,
+        "color": "blue",
+        "projection_key": "root-result:turn-report-review:1",
+        "message_id": "om-1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_image_report_delivers_all_pages_before_one_owner_review(root_context, monkeypatch):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    engine.settings.mac_public_base_url = "https://mac.example.test"
+    engine.settings.mac_file_link_secret = "test-only"
+    image = Path(project.workspace_path) / "plot.png"
+    image.touch()
+    pages = []
+    reviews = []
+
+    class Bridge:
+        async def _send_interactive(self, recipient, card, **kwargs):
+            assert recipient == "oc-chat"
+            assert "![" not in str(card) and str(image) not in str(card)
+            assert not reviews
+            pages.append(card["body"]["elements"][0]["content"])
+            return f"om-{len(pages)}"
+
+    async def schedule(_project, job):
+        reviews.append((len(pages), job.id))
+
+    engine.feishu_bridge = Bridge()
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", schedule)
+    result = TurnResult(
+        thread_id="thread-image", turn_id="turn-image", status="completed", events=(),
+        final_message=(
+            f"![图一]( {image})\n\n" + "结果" * 1395
+            + "\n\n![图二](https://example.com/compare.png)"
+        ),
+    )
+    await engine._publish_final(project, result, visible_request="详细结果")
+    job = session.exec(select(ProjectOwnerReview)).one()
+    assert reviews == [(3, job.id)]
+    assert pages[0].startswith("[图一](https://mac.example.test/files/proj-root/plot.png?sig=")
+    assert pages[2] == "[图二](https://example.com/compare.png)"
+    history = session.exec(select(ProjectHistoryRound)).one()
+    assert history.report_status == "completed"
+    assert history.report_content == job.input_payload["content"] == "\n\n".join(pages)
+    assert job.input_payload["report_card"]["message_id"] == "om-3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_last_page", [False, True])
+async def test_table_report_delivery_and_owner_review(root_context, monkeypatch, reject_last_page):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    sent, attempts, updates, reviews = [], [], [], []
+
+    class Bridge:
+        async def _send_interactive(self, recipient, card, **kwargs):
+            assert recipient == "oc-chat" and not reviews
+            element = card["body"]["elements"][0]
+            attempts.append(element["tag"])
+            if reject_last_page and len(attempts) == 2:
+                httpx.Response(
+                    400, json={"code": 230099}, request=httpx.Request("POST", "https://example.org")
+                ).raise_for_status()
+            sent.append(card)
+            return f"om-{len(sent)}"
+
+        async def update_card(self, message_id, card):
+            updates.append((message_id, card))
+
+    async def schedule(_project, job):
+        reviews.append((len(sent), job.id))
+
+    engine.feishu_bridge = Bridge()
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", schedule)
+    tables = [f"|列{i}|结果|\n|---|---|\n|a|{i}|" for i in range(7)]
+    link = "[图](https://example.org/plot.png)"
+    full = "\n\n".join([*tables, link])
+    result = TurnResult(
+        thread_id="thread-table", turn_id="turn-table", status="completed", events=(),
+        final_message=full.replace(link, "!" + link),
+    )
+    await engine._publish_final(project, result)
+    job = session.exec(select(ProjectOwnerReview)).one()
+    assert reviews == [(2, job.id)]
+    assert attempts == ["markdown", "markdown"] + (["div"] if reject_last_page else [])
+    assert sent[0]["body"]["elements"][0]["content"] == "\n\n".join(tables[:4])
+    last = sent[1]["body"]["elements"][0]
+    expected = "\n\n".join([*tables[4:], link])
+    if reject_last_page:
+        assert last == {"tag": "div", "text": {"tag": "plain_text", "content": expected}}
+    else:
+        assert last == {"tag": "markdown", "content": expected}
+    assert session.exec(select(ProjectHistoryRound)).one().report_content == full
+    assert job.input_payload["content"] == full
+    assert job.input_payload["report_card"]["message_id"] == "om-2"
+    notice = session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key == "root-result:turn-table:2"
+    )).one()
+    assert notice.payload["card"] == sent[1]
+    assert await retry_notification(engine.service, engine.feishu_bridge, notice) == "om-2"
+    assert len(sent) == 2
+    await engine._sync_report_owner_review_card(project, job)
+    assert len(updates) == 1 and updates[0][0] == "om-2"
+    assert updates[0][1]["body"]["elements"][0] == last
+    assert "Owner" in str(updates[0][1])
 
 
 @pytest.mark.asyncio
@@ -3698,7 +4034,7 @@ async def test_failed_terminal_status_stops_after_visible_failure_card(
     async def review(_project, **kwargs):
         reviewed.append((len(engine.feishu_bridge.cards), kwargs))
 
-    monkeypatch.setattr(engine, "_queue_delivered_report_review", review)
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", review)
     events = [
         AgentEvent(
             "error",
@@ -3770,9 +4106,9 @@ async def test_exception_failure_report_exposes_safe_error_and_stops(
     async def review(_project, **kwargs):
         reviewed.append(kwargs)
 
-    monkeypatch.setattr(engine, "_queue_delivered_report_review", review)
-    await engine._publish_failure(
-        project,
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", review)
+    await engine._recover_failed_turn(
+        project.id,
         RuntimeError("provider connection closed"),
         user_request="修复连接问题并继续完成任务",
     )
@@ -3810,9 +4146,9 @@ async def test_failure_report_skips_demand_proposal_when_disabled(
         reviewed.append(kwargs)
 
     reviewed = []
-    monkeypatch.setattr(engine, "_queue_delivered_report_review", review)
-    await engine._publish_failure(
-        project,
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", review)
+    await engine._recover_failed_turn(
+        project.id,
         RuntimeError("provider connection closed"),
         user_request="修复连接问题并继续完成任务",
     )
@@ -4520,9 +4856,28 @@ async def test_owner_followup_closes_linked_decision_on_a_new_latest_card(
     assert updated.card_message_id == "om-owner"
 
 
+def test_cited_delegation_context_never_skips_a_correction(root_context):
+    _, engine = root_context
+    service = engine.service
+    earlier = service.begin_project_history_round("proj-root", user_request="分别迁移甲、乙、丙。")
+    current = service.begin_project_history_round("proj-root", user_request="丙暂停。")
+    service.append_project_history_instruction(current.id, "继续。")
+    latest = root_agent_module._owner_human_context(current, None)[:1]
+    refs = (f"{current.id}:instruction:2", f"{current.id}:instruction:1",
+            f"{earlier.id}:instruction:1")
+    cited = root_agent_module._cited_delegation_context
+    assert cited(service, "proj-root", latest, refs) == "- 用户原话：丙暂停。\n- 用户原话：分别迁移甲、乙、丙。"
+    assert not cited(service, "proj-root", latest, refs[::2])
+    assert not cited(service, "proj-root", [], refs[1:])
+    assert not cited(service, "proj-root", [], ("foreign:instruction:1",))
+    long = service.begin_project_history_round("proj-root", user_request="资料" * 700 + "不要执行。")
+    assert not cited(service, "proj-root", [], (f"{long.id}:instruction:1", *refs))
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode,cite", [("proactive", False), ("proactive", True), ("native", True)])
 async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
-    root_context, monkeypatch
+    root_context, monkeypatch, mode, cite
 ):
     session, engine = root_context
 
@@ -4558,7 +4913,7 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
             "source": "report_review",
             "continue_execution": True,
             "human_context": [{
-                "text": "先完成现有功能并跑通验收，不要转去做别的优化。",
+                "text": "先完成现有功能并跑通桌面端和移动端验收，导出功能暂停。",
                 "origin": "human",
                 "time": "2026-08-21T08:00:00",
                 "source_ref": "human:finish-existing",
@@ -4581,12 +4936,26 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
         parent.id, status="applied", card_message_id="om-owner"
     )
 
+    engine._agent_config = {"codex_multi_agent_mode": mode}
+    refs = ()
+    if cite:
+        assignment = engine.service.begin_project_history_round(
+            project.id, user_request="桌面端和移动端各自验收，合写一份报告。"
+        )
+        limit = engine.service.begin_project_history_round(project.id, user_request="导出暂缓。")
+        engine.service.begin_project_history_round(
+            project.id, user_request="Owner 决定：查看桌面端进展", request_origin="project_owner"
+        )
+        refs = (f"{assignment.id}:instruction:1", f"{limit.id}:instruction:1")
+    decision = "改用可用的浏览器继续已交办的验收"
+
     async def needs_revision(_owner, _project, **_kwargs):
         return ProjectOwnerResult(
             outcome="decide",
-            decision="改用当前可用的真实浏览器继续验收",
+            decision=decision,
             rationale="实现已经完成，但原浏览器工具不可用。",
             impact="只改变验收工具，不扩大项目范围。",
+            authority_refs=refs,
             reversible=True,
             confidence="high",
             answers={},
@@ -4609,7 +4978,7 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
         project,
         turn_id="turn-owner-rework",
         title="本轮未完成",
-        content="实现完成，但真实浏览器工具不可用。",
+        content="实现完成，但桌面端原定的浏览器工具不可用。",
         user_request="Owner 决定：完成现有功能并跑通验收",
         request_origin="project_owner",
         parent_decision_id=parent.id,
@@ -4622,8 +4991,14 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
     assert session.exec(select(ProjectDecision)).all() == [updated]
     assert len(scheduled) == 1
     trigger = scheduled[0][0][4]
-    assert "当前决定：改用当前可用的真实浏览器继续验收" in trigger
-    assert "用户原话：" not in trigger
+    assert f"当前决定：{decision}" in trigger
+    if cite and mode == "proactive":
+        assert trigger.count("用户原话：") == 2
+        assert trigger.index("导出暂缓") < trigger.index("桌面端和移动端各自验收") < trigger.index(decision)
+        assert "已撤回和未交办的事项不得执行" in trigger
+        assert "查看桌面端进展" not in trigger
+    else:
+        assert "用户原话：" not in trigger
     assert "完成现有功能并跑通验收" not in trigger
     assert "先梳理当前可用的浏览器工具" not in trigger
     assert "真实浏览器验收通过" not in trigger
@@ -4633,9 +5008,7 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
         "human:finish-existing",
         "human:inspect-browser",
     ]
-    assert scheduled[0][1]["visible_request"] == (
-        "Owner 决定：改用当前可用的真实浏览器继续验收"
-    )
+    assert scheduled[0][1]["visible_request"] == f"Owner 决定：{decision}"
     assert scheduled[0][1]["request_origin"] == "project_owner"
     assert scheduled[0][1]["parent_decision_id"] == parent.id
     assert engine.feishu_bridge.cards == []
@@ -5179,6 +5552,15 @@ async def test_disabled_owner_skips_report_review_queue(root_context, monkeypatc
     session, engine = root_context
     project = session.get(Project, "proj-root")
     engine.service.set_project_owner_enabled(project.id, False)
+    project.feishu_chat_id = "oc-chat"
+    session.add(project)
+    session.commit()
+
+    class Bridge:
+        async def _send_interactive(self, *_args, **_kwargs):
+            return "om-owner-disabled"
+
+    engine.feishu_bridge = Bridge()
     scheduled = []
     monkeypatch.setattr(
         root_agent_module,
@@ -5186,12 +5568,10 @@ async def test_disabled_owner_skips_report_review_queue(root_context, monkeypatc
         lambda *args, **kwargs: scheduled.append((args, kwargs)),
     )
 
-    await engine._queue_delivered_report_review(
+    await engine._publish_final(
         project,
-        turn_id="turn-owner-disabled",
-        title="本轮结果",
-        content="任务已经完成。",
-        user_request="完成任务",
+        TurnResult("thread-1", "turn-owner-disabled", "completed", "任务已经完成。", ()),
+        visible_request="完成任务",
     )
 
     assert session.exec(select(ProjectOwnerReview)).all() == []
@@ -5293,7 +5673,7 @@ async def test_failed_turn_releases_transport_and_resumes_same_thread(
         async def close(self):
             calls.append(("close", self.thread_id))
 
-    monkeypatch.setattr("mac_system.core.root_agent.CodexAppServerThread", FakeRoot)
+    monkeypatch.setattr("mac_system.agents.codex_adapter.CodexAppServerThread", FakeRoot)
 
     with pytest.raises(RuntimeError, match="provider transport failed"):
         await engine.run("proj-root", "第一轮")
@@ -5513,18 +5893,89 @@ async def test_project_owner_answers_native_question_and_publishes_decision_card
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("approval_kind", "extra_params", "expected_response", "expected_choice"),
+    [
+        ("commandExecution", {"availableDecisions": ["acceptForSession", "accept"]},
+         {"decision": "accept"}, "允许本次"),
+        ("commandExecution", {"availableDecisions": ["decline", "acceptForSession"]},
+         {"decision": "decline"}, "拒绝并继续"),
+        ("fileChange", {}, {"decision": "accept"}, "允许本次"),
+        ("permissions", {"permissions": {"network": {"enabled": True}}},
+         {"permissions": {"network": {"enabled": True}}, "scope": "turn"}, "允许本轮"),
+    ],
+)
+async def test_automatic_native_approval_persists_answer_and_receipt(
+    root_context, monkeypatch, approval_kind, extra_params, expected_response,
+    expected_choice,
+):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.approval_config = {"mode": "auto", "authority_ref": "human-instruction"}
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    engine.store.set_turn(project.id, turn_id="turn-1", status="running")
+
+    deliveries = []
+
+    class UnavailableBridge:
+        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
+            deliveries.append((recipient, card))
+            decision = session.exec(select(ProjectDecision)).one()
+            assert decision.status == "applied"
+            assert decision.answer_payload == expected_response
+            raise httpx.ConnectError("Feishu unavailable")
+
+    async def unexpected_owner(*args):
+        pytest.fail("The approval policy should answer before Owner review")
+
+    engine.feishu_bridge = UnavailableBridge()
+    monkeypatch.setattr(engine, "_project_owner_decide", unexpected_owner)
+    method = f"item/{approval_kind}/requestApproval"
+    params = {
+        "turnId": "turn-1", "itemId": "test-approval", "command": "git status",
+        **extra_params,
+    }
+    for _ in range(2):
+        response = await asyncio.wait_for(
+            engine._request_native_approval(project.id, method, params), timeout=1,
+        )
+        assert response == expected_response
+
+    assert len(deliveries) == 1
+    rendered = str(deliveries[0][1])
+    assert expected_choice in rendered
+    assert "已按项目设置自动处理" in rendered
+    assert "提交答案" not in rendered
+    interaction = session.exec(select(QuestionInteraction)).one()
+    assert interaction.status == "answered"
+    assert interaction.resolution_source == "approval_policy"
+    assert not interaction.escalated_to_user
+    answer = session.exec(select(QuestionAnswer)).one()
+    assert answer.answer_source == "approval_policy"
+    assert answer.source_refs == ["human-instruction"]
+    assert session.exec(select(NotificationOutbox)).one().status == "failed"
+    assert session.get(Project, project.id).execution_status == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("approval_kind", "expected_choice", "expected_decision"),
     [
         ("commandExecution", "允许本次", "accept"),
         ("commandExecution", "拒绝并继续", "decline"),
         ("fileChange", "允许本次", "accept"),
         ("permissions", "本会话允许", None),
+        ("mcp", "允许本次", "accept"),
+        ("mcp", "拒绝本次", "decline"),
+        ("mcp", "取消本次请求", "cancel"),
     ],
 )
 async def test_project_owner_can_resolve_native_approvals(
     root_context, monkeypatch, approval_kind, expected_choice, expected_decision,
 ):
     session, engine = root_context
+    engine.store.set_native_thread("proj-root", "thread-1")
+    engine.store.set_turn("proj-root", turn_id="turn-1", status="running")
 
     class RecordingBridge:
         def __init__(self):
@@ -5572,6 +6023,19 @@ async def test_project_owner_can_resolve_native_approvals(
     elif approval_kind == "permissions":
         params["permissions"] = requested
         expected_response = {"permissions": requested, "scope": "session"}
+    elif approval_kind == "mcp":
+        params = {
+            "threadId": "thread-1", "turnId": "turn-1", "serverName": "browser",
+            "mode": "form", "message": "Allow browser to open a page?",
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "new_page",
+                      "tool_params": {"url": "https://example.com"}},
+        }
+        expected_response = {
+            "action": expected_decision,
+            "content": {} if expected_decision == "accept" else None,
+            "_meta": None,
+        }
     else:
         params["additionalPermissions"] = requested
         params["networkApprovalContext"] = {"host": "packages.example.test", "protocol": "https"}
@@ -5582,6 +6046,10 @@ async def test_project_owner_can_resolve_native_approvals(
         if approval_kind == "fileChange":
             assert "新增：/private/tmp/dh-source-manifest.patch" in reason
             assert "PRIVATE_SOURCE_CONTENT" not in str(questions)
+        elif approval_kind == "mcp":
+            assert "https://example.com" in reason
+            assert "new_page" in reason
+            assert questions[0]["question"] == params["message"]
         else:
             assert "/workspace/.git" in reason
             assert '"network": {"enabled": true}' in reason
@@ -5608,7 +6076,8 @@ async def test_project_owner_can_resolve_native_approvals(
     request_task = asyncio.create_task(
         engine._request_native_approval(
             project.id,
-            f"item/{approval_kind}/requestApproval",
+            "mcpServer/elicitation/request" if approval_kind == "mcp"
+            else f"item/{approval_kind}/requestApproval",
             params,
         )
     )
@@ -5616,6 +6085,7 @@ async def test_project_owner_can_resolve_native_approvals(
     session.expire_all()
     assert session.get(Project, project.id).execution_status == "owner_reviewing"
     assert session.exec(select(RootAgentSession)).one().status == "owner_reviewing"
+    assert session.exec(select(RootAgentSession)).one().active_turn_id == "turn-1"
     reviewing = session.exec(select(QuestionInteraction)).one()
     assert reviewing.requested_to == "project_owner"
     assert reviewing.escalated_to_user is False
@@ -5626,6 +6096,8 @@ async def test_project_owner_can_resolve_native_approvals(
     response = await asyncio.wait_for(request_task, timeout=1)
 
     assert response == expected_response
+    # A native child approval must leave the caller's MCP binding intact.
+    assert session.exec(select(RootAgentSession)).one().active_turn_id == "turn-1"
     decision = session.exec(select(ProjectDecision)).one()
     assert decision.answer_payload == response
     assert decision.status == "applied"
@@ -6468,7 +6940,7 @@ def test_codex_lead_exposes_configured_roles_in_native_spawn_tool(root_context, 
     _, engine = root_context
     context = ProjectLeadRuntimeContext(cwd=tmp_path, tools=())
     engine._agent_config = {"codex_agent_roles": {"git": {"description": "Git delivery"}}}
-    runtime = engine._create_codex_lead_runtime(context)
+    runtime = engine.lead_runtime_registry.create("codex", context)
 
     assert runtime.thread_config["features.multi_agent_v2"] == {
         "enabled": True,
@@ -6477,9 +6949,223 @@ def test_codex_lead_exposes_configured_roles_in_native_spawn_tool(root_context, 
     assert runtime.thread_config["agents.git"]["description"] == "Git delivery"
 
     engine._agent_config = {"codex_agent_roles": {"git": {"enabled": False}}}
-    runtime = engine._create_codex_lead_runtime(context)
+    runtime = engine.lead_runtime_registry.create("codex", context)
     assert runtime.thread_config["features.multi_agent_v2"] is True
     assert "agents.git" not in runtime.thread_config
+
+
+@pytest.mark.asyncio
+async def test_multi_mode_resumes_same_thread_only_on_effective_change(root_context, monkeypatch):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    original = dict(project.context)
+    engine._agent_config = {"codex_multi_agent_mode": "proactive"}
+    engine.store.set_native_thread(project.id, "persisted")
+    resumed, closed = [], []
+
+    async def resume(runtime, thread_id):
+        resumed.append(thread_id)
+        runtime.thread_id = thread_id
+        return thread_id
+
+    async def close(runtime):
+        closed.append(runtime)
+
+    codex = CodexAppServerThread
+    monkeypatch.setattr(codex, "resume_thread", resume)
+    monkeypatch.setattr(codex, "close", close)
+    first = await engine._root_thread(project)
+    assert (first.thread_config["features.multi_agent_v2"]["multi_agent_mode_hint_text"]
+            == _DELEGATION_GUIDANCE)
+    assert first.thread_config["features.multi_agent_v2"]["disable_native_tools"] is True
+    assert "model_auto_compact_token_limit" not in first.thread_config
+    assert "model_auto_compact_token_limit_scope" not in first.thread_config
+    legacy = {"list_external_agents", "run_external_agent", "run_external_agents"}
+    for name in legacy:
+        with pytest.raises(ValueError, match="MAC MCP"):
+            first.tools[name].handler({}, None)
+    assert await engine.multi_agent_mode(project.id, "native") == ("native", False)
+    assert not closed
+    native = await engine._root_thread(project)
+    assert native.thread_config["features.multi_agent_v2"] is True
+    assert native.thread_config["model_auto_compact_token_limit"] == 80_000
+    assert "model_auto_compact_token_limit_scope" not in native.thread_config
+    monkeypatch.setattr(engine, "_list_external_agents", lambda *_: "available")
+    assert native.tools["list_external_agents"].handler({}, None) == "available"
+    assert await engine.multi_agent_mode(project.id, "native") == ("native", False)
+    assert await engine._root_thread(project) is native
+    assert await engine.multi_agent_mode(project.id, "proactive") == ("proactive", False)
+    restored = await engine._root_thread(project)
+    assert {"list_agents", "delegate_tasks"} <= first.tools.keys() == restored.tools.keys()
+    assert native.tools.keys() == first.tools.keys() - {"list_agents", "delegate_tasks"}
+    assert restored.thread_config == first.thread_config
+    for name in legacy:
+        with pytest.raises(ValueError, match="MAC MCP"):
+            restored.tools[name].handler({}, None)
+    assert await engine.multi_agent_mode(project.id, "default") == ("proactive", True)
+    assert await engine._root_thread(project) is restored
+    assert closed == [first, native]
+    assert resumed == ["persisted"] * 3
+    assert engine.store.ensure(project.id).native_thread_id == "persisted"
+    assert project.context == original
+
+
+@pytest.mark.asyncio
+async def test_claude_multi_mode_switch_and_native_resume(root_context, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    engine._agent_config = {"codex_multi_agent_mode": "proactive"}
+    options = []
+
+    def client(config):
+        options.append(config)
+        return AsyncMock(_transport=None)
+
+    monkeypatch.setattr("mac_system.agents.claude_runtime.ClaudeSDKClient", client)
+    monkeypatch.setattr(ClaudeCodeThread, "_read_messages", AsyncMock())
+    await engine.multi_agent_mode(project.id, "native")
+    await engine.set_lead_provider(project.id, "claude_code")
+    engine.store.set_native_thread(project.id, "claude-thread")
+    preset = {"type": "preset", "preset": "claude_code"}
+    await engine._root_thread(project)
+    assert options[-1].system_prompt == preset
+    assert await engine.multi_agent_mode(project.id, "default") == ("proactive", True)
+    active = await engine._root_thread(project)
+    assert {"list_agents", "delegate_tasks"} <= active.tools.keys()
+    hint = options[-1].system_prompt["append"]
+    assert hint == _DELEGATION_GUIDANCE
+    assert "native Agent tool" not in hint and "run_in_background" not in hint
+    assert options[-1].disallowed_tools == ["Agent", "Task"]
+    legacy = {"list_external_agents", "run_external_agent", "run_external_agents"}
+    assert not legacy & active.tools.keys()
+    assert options[-1].system_prompt == {**preset, "append": hint}
+    assert await engine.multi_agent_mode(project.id, "proactive") == ("proactive", False)
+    assert await engine._root_thread(project) is active
+    await engine.multi_agent_mode(project.id, "native")
+    native = await engine._root_thread(project)
+    assert not {"list_agents", "delegate_tasks"} & native.tools.keys()
+    assert legacy <= native.tools.keys()
+    assert not options[0].disallowed_tools and not options[-1].disallowed_tools
+    assert options[-1].system_prompt == preset
+    assert [o.resume for o in options] == ["claude-thread"] * 3
+    assert engine.store.ensure(project.id).native_thread_id == "claude-thread"
+    await engine.set_lead_provider(project.id, "codex")
+    assert await engine.multi_agent_mode(project.id) == ("native", False)
+
+
+@pytest.mark.asyncio
+async def test_multi_mode_busy_can_query_but_cannot_interrupt(root_context):
+    _, engine = root_context
+    engine._agent_config = {}
+    async with root_agent_module.get_default_lock_manager().try_acquire("proj-root") as held:
+        assert held
+        with pytest.raises(RuntimeError, match="设置未更改"):
+            await engine.multi_agent_mode("proj-root", "proactive")
+    engine.store.set_turn("proj-root", turn_id="live", status="running")
+    assert await engine.multi_agent_mode("proj-root") == ("native", True)
+    with pytest.raises(RuntimeError, match="设置未更改"):
+        await engine.multi_agent_mode("proj-root", "proactive")
+    assert engine.store.ensure("proj-root").active_turn_id == "live"
+    assert await engine.multi_agent_mode("proj-root") == ("native", True)
+
+
+@pytest.mark.asyncio
+async def test_multi_mode_failed_rebind_keeps_thread(root_context, monkeypatch):
+    session, engine = root_context
+    engine._agent_config = {}
+    project = session.get(Project, "proj-root")
+    engine.store.set_native_thread(project.id, "existing")
+
+    async def resume(runtime, thread_id):
+        if runtime.thread_config["features.multi_agent_v2"] is not True:
+            raise OSError("already has an active writer")
+        runtime.thread_id = thread_id
+        return thread_id
+
+    async def unexpected_create(*args, **kwargs):
+        pytest.fail("Mode switches cannot replace the native session")
+
+    monkeypatch.setattr(CodexAppServerThread, "resume_thread", resume)
+    monkeypatch.setattr(CodexAppServerThread, "create_thread", unexpected_create)
+    await engine._root_thread(project)
+    await engine.multi_agent_mode(project.id, "proactive")
+    with pytest.raises(OSError, match="active writer"):
+        await engine._root_thread(project)
+    assert engine.store.ensure(project.id).native_thread_id == "existing"
+
+
+def test_multi_agent_skill_is_complete_and_versioned(tmp_path):
+    from mac_system.runtime_version import source_version
+
+    package = Path(root_agent_module.__file__).resolve().parents[1]
+    relative = Path("agents/skills/multi-agent/SKILL.md")
+    skill = (package / relative).read_text(encoding="utf-8")
+    assert skill.startswith("---\nname: multi-agent\n")
+    assert "list_agents" in skill and "delegate_tasks" in skill
+    assert "read_only" in skill and "workspace_write" in skill and "write_paths" in skill
+    assert "simple lookups" in skill and "rephrasing" in skill and "independent judgment" in skill
+    assert "net time saved" in skill and "handoff" in skill and "timeout_seconds" in skill
+    assert "finish and verify" in skill and "requires" in skill
+    assert "Group ready results with task_names" in skill
+    for rule in (
+        "At start, on resume and as blockers clear, scan all remaining work the user assigned",
+        "Exclude examples and withdrawn work.",
+        "Reuse ongoing work and results.",
+        "Batch ready, uncovered whole deliverables first if independently verifiable despite shared setup/report.",
+        "Split one only on request, for independent review or if no other whole deliverable qualifies.",
+        "Run in parallel. Owners do routine steps and verify results.",
+        "Reuse valid evidence.",
+        "Reuse list_agents across a batch",
+        "No preflight chat.",
+    ):
+        assert rule in skill and rule in root_agent_module._DELEGATION_VALUE
+    assert _DELEGATION_GUIDANCE == f"Full multi-agent skill (mac_system/{relative})\n{skill}"
+
+    (tmp_path / "__init__.py").touch()
+    copy = tmp_path / relative
+    copy.parent.mkdir(parents=True)
+    copy.write_text(skill, encoding="utf-8")
+    version = source_version(tmp_path)
+    copy.write_text(skill + "changed\n", encoding="utf-8")
+    assert source_version(tmp_path) != version
+
+
+@pytest.mark.parametrize("expose_roles", [True, False])
+def test_codex_delegation_mode_round_trip(root_context, tmp_path, expose_roles):
+    _, engine = root_context
+    context = ProjectLeadRuntimeContext(cwd=tmp_path, tools=())
+    engine._agent_config = (
+        {"codex_agent_roles": {"reviewer": {"description": "Review"}}}
+        if expose_roles else {}
+    )
+    baseline = engine.lead_runtime_registry.create("codex", context).thread_config
+    engine._agent_config["codex_multi_agent_mode"] = "proactive"
+    runtime = engine.lead_runtime_registry.create("codex", context)
+    active = runtime.thread_config["features.multi_agent_v2"]
+    hint = _DELEGATION_GUIDANCE
+    assert "all remaining work the user assigned" in hint
+    assert "limits, ordering and pauses" in hint
+    assert "only through MAC MCP" in hint and "without substituting" in hint
+    assert len(hint) <= 1300  # Reserve room for Codex's host guidance.
+    expected = {
+        "enabled": True,
+        "disable_native_tools": True,
+        "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE,
+    }
+    assert active == expected
+    assert runtime.developer_instructions is None
+    assert baseline["model_auto_compact_token_limit"] == 80_000
+    assert "model_auto_compact_token_limit_scope" not in baseline
+    assert runtime.thread_config == {
+        **{k: v for k, v in baseline.items()
+           if not k.startswith("agents.") and k != "model_auto_compact_token_limit"},
+        "features.multi_agent_v2": expected,
+    }
+    for mode in ("native", "unknown", None, True):
+        engine._agent_config["codex_multi_agent_mode"] = mode
+        assert engine.lead_runtime_registry.create("codex", context).thread_config == baseline
 
 
 def test_persisted_root_profile_changes_when_dynamic_tool_contract_changes():
@@ -6859,7 +7545,7 @@ def test_dsh_lead_uses_native_settings_and_host_bindings(root_context):
     engine.settings = Settings(_env_file=None, DSH_BIN="/native/dsh", DSH_HOME="/native/home",
                                DEEPSEEK_API_KEY="test-only-token", DEEPSEEK_BASE_URL="https://provider.example")
     context = ProjectLeadRuntimeContext(cwd=Path("/project"), tools=())
-    runtime = engine._create_dsh_lead_runtime(context)
+    runtime = engine.lead_runtime_registry.create("dsh", context)
     assert runtime.provider_id == "dsh"
     assert runtime.dsh_bin == "/native/dsh"
     assert runtime.dsh_home == Path("/native/home")
@@ -6872,10 +7558,10 @@ def test_dsh_lead_uses_native_settings_and_host_bindings(root_context):
 def test_codex_root_receives_browser_config_only_for_enabled_workspace(root_context, tmp_path):
     _, engine = root_context
     engine.settings.codex_chrome_workspaces = [tmp_path]
-    enabled = engine._create_codex_lead_runtime(
+    enabled = engine.lead_runtime_registry.create("codex",
         ProjectLeadRuntimeContext(cwd=tmp_path, tools=())
     )
-    disabled = engine._create_codex_lead_runtime(
+    disabled = engine.lead_runtime_registry.create("codex",
         ProjectLeadRuntimeContext(cwd=tmp_path / "other", tools=())
     )
     assert enabled.thread_config["mcp_servers.mac_chrome"]["args"][2] == "--autoConnect"
@@ -6921,7 +7607,7 @@ async def test_active_writer_resume_rotates_to_fresh_thread(root_context, monkey
             return None
 
     monkeypatch.setattr(
-        "mac_system.core.root_agent.CodexAppServerThread", WriterLockedRoot
+        "mac_system.agents.codex_adapter.CodexAppServerThread", WriterLockedRoot
     )
 
     result = await engine.run("proj-root", "继续量子计算任务")
@@ -6978,7 +7664,7 @@ async def test_active_writer_resume_not_rotated_when_expected_thread(
             return None
 
     monkeypatch.setattr(
-        "mac_system.core.root_agent.CodexAppServerThread", WriterLockedRoot
+        "mac_system.agents.codex_adapter.CodexAppServerThread", WriterLockedRoot
     )
 
     with pytest.raises(AppServerProtocolError, match="active writer"):
@@ -7023,3 +7709,1807 @@ def test_recovery_trigger_includes_history_summary(root_context):
     assert "自动恢复" in trigger
     assert "第一轮指令" in trigger
     assert "第一轮完成的内容" in trigger
+
+
+def test_mcp_approval_rejects_data_forms_and_persistent_choices():
+    params = {
+        'serverName': 'any-mcp', 'mode': 'form', 'message': 'Allow tool?',
+        'requestedSchema': {'type': 'object', 'properties': {}},
+        '_meta': {'codex_approval_kind': 'mcp_tool_call', 'tool_name': 'write',
+                  'tool_params': {'api_key': 'secret-value', 'target': '/project/file'}},
+    }
+    questions, respond = _native_approval_spec('mcpServer/elicitation/request', params)
+    assert 'secret-value' not in str(questions)
+    assert '/project/file' in questions[0]['reason']
+    with pytest.raises(ValueError):
+        respond({'approval_decision': '本会话允许'})
+    for change in (
+        {'mode': 'url'},
+        {'_meta': {}},
+        {'requestedSchema': {'type': 'object', 'properties': {'password': {'type': 'string'}}}},
+    ):
+        with pytest.raises(RuntimeError, match='Unsupported MCP elicitation'):
+            _native_approval_spec('mcpServer/elicitation/request', {**params, **change})
+    for action in ('decline', 'cancel'):
+        note, state = root_agent_module._native_approval_resolution({'action': action})
+        assert state == 'running'
+        assert '已允许' not in note
+        assert '当前轮次已停止' not in note
+
+
+@pytest.mark.asyncio
+async def test_mcp_approval_dispatch_and_distinct_human_requests(root_context):
+    session, engine = root_context
+    params = {
+        'threadId': 'thread-1', 'turnId': 'turn-1', 'serverName': 'browser',
+        'mode': 'form', 'message': 'Allow tool?',
+        'requestedSchema': {'type': 'object', 'properties': {}},
+        '_meta': {'codex_approval_kind': 'mcp_tool_call', 'tool_name': 'new_page'},
+    }
+    identities = []
+    for label, action in [('允许本次', 'accept'), ('拒绝本次', 'decline')]:
+        task = asyncio.create_task(engine._on_server_request(
+            'proj-root', 'mcpServer/elicitation/request', params,
+        ))
+        await asyncio.sleep(0)
+        interaction = session.exec(select(QuestionInteraction).where(
+            QuestionInteraction.status == 'pending',
+        )).one()
+        identities.append(interaction.request_item_id)
+        question = engine.service.get_questions_for_interaction(interaction.id)[0]
+        await engine.service.submit_question_answer(question.id, label, label, False, 'user')
+        await engine.service.resolve_question_interaction(interaction.id)
+        assert resolve_root_user_input(engine.service, interaction.id)
+        assert await asyncio.wait_for(task, 1) == {
+            'action': action, 'content': {} if action == 'accept' else None, '_meta': None,
+        }
+    assert identities[0] != identities[1]
+
+
+def _dispatch_fixture(root_context, lead, run):
+    from mac_system.agents.runtime import RuntimeRouter
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    engine.store.ensure(project.id, provider=lead)
+    engine.store.set_native_thread(project.id, "thread")
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    engine._agent_config = {"codex_multi_agent_mode": "proactive",
+                            "runtimes": {"disabled": {"enabled": False}}}
+
+    class Worker:
+        delegation_tools = ()
+
+        def __init__(self, name, *access):
+            self.name = name
+            self.delegation_access = frozenset(access)
+
+        async def execute(self, agent_type, **kwargs):
+            value = await run(self.name, **kwargs)
+            return AgentRuntimeResult(True, None, [], "", None, raw_result=value)
+
+    providers = {key: Worker(key, "read_only", "workspace_write")
+                 for key in ("codex", "claude_code", "new_worker", "disabled")}
+    providers.update(dsh=Worker("dsh", "read_only"), legacy=Worker("legacy"))
+    engine.runtime = RuntimeRouter(providers, {}, default_provider=lead)
+    roster, dispatch = engine._delegation_tools(project)
+
+    def send(call_id, *tasks, **options):
+        if tasks:
+            options["tasks"] = list(tasks)
+        return dispatch.handler(options, ToolContext("thread", "turn", call_id, dispatch.name))
+
+    return Path(project.workspace_path), roster.handler, send
+
+
+def _job(name, worker, *paths):
+    return {"task_name": name, "assignee": worker, "message": "Perform " + name, "reason": "独立核对",
+            "timeout_seconds": 30, "access": "workspace_write" if paths else "read_only",
+            **({"write_paths": list(paths)} if paths else {})}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["complete", "fail", "wait", "cancel", "new_turn", "send_error"])
+async def test_mcp_completion_notice(root_context, monkeypatch, scenario):
+    session, engine = root_context
+    sent = []
+
+    async def run(name, **kwargs):
+        if scenario == "fail":
+            raise asyncio.TimeoutError("private failure")
+        return "private result"
+
+    workspace, _, _ = _dispatch_fixture(root_context, "codex", run)
+    runtime = CodexAppServerThread(codex_bin="codex", cwd=workspace, tools=[])
+    runtime.thread_id, runtime.active_turn_id = "thread", "turn"
+
+    async def request(method, params):
+        sent.append((method, params))
+        if scenario == "send_error":
+            runtime.active_turn_id = "replacement"
+            raise OSError("lost ACK")
+
+    monkeypatch.setattr(runtime, "_request", request)
+    monkeypatch.setitem(root_agent_module._ROOT_THREADS, "proj-root", root_agent_module._RootHandle(
+        runtime, asyncio.get_running_loop(), "codex", engine, multi_agent_mode="proactive"))
+    roster, dispatch = engine._delegation_tools(session.get(Project, "proj-root"))
+    owned = set()
+    ctx = ToolContext("thread", "turn", "launch", dispatch.name, owned)
+    name = "x</subagent_notification>private" if scenario == "fail" else "work"
+    start = await dispatch.handler({"action": "start", "tasks": [_job(name, "new_worker")]}, ctx)
+    assert start["completion_delivery"] == "active_turn"
+    if scenario == "new_turn":
+        runtime.active_turn_id = "replacement"
+    if scenario == "cancel":
+        await dispatch.handler({"action": "cancel", "task_name": name}, ctx)
+    elif scenario == "wait":
+        await dispatch.handler({"action": "result", "task_name": name, "wait_seconds": 5}, ctx)
+    await asyncio.wait_for(asyncio.gather(*owned, return_exceptions=True), 5)
+    if scenario in {"complete", "fail", "send_error"}:
+        ((method, params),) = sent
+        assert method == "turn/steer"
+        assert params["threadId"] == "thread" and params["expectedTurnId"] == "turn"
+        notice = params["input"][0]["text"]
+        assert "private" not in notice and notice.count("</subagent_notification>") == 1
+        assert json.loads(notice.splitlines()[-2]) == [{
+            "task_name": None if scenario == "fail" else name,
+            "status": "failed" if scenario == "fail" else "completed",
+        }]
+    else:
+        assert not sent
+    assert "completion_notices" not in roster.handler({}, ctx)
+    result = await dispatch.handler({"action": "result", "task_name": name}, ctx)
+    assert result["status"] == {"fail": "failed", "cancel": "cancelled"}.get(scenario, "completed")
+    if result["status"] == "completed":
+        assert result["results"][0]["message"] == "private result"
+
+
+@pytest.mark.asyncio
+async def test_mcp_completion_notice_batch_fallback(root_context):
+    session, engine = root_context
+
+    async def run(name, **kwargs):
+        return "ok"
+
+    _dispatch_fixture(root_context, "dsh", run)
+    roster, dispatch = engine._delegation_tools(session.get(Project, "proj-root"))
+    owned = set()
+    ctx = ToolContext("thread", "turn", "launch", dispatch.name, owned)
+    names = ["one", "two"]
+    start = await dispatch.handler({"action": "start", "tasks": [_job(n, "codex") for n in names]}, ctx)
+    assert start["completion_delivery"] == "next_mcp_reply"
+    await asyncio.wait_for(asyncio.gather(*owned), 5)
+    assert roster.handler({}, ctx)["completion_notices"] == [
+        {"task_name": n, "status": "completed"} for n in names]
+    assert "completion_notices" not in roster.handler({}, ctx)
+    for name in names:
+        result = await dispatch.handler({"action": "result", "task_name": name}, ctx)
+        assert result["success"] and "completion_notices" not in result
+
+
+@pytest.mark.asyncio
+async def test_claude_completion_notice_is_internal_and_bound(tmp_path):
+    from types import SimpleNamespace
+
+    runtime = ClaudeCodeThread(claude_bin="claude", cwd=tmp_path, tools=[])
+    runtime.thread_id, runtime.active_turn_id = "thread", "turn"
+    sent = []
+
+    async def query(stream, session_id):
+        assert session_id == "thread"
+        async for message in stream:
+            sent.append(message)
+            if message["message"]["content"] == "error":
+                raise OSError("send failed")
+
+    runtime._client = SimpleNamespace(query=query)
+    await runtime.notify_completion("thread", "old", "late")
+    await runtime.notify_completion("other", "turn", "late")
+    await runtime.notify_completion("thread", "turn", "ready")
+    assert len(sent) == 1 and "origin" not in sent[0] and not runtime._steered
+    await runtime.steer("turn", "user")
+    assert sent[1]["origin"] == {"kind": "human"} and runtime._steered
+    with pytest.raises(OSError):
+        await runtime.notify_completion("thread", "turn", "error")
+    assert runtime._pending_inputs == {sent[0]["uuid"], sent[1]["uuid"]}
+
+
+@pytest.mark.asyncio
+async def test_mcp_delegation_tools_checked_before_reservation(root_context):
+    from mac_system.agents.dsh_worker import DshWorker
+    from mac_system.agents.runtime import ClaudeCodeRuntime, CodexRuntime
+
+    session, engine = root_context
+    calls = []
+
+    async def run(name, system_prompt, **kwargs):
+        calls.append(name)
+        assert "even rephrased" in system_prompt and "missing input" in system_prompt
+        assert "coordination" in system_prompt and "headroom" in system_prompt
+        assert root_agent_module._DELEGATION_VALUE in system_prompt
+        assert "verification evidence" in system_prompt and "checks, results, gaps" in system_prompt
+        return "ok"
+
+    _, roster, send = _dispatch_fixture(root_context, "codex", run)
+    _, dispatch = engine._delegation_tools(session.get(Project, "proj-root"))
+    assert root_agent_module._DELEGATION_VALUE in dispatch.description
+    assert "task_names" in dispatch.description
+    assert "interdependent steps together" in dispatch.description and "finish and verify" in dispatch.description
+    fields = dispatch.input_schema["properties"]["tasks"]["items"]["properties"]
+    assert "in parallel" in fields["reason"]["description"]
+    assert "If splitting one deliverable" in fields["reason"]["description"]
+    assert "evidence" in fields["message"]["description"]
+    assert "shell to run commands or tests" in fields["requires"]["description"]
+    for name, adapter in (("codex", CodexRuntime), ("claude_code", ClaudeCodeRuntime), ("dsh", DshWorker)):
+        engine.runtime.providers[name].delegation_tools = adapter.delegation_tools
+    engine.runtime.providers["new_worker"].delegation_tools = ("parse",)
+    rows = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))["agents"]
+    assert {row["id"]: row["tools"] for row in rows} == {
+        "codex": ["read_files", "shell"], "claude_code": list(ClaudeCodeRuntime.delegation_tools), "dsh": [], "new_worker": ["parse"]}
+    good = {**_job("read", "claude_code"), "requires": ["read_files"]}
+    for worker, tool in (("claude_code", "browser"), ("dsh", "read_files")):
+        with pytest.raises(ValueError, match="lacks required tools"):
+            await send("bad", good, {**_job("bad", worker), "requires": [tool]}, action="start")
+    assert not calls and not session.exec(select(AgentSession)).all()
+    reply = await send("ok", good, _job("text", "dsh"),
+                       {**_job("parse", "new_worker"), "requires": ["parse"]})
+    assert reply["success"] and sorted(calls) == ["claude_code", "dsh", "new_worker"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_complete_write_needs_verification_tools(root_context):
+    session, engine = root_context
+    calls = []
+
+    async def run(name, worktree, **kwargs):
+        calls.append(name)
+        (worktree / "parser.py").write_text("def parse(value): return int(value)\n")
+        (worktree / "test_parser.py").write_text("from parser import parse\nassert parse('1') == 1\n")
+        return "ok"
+
+    workspace, _, send = _dispatch_fixture(root_context, "claude_code", run)
+    engine.runtime.providers["new_worker"].delegation_tools = ("read_files",)
+    job = {**_job("parser", "new_worker", "parser.py", "test_parser.py"),
+           "message": "Implement the parser and run its tests.", "requires": ["read_files", "shell"]}
+    with pytest.raises(ValueError, match="lacks required tools"):
+        await send("no-shell", job, action="start")
+    assert not calls and not session.exec(select(AgentSession)).all()
+
+    engine.runtime.providers["new_worker"].delegation_tools = ("read_files", "shell")
+    reply = await send("complete", job)
+    assert reply["success"] and len(reply["results"]) == 1
+    result = reply["results"][0]
+    assert result["patch"] and set(result["patch_base"]) == {"parser.py", "test_parser.py"}
+    assert calls == ["new_worker"] and not (workspace / "parser.py").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restored", [False, True])
+async def test_mcp_retry_inherits_required_tools_before_reservation(root_context, restored):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    calls = []
+
+    async def run(name, task_prompt, **kwargs):
+        calls.append(name)
+        if task_prompt == "Perform audit":
+            raise asyncio.TimeoutError()
+        return "ok"
+
+    _, _, send = _dispatch_fixture(root_context, "codex", run)
+    engine.runtime.providers["codex"].delegation_tools = ("shell",)
+    history = engine.store.begin_turn(project.id, user_request="audit").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    await send("start", {**_job("audit", "codex"), "requires": ["shell"]}, action="start")
+    assert (await send("get", action="result", task_name="audit", wait_seconds=5))["status"] == "failed"
+
+    recovery = root_agent_module._DispatchRecovery("thread", history)
+    if restored:
+        engine.store.set_turn(project.id, turn_id="turn2", status="running")
+        _, dispatch = engine._delegation_tools(project, recovery=recovery)
+        recovery.start("thread", "turn2")
+
+        def send(call_id, *tasks, **options):
+            if tasks:
+                options["tasks"] = list(tasks)
+            return dispatch.handler(options, ToolContext("thread", "turn2", call_id, dispatch.name))
+
+    try:
+        retry = {**_job("retry", "dsh"), "retry_of": "audit"}
+        with pytest.raises(ValueError, match="lacks required tools"):
+            await send("blocked", _job("other", "new_worker"), retry, action="start")
+        assert calls == ["codex"]
+        assert [row.task_name for row in session.exec(select(AgentSession))] == ["audit"]
+        await send("compatible", {**retry, "assignee": "codex"}, action="start")
+        assert (await send("collect", action="result", task_name="retry", wait_seconds=5))["success"]
+        assert engine.store.get_agent(project.id, "retry").result["resume"]["requires"] == ["shell"]
+        text = {**retry, "task_name": "text", "message": "Review attached output: ok", "requires": []}
+        await send("attached", text, action="start")
+        assert (await send("reply", action="result", task_name="text", wait_seconds=5))["success"]
+        assert calls == ["codex", "codex", "dsh"]
+    finally:
+        await recovery.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+async def test_mcp_duplicate_work_same_caller(root_context, background):
+    session, _ = root_context
+    ready, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def run(name, **kwargs):
+        calls.append(name)
+        ready.set()
+        await release.wait()
+        return "ok"
+
+    _, _, send = _dispatch_fixture(root_context, "codex", run)
+    first = _job("original", "claude_code")
+    copy = {**first, "task_name": "renamed", "message": first["message"] + "\n", "timeout_seconds": 60}
+    with pytest.raises(ValueError, match="Duplicate of original"):
+        await send("batch", first, copy, action="start")
+    assert not session.exec(select(AgentSession)).all()
+    if background:
+        await send("start", first, action="start")
+    else:
+        pending = asyncio.create_task(send("start", first))
+    try:
+        await asyncio.wait_for(ready.wait(), 5)
+        with pytest.raises(ValueError, match="original"):
+            await send("repeat", _job("unrelated", "new_worker"), copy, action="start")
+        # A second independent reviewer can receive the same blind input.
+        await send("compare", {**first, "task_name": "blind", "assignee": "dsh"}, action="start")
+    finally:
+        release.set()
+        if background:
+            assert (await send("get", action="result", task_name="original", wait_seconds=5))["success"]
+        else:
+            assert (await pending)["success"]
+    assert (await send("get2", action="result", task_name="blind", wait_seconds=5))["success"]
+    assert sorted(calls) == ["claude_code", "dsh"]
+    assert {row.task_name for row in session.exec(select(AgentSession))} == {"original", "blind"}
+    # Inputs can change after completion. A new check must not reuse a stale response.
+    assert (await send("fresh", copy))["success"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_timeout_retry_cards(root_context, monkeypatch):
+    from unittest.mock import AsyncMock
+    from tests.test_feishu import RecordingBridge
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    bridge = engine.feishu_bridge = RecordingBridge()
+    engine._progress_min_delivery_interval = 0
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", AsyncMock())
+    ready, finish = asyncio.Event(), asyncio.Event()
+
+    async def run(name, task_prompt, progress_callback, **kwargs):
+        if task_prompt == "Perform audit":
+            raise asyncio.TimeoutError("private error")
+        if task_prompt == "Perform revised":
+            await progress_callback("tool", '{"name":"Read","input":"private input"}')
+            ready.set()
+            await finish.wait()
+        return "private worker response"
+
+    _, _, send = _dispatch_fixture(root_context, "codex", run)
+
+    async def collect(name):
+        return await send("get-" + name, action="result", task_name=name, wait_seconds=5)
+
+    first = {**_job("audit", "dsh"), "timeout_seconds": 150}
+    await send("one", first, action="start")
+    failed = await collect("audit")
+    assert failed["status"] == "failed" and failed["results"][0]["error"] == "Task deadline exceeded"
+    await send("two", _job("separate", "dsh"), action="start")
+    assert (await collect("separate"))["success"]
+    state = engine._progress[project.id]
+    summary = root_agent_module._collaboration_summary
+    assert "超时 · audit · 时限 150 秒" in summary(state) and "重试" not in summary(state)
+    for task in ({**_job("wrong", "codex", "a"), "retry_of": "audit"},
+                 {**_job("wrong", "codex"), "retry_of": "separate"},
+                 {**_job("wrong", "dsh"), "retry_of": "unknown"}):
+        with pytest.raises(ValueError, match="retry_of"):
+            await send("invalid", task, action="start")
+    retry = {**_job("revised", "dsh"), "retry_of": "audit", "timeout_seconds": 500}
+    await send("three", retry, action="start")
+    try:
+        await asyncio.wait_for(ready.wait(), 5)
+        await engine._flush_progress_snapshots(project.id)
+        progress = str(bridge.updates[-1][1])
+        assert "1 重试中" in progress and "1 已完成" in progress and "重试成功" not in progress
+    finally:
+        finish.set()
+    assert (await collect("revised"))["success"]
+    rows = {row.task_name: row for row in session.exec(select(AgentSession))}
+    assert rows["audit"].status == "failed" and rows["audit"].result["timeout_limit_seconds"] == 150
+    assert rows["revised"].status == "completed" and rows["revised"].result["retry_of"] == "audit"
+    await engine._publish_final(project, TurnResult("thread", "turn", "completed", "已核对。", ()))
+    final = str(bridge.cards[-1][2])
+    assert "1 超时" in final and "1 重试成功" in final and "1 失败" not in final
+    assert "重试成功 · 原任务 audit · revised" in final
+    assert "private" not in str((bridge.cards, bridge.updates))
+
+
+@pytest.mark.asyncio
+async def test_mcp_timeout_provider_failure_and_retry_conflict(root_context, monkeypatch):
+    from unittest.mock import AsyncMock
+    from tests.test_feishu import RecordingBridge
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    bridge = engine.feishu_bridge = RecordingBridge()
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", AsyncMock())
+
+    async def run(name, task_prompt, worktree, **kwargs):
+        if task_prompt == "Perform retry":
+            (worktree / "a").write_text("patch")
+        return "internal"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    original = engine.runtime.execute
+
+    async def execute(*args, **kwargs):
+        if kwargs["task_prompt"] in {"Perform slow", "Perform again"}:
+            return AgentRuntimeResult(False, None, [], "private logs", None,
+                                      failure={"message": "Task timed out", "detail": "private data"})
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(engine.runtime, "execute", execute)
+    await send("others", *(_job(str(i), "dsh") for i in range(4)))
+    for name, previous in (("slow", None), ("again", "slow"), ("retry", "again")):
+        task = _job(name, "claude_code", "a")
+        if previous:
+            task["retry_of"] = previous
+        await send("start-" + name, task, action="start")
+        result = await send("get-" + name, action="result", task_name=name, wait_seconds=5)
+        assert result["status"] == ("completed" if name == "retry" else "failed")
+    state = engine._progress[project.id]
+    progress = root_agent_module._collaboration_summary(state, final=True)
+    assert "2 超时" in progress and "待应用和验证" in progress
+    (workspace / "a").write_text("changed")
+    assert (await send("check", action="result", task_name="retry"))["status"] == "conflict"
+    assert "private" not in str((bridge.cards, bridge.updates))
+    reports = engine._stage_turn_report(
+        project, TurnResult("thread", "turn", "failed", None, ()),
+        user_request="测试", request_origin="human", parent_decision_id=None,
+    )
+    final = str(reports[-1].payload["card"])
+    assert "slow · 时限 30 秒" in final and "again · 时限 30 秒" in final
+    assert "应用情况待核对" in final and "成果未采纳" not in final
+    assert "重试成功" not in final and "private" not in final
+
+
+async def _worker_call(endpoint, name, **args):
+    headers = {"Authorization": endpoint["headers"][0]["value"], "Accept": "application/json, text/event-stream"}
+    async with httpx.AsyncClient(trust_env=False) as client:
+        res = await client.post(endpoint["url"], headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})
+        res.raise_for_status()
+        return res.json()["result"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lead,peer", [("codex", "claude_code"), ("claude_code", "codex"), ("dsh", "new_worker")])
+async def test_mcp_recipient_can_delegate_within_scope(root_context, lead, peer):
+    session, engine = root_context
+    calls = []
+
+    async def run(name, mcp_endpoint, **kwargs):
+        calls.append(name)
+        if name == lead:
+            return "verified"
+        roster = await _worker_call(mcp_endpoint, "list_agents")
+        rows = json.loads(roster["content"][0]["text"])
+        assert rows["remaining_tasks_in_batch"] == 7
+        assert 0 < rows["parent_remaining_seconds"] <= 30
+        assert all(a["access"] == ["read_only"] for a in rows["agents"])
+        for job in (_job("escape", "new_worker", "x.py"), _job("outer", lead)):
+            denied = await _worker_call(mcp_endpoint, "delegate_tasks", tasks=[job])
+            assert denied["isError"]
+        reply = await _worker_call(mcp_endpoint, "delegate_tasks", tasks=[_job("inner", lead)])
+        return json.loads(reply["content"][0]["text"])["results"][0]["message"]
+
+    _, roster, send = _dispatch_fixture(root_context, lead, run)
+    catalog = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))
+    assert catalog["parent_remaining_seconds"] is None
+    assert {a["id"] for a in catalog["agents"]} == {"codex", "claude_code", "dsh", "new_worker"}
+    with pytest.raises(ValueError, match="unavailable"):
+        await send("bad", _job("bad", "disabled"))
+    result = await send("one", _job("outer", peer))
+    assert result["success"] and result["results"][0]["message"] == "verified", result
+    assert calls == [peer, lead]
+    agents = {row.task_name: row for row in session.exec(select(AgentSession))}
+    assert agents["inner"].result["parent_agent_id"] == agents["outer"].id
+    assert "Bearer " not in str(agents)
+    assert not (await send("repeat", _job("outer", peer)))["success"]
+    assert calls == [peer, lead]
+    engine.store.set_turn("proj-root", turn_id="later", status="running")
+    with pytest.raises(ValueError, match="not active"):
+        await send("stale", _job("stale", peer))
+    engine.store.set_turn("proj-root", turn_id=None, status="idle")
+    with pytest.raises(ValueError, match="not active"):
+        await send("finished", _job("finished", peer))
+    assert calls == [peer, lead]
+
+
+@pytest.mark.asyncio
+async def test_mcp_write_claims_and_isolation(root_context):
+    started, resume = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def run(name, worktree, **kwargs):
+        assert worktree != workspace
+        calls.append(name)
+        (worktree / "a.py").write_text("result\n")
+        started.set()
+        await resume.wait()
+        return "ok"
+
+    workspace, _, send = _dispatch_fixture(root_context, "claude_code", run)
+    original = workspace / "a.py"
+    original.write_text("uncommitted\n")
+    first = _job("feature-data-model-unification-step-01", "codex", "a.py")
+    conflict = _job("two", "new_worker", "A.py")
+    with pytest.raises(ValueError, match="conflict"):
+        await send("batch", first, conflict)
+    assert not calls
+    task = asyncio.create_task(send("first", first))
+    await asyncio.wait_for(started.wait(), 5)
+    with pytest.raises(ValueError, match="conflict"):
+        await send("parallel", conflict)
+    original.write_text("user edit\n")
+    resume.set()
+    result = await task
+    assert not result["success"] and result["integration"]["status"] == "conflict"
+    stale = result["results"][0]
+    assert stale["patch"] is None and stale["conflicts"] == ["a.py"]
+    assert not stale["success"] and "Source changed" in stale["error"]
+    notice = root_context[0].exec(select(AgentSession).where(
+        AgentSession.task_name == first["task_name"])).one().latest_message
+    assert "feature-data" in notice and "…" in notice and "step-01 · 文件已变化" in notice
+    assert original.read_text() == "user edit\n"
+    fresh = await send("later", _job("three", "new_worker", "a.py"))
+    assert fresh["success"] and "-user edit\n+result" in fresh["results"][0]["patch"]
+    assert fresh["integration"]["status"] == "needs_validation"
+    assert calls == ["codex", "new_worker"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_checks_early_result_at_batch_return_and_on_replay(root_context, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from tests.test_feishu import RecordingBridge
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    bridge = engine.feishu_bridge = RecordingBridge()
+    engine._progress_min_delivery_interval = 0
+    monkeypatch.setattr(engine, "_schedule_delivered_report_review", AsyncMock())
+    done = asyncio.Event()
+    calls = []
+    execute = engine._run_external_agent
+
+    async def observe(*args, **kwargs):
+        item = await execute(*args, **kwargs)
+        if item["task_name"] == "early":
+            done.set()
+        return item
+
+    monkeypatch.setattr(engine, "_run_external_agent", observe)
+
+    async def run(name, task_prompt, worktree, **kwargs):
+        calls.append(name)
+        if task_prompt == "Perform early":
+            (worktree / "a").write_text("proposed\n")
+        else:
+            await asyncio.wait_for(done.wait(), 5)
+            (workspace / "a").write_text("other editor\n")
+            (worktree / "b").write_text("keep\n")
+        return f"original reply from {name}"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    jobs = _job("early", "codex", "a"), _job("late", "new_worker", "b")
+    result = await send("batch", *jobs)
+    a, b = result["results"]
+    assert not result["success"] and result["integration"]["status"] == "conflict"
+    assert a["patch"] is None and a["conflicts"] == ["a"]
+    assert b["success"] and "+keep" in b["patch"] and b["patch_base"] == {"b": None}
+    assert (workspace / "a").read_text() == "other editor\n" and not (workspace / "b").exists()
+    agents = {row.task_name: row for row in session.exec(select(AgentSession))}
+    early, late = agents["early"], agents["late"]
+    assert early.status == early.result["integration"] == "conflict"
+    assert early.result["success"] is False and early.result["conflict_reason"] == "source_changed"
+    assert early.result["conflicts"] == ["a"] and early.result["error"] == a["error"]
+    assert late.status == "completed" and late.result["integration"] == "needs_validation"
+    assert late.result["success"] is True and not late.result["conflicts"]
+    for row in (early, late):
+        assert row.result["execution_success"] and "pending_check" not in row.result
+        assert row.result["message"] == f"original reply from {row.provider}"
+    progress = str(bridge.updates[-1][1])
+    assert "协作进展" in progress and "成果未采纳 · early · 文件已变化" in progress
+    assert "late · 补丁通过冲突检查，待应用和验证" in progress
+
+    (workspace / "b").write_text("another edit")
+    replay = await send("batch", *jobs)
+    assert all(r["patch"] is None and not r["success"] for r in replay["results"])
+    assert len(calls) == 2
+    session.refresh(late)
+    assert late.status == "conflict" and late.result["conflicts"] == ["b"]
+    assert late.result["message"] == b["message"] and late.result["success"] is False
+    await engine._publish_final(project, TurnResult("thread", "turn", "completed", "核对完毕。", ()))
+    final = str(bridge.cards[-1][2])
+    assert "本轮协作" in final and "1 成果未采纳" in final and "1 应用待核对" in final
+    assert "成果未采纳 · early · 文件已变化" in final
+    assert "应用待核对 · late · 文件有变化" in final
+    cards = str((bridge.cards, bridge.updates))
+    for internal in ("original reply", "diff --git", "+proposed", "+keep"):
+        assert internal not in cards
+
+
+@pytest.mark.asyncio
+async def test_mcp_cancel_during_patch_check_preserves_worker_reply(root_context, monkeypatch):
+    session, _ = root_context
+
+    async def run(name, worktree, **kwargs):
+        (worktree / "a").write_text("proposal\n")
+        return "worker finished"
+
+    async def cancel_check(source, results):
+        pending = session.exec(select(AgentSession)).one()
+        assert pending.status == "running" and pending.result["pending_check"]
+        assert pending.result["integration"] == "pending" and pending.result["success"] is None
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("mac_system.agents.delegation_workspace.check_patches", cancel_check)
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    with pytest.raises(asyncio.CancelledError):
+        await send("batch", _job("write", "new_worker", "a"))
+    session.expire_all()
+    row = session.exec(select(AgentSession)).one()
+    assert row.status == "failed" and row.result["integration"] == "interrupted"
+    assert row.result["execution_success"] and row.result["success"] is False
+    assert row.result["message"] == "worker finished" and "pending_check" not in row.result
+    assert "冲突检查中断" in row.latest_message and not (workspace / "a").exists()
+
+
+@pytest.mark.asyncio
+async def test_mcp_cancel_releases_claim(root_context):
+    session, _ = root_context
+    started = asyncio.Event()
+
+    async def run(name, **kwargs):
+        if not started.is_set():
+            started.set()
+            await asyncio.Event().wait()
+        (kwargs["worktree"] / "x.py").write_text("ok\n")
+        return "ok"
+
+    _, _, send = _dispatch_fixture(root_context, "codex", run)
+    pending = asyncio.create_task(send("first", _job("pending", "new_worker", "x.py")))
+    await asyncio.wait_for(started.wait(), 5)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert session.exec(select(AgentSession)).one().status == "failed"
+    assert (await send("next", _job("after", "new_worker", "x.py")))["success"]
+
+
+@pytest.mark.parametrize("verify", [False, True])
+@pytest.mark.parametrize("writer", [False, True])
+def test_codex_mcp_worker_uses_native_tool_host(tmp_path, verify, writer):
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        import tomli as tomllib
+    from mac_system.agents.runtime import CodexRuntime
+
+    runtime = CodexRuntime(Path("codex"))
+    for tools, sandbox in [(["Read"], "read-only"), (["Read", "Edit"], "workspace-write")]:
+        command = runtime.build_command("test", tmp_path, tools)
+        assert not any(item.startswith("features.multi_agent_v2=") for item in command)
+        env = {}
+        enable_check = verify and sandbox == "workspace-write"
+        runtime._configure_mcp(command, env, {
+            "headers": [{"value": "Bearer test-only-token"}],
+            "url": "http://127.0.0.1:12345/mcp/", "timeout_seconds": 20,
+            **({"verify_shell": True} if enable_check else {}),
+            **({"write_file": True} if writer else {}),
+        })
+        assert "code_mode_host" not in command
+        assert "sandbox_workspace_write.exclude_slash_tmp=true" in command
+        assert "sandbox_workspace_write.exclude_tmpdir_env_var=true" in command
+        assert command[command.index("-s") + 1] == sandbox
+        assert env["MAC_MCP_TOKEN"] == "test-only-token" and "test-only-token" not in str(command)
+        feature = tomllib.loads(next(item for item in command if item.startswith("features.multi_agent_v2=")))
+        mode = feature["features"]["multi_agent_v2"]
+        assert mode["enabled"] is True and mode["disable_native_tools"] is True
+        assert mode["multi_agent_mode_hint_text"] == _DELEGATION_GUIDANCE
+        config = tomllib.loads(next(item for item in command if item.startswith("mcp_servers.mac=")))
+        expected = {"list_agents", "delegate_tasks"}
+        if enable_check:
+            expected.add("verify_shell")
+        if writer and sandbox == "workspace-write":
+            expected.add("write_file")
+        assert config["mcp_servers"]["mac"]["tools"] == {
+            name: {"approval_mode": "approve"} for name in expected
+        }
+
+
+@pytest.mark.asyncio
+async def test_mcp_nested_writers_share_only_declared_files(root_context):
+    copies = []
+
+    async def run(name, worktree, mcp_endpoint, task_prompt, **kwargs):
+        copies.append(worktree)
+        if task_prompt == "Perform outer":
+            (worktree / "a.py").write_text("parent\n")
+            denied = await _worker_call(mcp_endpoint, "delegate_tasks", tasks=[_job("bad", name, "b.py")])
+            assert denied["isError"]
+            read = await _worker_call(mcp_endpoint, "delegate_tasks", tasks=[_job("read", name)])
+            assert json.loads(read["content"][0]["text"])["results"][0]["message"] == "parent"
+            await _worker_call(mcp_endpoint, "delegate_tasks", action="start", tasks=[_job("part", name, "a.py")])
+            sub = await _worker_call(mcp_endpoint, "delegate_tasks", action="result", task_name="part", wait_seconds=5)
+            result = json.loads(sub["content"][0]["text"])["results"][0]
+            assert result["success"] and "-parent\n+part" in result["patch"]
+            assert (worktree / "a.py").read_text() == "parent\n"
+            receipt = await _worker_call(mcp_endpoint, "delegate_tasks", action="apply", task_name="part",
+                                         patch_id=result["patch_id"])
+            assert json.loads(receipt["content"][0]["text"])["application"] == "applied"
+            assert (worktree / "a.py").read_text() == "part\n" and not (workspace / "a.py").exists()
+            (worktree / "a.py").write_text("integrated\n")
+        elif task_prompt == "Perform read":
+            return (worktree / "a.py").read_text().strip()
+        else:
+            assert (worktree / "a.py").read_text() == "parent\n"
+            (worktree / "a.py").write_text("part\n")
+        return "done"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    result = await send("write", _job("outer", "codex", "a.py"))
+    assert result["success"] and "+integrated" in result["results"][0]["patch"], result
+    assert len(set(copies)) == 2 and not (workspace / "a.py").exists()
+
+
+@pytest.mark.asyncio
+async def test_mcp_explicit_access_and_scoped_file_edit(root_context):
+    from jsonschema import ValidationError
+
+    session, _ = root_context
+    assert AgentSession.model_fields["access"].is_required()
+    calls = []
+
+    async def run(name, task_prompt, worktree, mcp_endpoint, **kwargs):
+        calls.append((name, task_prompt))
+
+        async def edit(path, content, **extra):
+            response = await _worker_call(mcp_endpoint, "write_file", path=path, content=content, **extra)
+            return not response["isError"]
+
+        assert not await edit("other", "no")
+        if task_prompt == "Perform edit":
+            assert worktree != workspace
+            assert await edit("dir/new", "first\n")
+            assert not await edit("dir/new", "bad", old_text="missing")
+            assert await edit("dir/new", "second", old_text="first")
+            assert await edit("file", "after", old_text="before")
+        else:
+            assert not await edit("file", "no")
+        return "ok"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    (workspace / "file").write_text("before\n")
+    missing = _job("missing", "claude_code")
+    del missing["access"]
+    with pytest.raises(ValidationError, match="access"):
+        await send("invalid", _job("read", "claude_code"), missing, action="start")
+    assert not calls and not session.exec(select(AgentSession)).all()
+    assert (await send("r", _job("read", "claude_code")))["success"]
+    reply = await send("w", _job("edit", "claude_code", "dir/new", "file"))
+    assert reply["success"], reply
+    patch = reply["results"][0]["patch"]
+    assert "+second" in patch and "+after" in patch
+    assert (workspace / "file").read_text() == "before\n" and not (workspace / "dir").exists()
+    assert calls == [("claude_code", "Perform read"), ("claude_code", "Perform edit")]
+
+
+def test_mcp_restart_dispatch_budget(monkeypatch):
+    monkeypatch.setattr(root_agent_module, "time", lambda: 1100)
+    monkeypatch.setattr(root_agent_module, "monotonic", lambda: 100)
+    budget = root_agent_module._restart_dispatch_budget
+    prior = {"attempt": 0, "started": 200, "interrupted_at": 1000, "expires": 1200}
+    # The service cap charges 800s of work, excluding 100s of known downtime.
+    assert budget(prior, 1000, 1200, None)["expires"] == 1500
+    assert budget(prior, 1000, 1200, 137)["expires"] == 1137
+    # Old records and crashes have no reliable stop time.
+    assert budget({"expires": 1200}, 1000, 1200, None)["expires"] == 1400
+    assert budget({"expires": 1200}, 1000, 1000, None)["expires"] == 1200
+    with pytest.raises(ValueError, match="超时"):
+        budget({**prior, "expires": 1100}, 1000, 1200, None)
+    with pytest.raises(ValueError, match="当前时限"):
+        budget(prior, 1000, 900, None)
+    with pytest.raises(ValueError, match="父任务"):
+        budget(prior, 1000, 1200, 100)
+    assert prior["attempt"] == 0 and prior["expires"] == 1200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("graceful,times_out", [(True, False), (False, False), (True, True)])
+async def test_mcp_resume_bound_jobs(root_context, graceful, times_out, monkeypatch):
+    from mac_system.core.root_sessions import recover_interrupted_external_agents, recover_interrupted_native_turns
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    started = asyncio.Event()
+    calls = []
+    engine.settings.agent_timeout_seconds = 1200
+    timing = "原时限 540 秒 · 恢复时还剩 62 秒 · 续跑时限 540 秒"
+
+    async def run(name, task_prompt, task_id, mcp_endpoint, **kwargs):
+        calls.append((name, task_prompt, task_id))
+        if task_prompt == "Perform done":
+            assert not (await _worker_call(mcp_endpoint, "write_file", path="old", content="patch\n"))["isError"]
+        elif task_prompt == "Perform work":
+            if not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+            assert timing in root_agent_module._collaboration_summary(engine._progress[project.id])
+            if times_out:
+                raise asyncio.TimeoutError()
+            assert not (await _worker_call(mcp_endpoint, "write_file", path="new", content="resumed\n"))["isError"]
+        else:
+            await asyncio.Event().wait()
+        return "ok"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    old = engine.store.begin_turn(project.id, user_request="do work").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    owned = set()
+    _, dispatch = engine._delegation_tools(project)
+
+    async def request(call_id, **args):
+        return await dispatch.handler(args, ToolContext("thread", "turn", call_id, dispatch.name, owned))
+
+    await request("launch", action="start", tasks=[_job("done", "claude_code", "old"),
+                  {**_job("work", "claude_code", "new"), "timeout_seconds": 540}, _job("stop", "codex")])
+    await asyncio.wait_for(started.wait(), 5)
+    assert (await request("collect", action="result", task_name="done", wait_seconds=5))["success"]
+    await request("stop", action="cancel", task_name="stop")
+    assert (await request("collect-stop", action="result", task_name="stop", wait_seconds=5))["status"] == "cancelled"
+    (workspace / "old").write_text("local edit\n")
+    session.expire_all()
+    job = engine.store.get_agent(project.id, "work")
+    running, task_id = job.result, job.id
+    assert job.status == "running" and running["resume"]["round"] == old
+    monkeypatch.setattr(root_agent_module, "time", lambda: running["resume"]["expires"] - 62)
+    handle = root_agent_module._RootHandle(None, asyncio.get_running_loop(), "codex", shutdown_round_id=old)
+    monkeypatch.setitem(root_agent_module._ROOT_THREADS, project.id, handle)
+    for task in owned:
+        task.cancel()
+    await asyncio.gather(*owned, return_exceptions=True)
+    session.expire_all()
+    if graceful:
+        assert job.result.get("interrupted") and not job.result.get("cancelled")
+        engine.store.finish_active_history_round(project.id, status="interrupted")
+        engine.store.set_turn(project.id, turn_id=None, status="idle")
+        assert engine.store.mark_shutdown_interrupted_for_recovery(project.id, old)
+    else:
+        # Restore the committed mid-execution image that survives a hard exit.
+        job.status, job.result = "running", running
+        session.commit()
+        assert recover_interrupted_external_agents(session) == [task_id]
+    monkeypatch.delitem(root_agent_module._ROOT_THREADS, project.id)
+    recover_interrupted_native_turns(session)
+    assert engine.store.ensure(project.id).restart_recovery_pending
+    new = engine.store.begin_turn(project.id, user_request="do work", request_origin="system_recovery").active_history_round_id
+    assert (old != new) == graceful
+    for thread, history in (("other", new), ("thread", "other")):
+        unrelated = root_agent_module._DispatchRecovery(thread, history)
+        engine._delegation_tools(project, recovery=unrelated)
+        assert "all unfinished deliverables within your assignment" in unrelated.prompt
+        assert "action=result" not in unrelated.prompt and "claude_code" not in unrelated.prompt
+        assert unrelated.restore is None
+    recovery = root_agent_module._DispatchRecovery("thread", new)
+    _, restored = engine._delegation_tools(project, recovery=recovery)
+    assert "work" in recovery.prompt and "claude_code" in recovery.prompt
+    assert "Do not start duplicates" in recovery.prompt
+    engine._turn_timings[project.id] = root_agent_module._TurnTiming(
+        0, 0, history_round_id=new, root_thread_id="thread", dispatch_recovery=recovery)
+    ctx = ToolContext("thread", "turn2", "result", restored.name)
+
+    async def collect(name):
+        return await restored.handler(dict(action="result", task_name=name, wait_seconds=5), ctx)
+
+    before = list(calls)
+    try:
+        await engine._on_event(project.id, AgentEvent("turn/started", "thread", "turn2"))
+        recovery.start("thread", "turn2")
+        reply = await collect("work")
+        assert "completion_notices" not in reply
+        if times_out:
+            assert reply["status"] == "failed" and reply["results"][0]["error"] == "Task deadline exceeded"
+        else:
+            assert reply["status"] == "completed" and "+resumed" in reply["results"][0]["patch"], reply
+        final = root_agent_module._collaboration_summary(engine._progress[project.id], final=True)
+        assert timing in final
+        if times_out:
+            assert "超时 · work · " + timing in final
+        assert (await collect("stop"))["status"] == "cancelled"
+        conflict = await collect("done")
+        assert conflict["status"] == "conflict" and conflict["results"][0]["patch"] is None
+        assert conflict["results"][0]["application"] == "unconfirmed"
+        assert calls == [*before, ("claude_code", "Perform work", task_id)]
+        session.expire_all()
+        assert job.result["resume"]["attempt"] == 1 and job.access == "workspace_write"
+        assert job.result["resume"]["limit_seconds"] == 540
+        if times_out:
+            assert job.result["timeout_limit_seconds"] == 540
+        assert not (workspace / "new").exists()
+    finally:
+        await recovery.close()
+
+
+def test_mcp_read_only_recovery_reuses_only_available_results():
+    prompt = root_agent_module._recovery_job_prompt
+    review = AgentSession(task_name="audit", provider="codex", access="read_only", status="completed",
+                          result={"success": True, "message": "review rejected PRIVATE_DETAIL"})
+    text = prompt([review], fresh_copy=False)
+    assert "Collect these existing jobs" not in text and '["audit", "codex"]' in text
+    assert "missing, incomplete or uncertain" in text and "Never infer approval" in text
+    assert "PRIVATE_DETAIL" not in text
+    assert "Collect these existing jobs" in prompt([review], fresh_copy=True)
+    for fields in ({"status": "running"}, {"status": "failed"}, {"access": "workspace_write"},
+                   {"result": {"success": True}}, {"result": {"success": False, "message": "failed"}}):
+        pending = review.model_copy(update=fields)
+        assert "Collect these existing jobs" in prompt([pending], fresh_copy=False)
+
+
+@pytest.mark.asyncio
+async def test_mcp_patch_receipts_survive_restart(root_context):
+    from mac_system.core.agent_history import render_agent_history
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    calls = []
+
+    async def run(name, task_prompt, worktree, **kwargs):
+        path = task_prompt.split()[-1]
+        calls.append(path)
+        (worktree / path).write_text("proposal\n")
+        if path == "blocked":
+            (workspace / path).write_text("local\n")
+        return "worker claims applied"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    history = engine.store.begin_turn(project.id, user_request="write").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    await send("start", _job("edit", "codex", "edit", "unused"),
+               _job("blocked", "claude_code", "blocked"), action="start")
+    first = await send("collect", action="result", task_name="edit", wait_seconds=5)
+    assert first["integration"]["status"] == "needs_validation"
+    assert "_target" not in str(first) and "_receipt" not in str(first)
+    blocked = await send("first", action="result", task_name="blocked", wait_seconds=5)
+    assert blocked["status"] == "conflict" and "application" not in blocked["results"][0]
+    session.expire_all()
+    row = engine.store.get_agent(project.id, "edit")
+    end = row.updated_at
+    assert list(row.result["patch_target"]) == ["edit"]
+    subprocess.run(["git", "apply", "-"], cwd=workspace, check=True, text=True,
+                   input=first["results"][0]["patch"])
+    (workspace / "unused").write_text("generated later")
+    engine.store.set_turn(project.id, turn_id="turn2", status="running")
+
+    async def restored_result(task_name, previous=None):
+        recovery = root_agent_module._DispatchRecovery("thread", history)
+        _, tool = engine._delegation_tools(project, recovery=recovery)
+        assert '["blocked", "claude_code"]' in recovery.prompt
+        assert ('["edit", "codex"]' in recovery.prompt) == (previous is None)
+        if previous:
+            assert f'["edit", "{previous}"]' in recovery.prompt
+        try:
+            recovery.start("thread", "turn2")
+            result = await tool.handler(dict(action="result", task_name=task_name),
+                                        ToolContext("thread", "turn2", "result", tool.name))
+            assert result["results"][0]["patch"] is None and "_target" not in str(result)
+            return result
+        finally:
+            await recovery.close()
+
+    applied = await restored_result("edit")
+    assert applied["success"] and applied["integration"]["status"] == "applied"
+    assert applied["results"][0]["application"] == "applied"
+    assert "已确认应用" in render_agent_history(session, project.id)
+    session.refresh(row)
+    prompt = root_agent_module._recovery_job_prompt
+    assert "action=result" not in prompt([row], fresh_copy=False)
+    assert '["edit", "codex"]' in prompt([row], fresh_copy=True)
+    legacy = row.model_copy(update={"result": {**row.result, "patch_target": None}})
+    assert '["edit", "codex"]' in prompt([legacy], fresh_copy=False)
+    (workspace / "edit").write_text("next version")
+    changed = await restored_result("edit", "applied")
+    assert changed["results"][0]["application"] == "applied_changed"
+    assert changed["results"][0]["conflicts"] == ["edit"]
+    (workspace / "edit").unlink()
+    assert (await restored_result("edit", "applied_changed"))["results"][0]["application"] == "applied_changed"
+    refused = await restored_result("blocked", "applied_changed")
+    assert refused["results"][0]["conflict_reason"] == "source_changed"
+    assert refused["results"][0]["conflicts"] == ["blocked"]
+    assert (workspace / "blocked").read_text() == "local\n"
+    session.refresh(row)
+    assert row.updated_at == end and "曾确认已应用" in row.latest_message
+    assert sorted(calls) == ["blocked", "edit"]
+    stats = render_agent_history(session, project.id, stats=True)
+    assert "冲突，成果未采纳 1" in stats and "曾确认已应用，现状待核对 1" in stats
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_mcp_whole_outcomes_overlap_local_work(root_context, resumed):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    ready = set()
+    calls = []
+    both_started, local_done = asyncio.Event(), asyncio.Event()
+
+    async def run(name, task_prompt, system_prompt, **kwargs):
+        assert "Batch ready, uncovered whole deliverables first" in system_prompt
+        calls.append(task_prompt)
+        if task_prompt == "Perform web":
+            return "web verified"
+        ready.add(task_prompt)
+        if len(ready) == 2:
+            both_started.set()
+        await local_done.wait()
+        return task_prompt + " verified"
+
+    _, _, send = _dispatch_fixture(root_context, "codex", run)
+    if resumed:
+        history = engine.store.begin_turn(
+            project.id, user_request="Verify web, desktop and mobile independently for one report."
+        ).active_history_round_id
+        engine.store.set_turn(project.id, turn_id="turn", status="running")
+        await send("web", _job("web", "codex"), action="start")
+        assert (await send("done", action="result", task_name="web", wait_seconds=5))["success"]
+        engine.store.set_turn(project.id, turn_id="turn2", status="running")
+        recovery = root_agent_module._DispatchRecovery("thread", history)
+        _, dispatch = engine._delegation_tools(project, recovery=recovery)
+        assert "all unfinished deliverables within your assignment" in recovery.prompt
+        assert "before splitting one" in recovery.prompt and '["web", "codex"]' in recovery.prompt
+        recovery.start("thread", "turn2")
+
+        def send(call_id, *tasks, **options):
+            if tasks:
+                options["tasks"] = list(tasks)
+            return dispatch.handler(options, ToolContext("thread", "turn2", call_id, dispatch.name))
+
+    jobs = [_job("desktop", "claude_code"), _job("mobile", "codex")]
+    try:
+        await send("batch", *jobs, action="start")
+        await asyncio.wait_for(both_started.wait(), 5)
+        assert ready == {"Perform desktop", "Perform mobile"}
+        if resumed:
+            previous = await send("retrieve", action="result", task_name="web")
+            assert "web verified" in str(previous["results"])
+            assert calls.count("Perform web") == 1
+    finally:
+        local_done.set()
+        if resumed:
+            await recovery.close()
+    for job in jobs:
+        reply = await send("collect-" + job["task_name"], action="result",
+                           task_name=job["task_name"], wait_seconds=5)
+        assert reply["status"] == "completed"
+        assert job["message"] + " verified" in str(reply["results"])
+
+
+@pytest.mark.asyncio
+async def test_mcp_batch_results_and_applied_receipts(root_context):
+    from jsonschema import ValidationError
+
+    session, engine = root_context
+
+    async def run(name, task_prompt, worktree, **kwargs):
+        path = task_prompt.split()[-1]
+        if path != "review":
+            (worktree / path).write_text("proposal\n")
+        return "checks passed for " + path
+
+    workspace, _, _ = _dispatch_fixture(root_context, "codex", run)
+    _, dispatch = engine._delegation_tools(session.get(Project, "proj-root"))
+    owned = set()
+    ctx = ToolContext("thread", "turn", "launch", dispatch.name, owned)
+    jobs = [_job("a", "codex", "a"), _job("b", "claude_code", "b"),
+            _job("c", "codex", "c"), _job("review", "new_worker")]
+    await dispatch.handler({"action": "start", "tasks": jobs}, ctx)
+    await asyncio.wait_for(asyncio.gather(*owned), 5)
+
+    def collect(**options):
+        return dispatch.handler({"action": "result", **options}, ctx)
+
+    names = ["b", "review", "a", "c"]
+    for invalid in ([], ["a", "a"], names + ["extra"]):
+        with pytest.raises(ValidationError):
+            await collect(task_names=invalid)
+    for extra in ({"task_name": "a"}, {"wait_seconds": 0}, {"tasks": jobs}, {"action": "cancel"}):
+        with pytest.raises(ValueError, match="task_names"):
+            await collect(task_names=names, **extra)
+    with pytest.raises(ValueError, match="Unknown task_name"):
+        await collect(task_names=["a", "unknown"])
+    with pytest.raises(ValueError, match="not active for this session"):
+        await dispatch.handler({"action": "result", "task_names": names},
+                               ToolContext("thread", "other", "lookup", dispatch.name))
+    assert engine.store.get_agent("proj-root", "a").result["patch_target"] == {}
+    first = await collect(task_names=names)
+    assert "completion_notices" not in first
+    assert [item["task_name"] for item in first["tasks"]] == names
+    b, review, a, c = first["tasks"]
+    assert review["results"][0]["message"] == "checks passed for review"
+    assert c["integration"]["status"] == "needs_validation" and not (workspace / "c").exists()
+    for item in (a, b):
+        subprocess.run(["git", "apply", "-"], cwd=workspace, check=True, text=True,
+                       input=item["results"][0]["patch"])
+    (workspace / "c").write_text("local\n")
+    confirmed = await collect(task_names=["a", "b"])
+    assert confirmed == {"tasks": [{"task_name": name, "status": "completed", "success": True,
+                                    "application": "applied"} for name in ("a", "b")]}
+    details = [await collect(task_name=name) for name in ("a", "b")]
+    assert details[0]["results"][0]["message"] == "checks passed for a"
+    assert all(item["integration"]["status"] == "applied" for item in details)
+    short = len(json.dumps(confirmed))
+    full = sum(len(json.dumps(item)) for item in details)
+    print(f"Applied receipts, JSON characters: two single results {full}, grouped {short}")
+    assert short < full
+    with root_agent_module._claim_writes(workspace, [{"claim_id": "other", "write_paths": ["b"]}],
+                                        root_agent_module._DispatchScope(root_agent_module._DispatchBudget())):
+        busy, ok = (await collect(task_names=["b", "a"]))["tasks"]
+        assert busy["status"] == "collection_error" and "conflict" in busy["error"]
+        assert ok == confirmed["tasks"][0]
+    (workspace / "b").write_text("changed\n")
+    unchanged, changed, conflict = (await collect(task_names=["a", "b", "c"]))["tasks"]
+    assert unchanged == confirmed["tasks"][0]
+    assert changed["results"][0]["application"] == "applied_changed"
+    assert conflict["status"] == "conflict" and conflict["results"][0]["conflict_reason"] == "source_changed"
+    assert (workspace / "c").read_text() == "local\n"
+
+
+@pytest.mark.asyncio
+async def test_mcp_background_independent_results_cancel_and_recheck(root_context):
+    session, _ = root_context
+    entered, stopped = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def run(name, task_prompt, worktree, **kwargs):
+        calls.append(task_prompt)
+        if task_prompt == "Perform slow":
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+        if task_prompt == "Perform fast":
+            await entered.wait()
+            (worktree / "fast").write_text("proposal\n")
+        if task_prompt == "Perform new":
+            (worktree / "slow").write_text("replacement\n")
+        return task_prompt
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    batch = [_job("slow", "new_worker", "slow"), _job("fast", "codex", "fast")]
+    start = await send("start", *batch, action="start")
+    assert [item["task_name"] for item in start["tasks"]] == ["slow", "fast"]
+    assert await send("start", *batch, action="start") == start
+    try:
+        fast = await send("collect", action="result", task_name="fast", wait_seconds=5)
+        assert fast["status"] == "completed" and "+proposal" in fast["results"][0]["patch"]
+        replies = await asyncio.wait_for(send("group", action="result", task_names=["slow", "fast"]), 5)
+        pending, ready = replies["tasks"]
+        assert pending["task_name"] == "slow" and pending["status"] == "running"
+        assert ready == fast
+        assert not stopped.is_set()
+        assert (await send("slow?", action="status", task_name="slow"))["status"] == "running"
+        assert (await send("poll", action="result", task_name="slow"))["status"] == "running"
+        poll = asyncio.create_task(send("wait", action="result", task_name="slow", wait_seconds=10))
+        await asyncio.sleep(0)
+        poll.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await poll
+        assert not stopped.is_set()
+        with pytest.raises(ValueError, match="conflict"):
+            await send("overlap", _job("other", "codex", "slow"), action="start")
+        (workspace / "fast").write_text("local\n")
+        stale = await send("again", action="result", task_name="fast")
+        assert stale["status"] == "conflict" and stale["results"][0]["patch"] is None
+        assert await send("summary", action="status", task_name="fast") == {
+            "task_name": "fast", "status": "conflict"}
+        grouped = await send("busy", action="result", task_names=["slow", "fast"])
+        assert grouped["tasks"][1]["results"][0]["conflict_reason"] == "source_changed"
+        assert "应用情况待核对" in session.exec(select(AgentSession).where(
+            AgentSession.task_name == "fast")).one().latest_message
+        assert len(calls) == 2 and (workspace / "fast").read_text() == "local\n"
+    finally:
+        await send("stop", action="cancel", task_name="slow")
+        cancelled = await send("end", action="result", task_name="slow", wait_seconds=5)
+    assert stopped.is_set() and cancelled["status"] == "cancelled"
+    assert (await send("reuse", _job("new", "codex", "slow")))["success"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_background_reservations_are_atomic_even_before_start(root_context):
+    calls = []
+
+    async def run(name, task_prompt, **kwargs):
+        calls.append(task_prompt)
+        (kwargs["worktree"] / "file.py").write_text("replacement\n")
+        return "ok"
+
+    _, _, send = _dispatch_fixture(root_context, "claude_code", run)
+    job = _job("writer", "codex", "file.py")
+    with pytest.raises(ValueError, match="conflict"):
+        await send("bad", job, _job("duplicate", "codex", "FILE.py"), action="start")
+    await send("launch", job, action="start")
+    with pytest.raises(ValueError, match="already used"):
+        await send("reuse", job, action="start")
+    assert (await send("stop", action="cancel", task_name="writer"))["status"] == "cancelling"
+    assert (await send("result", action="result", task_name="writer", wait_seconds=2))["status"] == "cancelled"
+    assert (await send("after", _job("replacement", "codex", "file.py")))["success"]
+    assert calls == ["Perform replacement"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_context", ["pooled"], indirect=True)
+async def test_mcp_waiting_workers_release_pool_connections(root_context):
+    session, _ = root_context
+    db = session.get_bind()
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def run(name, mcp_endpoint, **kwargs):
+        calls.append(name)
+        if name == "codex":
+            started = await _worker_call(mcp_endpoint, "delegate_tasks", action="start",
+                                         tasks=[_job("child", "new_worker")])
+            assert not started["isError"]
+            reply = await _worker_call(mcp_endpoint, "delegate_tasks", action="result",
+                                       task_name="child", wait_seconds=5)
+            return json.loads(reply["content"][0]["text"])["results"][0]["message"]
+        entered.set()
+        await release.wait()
+        return "verified"
+
+    _, _, send = _dispatch_fixture(root_context, "dsh", run)
+    baseline = db.pool.checkedout()
+    await send("launch", _job("parent", "codex"), action="start")
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        held = db.pool.checkedout()
+        with Session(db) as reader:
+            running = {row.task_name: row.status for row in reader.exec(select(AgentSession))}
+    finally:
+        release.set()
+        result = await send("collect", action="result", task_name="parent", wait_seconds=10)
+    assert held == baseline
+    assert running == {"parent": "running", "child": "running"}
+    assert result["status"] == "completed" and result["results"][0]["message"] == "verified"
+    assert (await send("again", action="result", task_name="parent"))["status"] == "completed"
+    assert calls == ["codex", "new_worker"]
+    with Session(db) as reader:
+        assert {row.task_name: row.status for row in reader.exec(select(AgentSession))} == {
+            "parent": "completed", "child": "completed"
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_close", [False, True])
+async def test_mcp_background_child_ownership_and_shutdown(root_context, cancel_during_close):
+    started, cleaned = asyncio.Event(), asyncio.Event()
+    closing, release = asyncio.Event(), asyncio.Event()
+    endpoints = []
+
+    async def run(name, task_prompt, mcp_endpoint, **kwargs):
+        endpoints.append(mcp_endpoint["url"])
+        if task_prompt == "Perform parent":
+            reply = await _worker_call(mcp_endpoint, "delegate_tasks", action="start",
+                                       tasks=[_job("child", "new_worker"), _job("independent", "dsh")])
+            assert not reply["isError"]
+            assert json.loads(reply["content"][0]["text"])["completion_delivery"] == "next_mcp_reply"
+            await asyncio.wait_for(started.wait(), 5)
+            denied = await _worker_call(mcp_endpoint, "delegate_tasks", action="cancel", task_name="parent")
+            assert denied["isError"]
+            with pytest.raises(ValueError, match="Unknown task_name"):
+                await send("wrong", action="cancel", task_name="child")
+            collected = await _worker_call(mcp_endpoint, "delegate_tasks", action="result",
+                                           task_name="independent", wait_seconds=5)
+            assert json.loads(collected["content"][0]["text"])["results"][0]["message"] == "ok"
+            return "parent finished"
+        if task_prompt == "Perform child":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closing.set()
+                await release.wait()
+                cleaned.set()
+        return "ok"
+
+    _, _, send = _dispatch_fixture(root_context, "dsh", run)
+    await send("launch", _job("parent", "codex"), action="start")
+    try:
+        await asyncio.wait_for(closing.wait(), 5)
+        if cancel_during_close:
+            cancel = await send("cancel", action="cancel", task_name="parent")
+            assert cancel["status"] == "cancelling"
+            await asyncio.sleep(0)
+    finally:
+        release.set()
+    parent = await send("collect", action="result", task_name="parent", wait_seconds=10)
+    assert parent["status"] == ("cancelled" if cancel_during_close else "completed"), parent
+    assert cleaned.is_set()
+    async with httpx.AsyncClient(trust_env=False) as client:
+        for endpoint in endpoints:
+            with pytest.raises(httpx.ConnectError):
+                await client.get(endpoint)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["codex", "test_agent"])
+async def test_agent_history_native_turns_and_reused_threads(root_context, provider):
+    from mac_system.core.agent_history import render_agent_history
+    from mac_system.models import AgentTurnRecord
+
+    session, engine = root_context
+    project = "proj-root"
+    if provider == "test_agent":
+        engine.lead_runtime_registry.register(
+            provider, lambda ctx: None, display_name="Custom",
+            capabilities=LeadCapabilities(cumulative_usage=True, native_children=True),
+        )
+    engine.store.ensure(project, provider=provider)
+    engine.store.set_native_thread(project, "root-thread")
+    timing = engine._turn_timings[project] = _TurnTiming(
+        scheduled=1, run_started=1, root_thread_id="root-thread", provider=provider,
+    )
+    engine._update_progress(project, label="并行处理")
+
+    async def emit(kind, turn_id, thread="child-a", **payload):
+        await engine._on_event(project, AgentEvent(kind, thread, turn_id, payload))
+
+    await emit("item/completed", "r", "root-thread", item={
+        "type": "subAgentActivity", "kind": "started", "agentThreadId": "child-a",
+        "agentPath": "/root/check",
+    })
+    await emit("item/completed", "r", "root-thread", item={
+        "type": "collabAgentToolCall", "tool": "spawnAgent", "receiverThreadIds": ["child-a"],
+        "prompt": "检查文档 token=HIDDEN", "status": "completed",
+    })
+    for turn, total in (("one", 300), ("two", 450)):
+        await emit("turn/started", turn, turn={"id": turn})
+        await emit("item/completed", turn, item={
+            "type": "agentMessage", "phase": "commentary", "text": "核对" + turn,
+        })
+        await emit("item/completed", turn, item={
+            "type": "commandExecution", "aggregatedOutput": "原始工具输出",
+        })
+        await emit("thread/tokenUsage/updated", turn, tokenUsage={"total": {"totalTokens": total}})
+        await emit("item/completed", turn, item={
+            "type": "agentMessage", "phase": "final_answer", "text": "结论" + turn + " access_token=HIDDEN",
+        })
+        for _ in range(2):
+            await emit("turn/completed", turn, turn={"id": turn, "status": "completed"})
+    assert timing.token_latest is None
+    assert "检查文档" not in str(timing.profile(status="completed", turn_id="r"))
+    assert session.exec(select(ProjectHistoryRound)).all() == []
+    with Session(session.get_bind()) as fresh:
+        tasks = fresh.exec(select(AgentTurnRecord).order_by(AgentTurnRecord.turn_id)).all()
+        assert {t.provider for t in tasks} == {provider}
+        assert [(t.turn_id, t.tokens) for t in tasks] == [("one", 300), ("two", 150)]
+        title = engine.lead_runtime_registry.display_name(provider)
+        assert f"{title} 子 Agent" in _progress_card_body(engine._progress[project])
+        assert "检查文档" in tasks[0].objective and tasks[1].objective == "首条进度 · 核对two"
+        history = render_agent_history(fresh, project)
+        assert "结论one" in history and "结论two" in history and "/root/check" in history
+        assert "HIDDEN" not in str(tasks) and "原始工具输出" not in str(tasks)
+        assert "450 Token" in render_agent_history(fresh, project, stats=True)
+
+
+def test_agent_history_legacy_patch_has_no_delivery_evidence(root_context):
+    from mac_system.core.agent_history import render_agent_history
+
+    session, engine = root_context
+    project = "proj-root"
+    row = AgentSession(id="old", task_name="old", provider="codex", project_id=project,
+                       root_agent_session_id=engine.store.ensure(project).id, access="workspace_write",
+                       objective="write", status="conflict", latest_message="成果未采纳",
+                       result=dict(integration="conflict", conflict_reason="source_changed", patch="secret patch"))
+    session.add(row)
+    session.commit()
+    for stats in (False, True):
+        page = render_agent_history(session, project, stats=stats)
+        assert "应用情况待核对" in page and "未采纳" not in page and "secret patch" not in page
+    assert row.result["integration"] == "conflict" and row.latest_message == "成果未采纳"
+
+
+def test_agent_history_legacy_rounds_and_conflict_stats(root_context):
+    from datetime import datetime, timedelta
+    from mac_system.core.agent_history import render_agent_history
+    from mac_system.models import AgentSession, EventLog
+
+    session, engine = root_context
+    project = "proj-root"
+    start = datetime(2026, 1, 1)
+    root = engine.store.ensure(project)
+    for i, mark in enumerate(["conflict", "needs_validation", "pending", "interrupted", None]):
+        session.add(AgentSession(
+            id=f"job-{i}", task_name=f"task-{i}", provider="claude_code", project_id=project,
+            root_agent_session_id=root.id, access="read_only", objective="核对数据 @all <at id=all> token=HIDDEN",
+            status="failed" if mark is None else "completed",
+            latest_message="同文件修改" if i == 0 else "内部日志",
+            result={"integration": mark, "message": "候选已生成" if mark else "内部日志",
+                    "cost": {"total_tokens": 1000, "estimated_cost_usd": 0.125} if i < 2 else {}},
+            created_at=start + timedelta(seconds=i), updated_at=start + timedelta(seconds=i+10),
+        ))
+    session.add(ProjectHistoryRound(
+        id="legacy", project_id=project, sequence=1, native_turn_id="historical",
+        user_instructions=[{"text": "原始请求"}], report_content="已交付", report_status="completed",
+        started_at=start - timedelta(minutes=1), completed_at=start,
+    ))
+    for p, tokens in [(project, 321), ("foreign", 888)]:
+        session.add(EventLog(project_id=p, level="INFO", message="Root turn performance",
+                             meta={"profile_type": "root_turn_timing", "turn_id": "historical",
+                                   "token_usage": {"totalTokens": tokens}}))
+    session.commit()
+    page = render_agent_history(session, project)
+    for fragment in ("冲突，成果未采纳", "同文件修改", "待应用和验证", "检查中断", "待冲突检查",
+                     "执行失败", "10.0 秒", "1,000 Token", "$0.125000", "金额未报", "/agents history 2"):
+        assert fragment in page
+    for fragment in ("HIDDEN", "原始请求", "<at", "@all", "内部日志"):
+        assert fragment not in page
+    second = render_agent_history(session, project, page=2)
+    assert "原始请求" in second and "已交付" in second and "321 Token" in second
+    assert "助手未记录" in second and "888" not in second
+    stats = render_agent_history(session, project, stats=True)
+    assert "2,000 Token" in stats and "$0.250000（2/5 项）" in stats
+    assert "冲突，成果未采纳 1" in stats and "321 Token" in stats and "888" not in stats
+    assert "暂无任务记录" in render_agent_history(session, "foreign")
+
+
+@pytest.mark.asyncio
+async def test_mcp_writer_verifies_corrected_export_before_return(root_context):
+    from mac_system.agents.runtime import CodexRuntime
+    from mac_system.agents.verification_shell import AVAILABLE
+    if not AVAILABLE:
+        pytest.skip("requires macOS sandbox-exec")
+    _, engine = root_context
+    checks = []
+
+    async def run(name, worktree, mcp_endpoint, system_prompt, **kwargs):
+        assert mcp_endpoint["verify_shell"] and "verify_shell" in system_prompt
+        assert "rerun affected checks" in system_prompt and "skipped or blocked" in system_prompt
+        assert mcp_endpoint["write_file"]
+        for value in ("wrong", "correct"):
+            edited = await _worker_call(mcp_endpoint, "write_file", path="export.py", content=f"print({value!r})\n")
+            assert not edited["isError"]
+            result = await _worker_call(mcp_endpoint, "verify_shell", command=(
+                'set -e; test ! -e "$TMPDIR/out"; python3 export.py > "$TMPDIR/out"; '
+                'grep -qx correct "$TMPDIR/out"'))
+            checks.append(json.loads(result["content"][0]["text"])["exit_code"])
+        return "export checked"
+
+    workspace, _, send = _dispatch_fixture(root_context, "claude_code", run)
+    engine.runtime.providers["codex"].delegation_tools = CodexRuntime.delegation_tools
+    reply = await send("export", {**_job("export", "codex", "export.py"), "requires": ["shell"]})
+    assert reply["success"], reply["results"][0].get("error")
+    assert checks == [1, 0]
+    patch = reply["results"][0]["patch"]
+    assert "correct" in patch and "wrong" not in patch and "TMPDIR" not in patch
+    assert not (workspace / "export.py").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer,shell,available", [(False, True, True), (True, False, True), (True, True, False)])
+async def test_mcp_native_worker_gets_no_unrequested_verifier(root_context, monkeypatch, writer, shell, available):
+    from mac_system.agents import verification_shell
+    monkeypatch.setattr(verification_shell, "AVAILABLE", available)
+    _, engine = root_context
+
+    async def run(name, mcp_endpoint, system_prompt, worktree, **kwargs):
+        assert not mcp_endpoint.get("verify_shell") and "verify_shell" not in system_prompt
+        assert bool(mcp_endpoint.get("write_file")) == writer
+        assert ("rerun affected checks" in system_prompt) == writer
+        denied = await _worker_call(mcp_endpoint, "verify_shell", command="true")
+        assert denied["isError"]
+        if writer:
+            (worktree / "answer").write_text("result")
+        return "done"
+
+    _, _, send = _dispatch_fixture(root_context, "codex", run)
+    engine.runtime.providers["new_worker"].delegation_tools = ("shell",)
+    job = _job("check", "new_worker", *(["answer"] if writer else []))
+    reply = await send("check", {**job, "requires": ["shell"] if shell else []})
+    assert reply["success"], reply["results"][0].get("error")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer", [False, True])
+async def test_mcp_verification_shell(root_context, monkeypatch, writer):
+    from mac_system.agents.runtime import ClaudeCodeRuntime
+    from mac_system.agents.verification_shell import AVAILABLE
+    if not AVAILABLE:
+        assert "shell" not in ClaudeCodeRuntime.delegation_tools
+        pytest.skip("requires macOS sandbox-exec")
+    assert "shell" in ClaudeCodeRuntime.delegation_tools
+    monkeypatch.setenv("MAC_MCP_TOKEN", "service-example")
+    _, engine = root_context
+    seen = []
+
+    async def run(name, worktree, mcp_endpoint, **kwargs):
+        assert worktree != workspace
+        assert mcp_endpoint["verify_shell"] and "verify_shell" in kwargs["system_prompt"]
+        assert not (worktree / ".env").exists()
+        edited = await _worker_call(mcp_endpoint, "write_file", path="answer", content="edited")
+        assert bool(edited.get("isError")) == (not writer)
+        check = await _worker_call(mcp_endpoint, "verify_shell", command=(
+            'set -e; test -z "$MAC_MCP_TOKEN"; echo tmp > "$TMPDIR/check"; '
+            'python3 -c \'from pathlib import Path; print(Path("answer").read_text())\''))
+        data = json.loads(check["content"][0]["text"])
+        assert data["exit_code"] == 0, data
+        assert data["output"].strip() == ("edited" if writer else "original")
+        for command in ('echo bad > answer', f'cat "{workspace}/outside"', f'echo bad > "{workspace}/bad"',
+                        """python3 -c 'import socket; socket.socket().bind(("127.0.0.1", 0))'"""):
+            check = await _worker_call(mcp_endpoint, "verify_shell", command=command)
+            data = json.loads(check["content"][0]["text"])
+            assert data["exit_code"] != 0, (command, data)
+        seen.append(worktree)
+        return "checked"
+
+    workspace, roster, send = _dispatch_fixture(root_context, "codex", run)
+    worker = engine.runtime.providers["claude_code"]
+    worker.delegation_tools = ClaudeCodeRuntime.delegation_tools
+    worker.verification_via_mcp = ClaudeCodeRuntime.verification_via_mcp
+    (workspace / "answer").write_text("original")
+    (workspace / ".env").write_text("excluded")
+    (workspace / "outside").write_text("outside")
+    task = _job("verify", "claude_code", *(["answer"] if writer else []))
+    reply = await send("one", {**task, "requires": ["shell"]})
+    assert reply["success"], reply["results"][0].get("error")
+    assert bool(reply["results"][0]["patch"]) == writer
+    assert seen and not seen[0].exists()
+    assert (workspace / "answer").read_text() == "original" and not (workspace / "bad").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason,label", [
+    ("write_blocked", "写入失败"), ("no_changes", "未交回"), ("empty_only", "仅新增空文件"),
+    ("corrected", "待应用和验证"),
+])
+async def test_mcp_delivery_evidence_survives_restart(root_context, reason, label, monkeypatch):
+    from mac_system.agents.runtime import CodexRuntime
+    from mac_system.core.agent_history import render_agent_history
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    calls = []
+
+    async def execute(**kwargs):
+        calls.append(kwargs["task_prompt"])
+        if reason == "empty_only":
+            (kwargs["worktree"] / "draft").touch()
+        if reason == "corrected":
+            (kwargs["worktree"] / "draft").write_text("fixed")
+        tool = "write_file" if reason in ("write_blocked", "corrected") else "verify_shell"
+        event = dict(type="mcp_tool_call", server="mac", tool=tool, status="failed",
+                     error={"message": "private error"}, arguments={"content": "private data"})
+        events = [json.dumps({"type": "item.completed", "item": event})]
+        tools = CodexRuntime(Path("codex")).parse_events(events)[1]
+        assert "private" not in str(tools)
+        return AgentRuntimeResult(True, None, [], "", None, tool_calls=tools, raw_result="All done")
+
+    _, _, send = _dispatch_fixture(root_context, "codex", None)
+    monkeypatch.setattr(engine.runtime, "execute", execute)
+    history = engine.store.begin_turn(project.id, user_request="write").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    await send("start", _job("edit", "codex", "draft"), action="start")
+    reply = await send("result", action="result", task_name="edit", wait_seconds=5)
+    session.expire_all()
+    row = engine.store.get_agent(project.id, "edit")
+    assert row.result["execution_success"] and label in render_agent_history(session, project.id)
+    assert label in root_agent_module._collaboration_summary(engine._progress[project.id], final=True)
+    if reason == "corrected":
+        assert reply["success"] and reply["results"][0]["patch_id"]
+        return
+    assert row.status == reply["status"] == "failed" and row.result["integration"] == reason
+    assert not reply["success"] and reply["results"][0]["delivery"] == reason
+    assert reply["results"][0]["patch"] is None
+    assert all(secret not in str(row.result) for secret in ("private data", "private error"))
+    assert reply["results"][0]["empty_files"] == (["draft"] if reason == "empty_only" else [])
+    engine.store.set_turn(project.id, turn_id="turn2", status="running")
+    recovery = root_agent_module._DispatchRecovery("thread", history)
+    _, tool = engine._delegation_tools(project, recovery=recovery)
+    recovery.start("thread", "turn2")
+    try:
+        after = await tool.handler(dict(action="result", task_name="edit"),
+                                   ToolContext("thread", "turn2", "get", tool.name))
+        assert after == reply and len(calls) == 1
+    finally:
+        await recovery.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_mcp_apply_reviewed_patch_by_id(root_context, resumed):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    calls = []
+
+    async def run(name, worktree, task_prompt, **kwargs):
+        file = task_prompt.split()[-1]
+        calls.append(file)
+        if file != "reader":
+            (worktree / file).write_text("proposed\n")
+        return "checked"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    (workspace / "a").write_text("dirty\n")
+    history = engine.store.begin_turn(project.id, user_request="edit").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    await send("start", _job("a", "codex", "a", "unused"), _job("b", "claude_code", "b"),
+               _job("reader", "codex"), action="start")
+    summary = await send("list", action="result", task_name="a", summary_only=True, wait_seconds=5)
+    info = summary["results"][0]
+    assert "patch" not in info and "patch_base" not in info and info["changed_files"] == ["a"]
+    params = dict(action="apply", task_name="a", patch_id=info["patch_id"])
+    with pytest.raises(ValueError, match="review"):
+        await send("early", **params)
+    await send("reader", action="result", task_name="reader", wait_seconds=5)
+    with pytest.raises(ValueError, match="review"):
+        await send("readonly", **{**params, "task_name": "reader"})
+    b = await send("other", action="result", task_name="b", wait_seconds=5)
+    with pytest.raises(ValueError, match="review"):
+        await send("substitute", **{**params, "task_name": "b"})
+    recovery = root_agent_module._DispatchRecovery("thread", history)
+    if resumed:
+        engine.store.set_turn(project.id, turn_id="new", status="running")
+        _, tool = engine._delegation_tools(project, recovery=recovery)
+        recovery.start("thread", "new")
+
+        def send(key, **options):
+            return tool.handler(options, ToolContext("thread", "new", key, tool.name))
+
+        with pytest.raises(ValueError, match="review"):
+            await send("stale", **{**params, "task_name": "b", "patch_id": b["results"][0]["patch_id"]})
+    try:
+        result = await send("full", action="result", task_names=["a", "b"])
+        edit, other = [r["results"][0] for r in result["tasks"]]
+        assert edit["patch_id"] == info["patch_id"] and "-dirty" in edit["patch"]
+        with pytest.raises(ValueError, match="review"):
+            await send("forged", **{**params, "patch_id": "a" * 64})
+        with pytest.raises(ValueError, match="only"):
+            await send("extra", **params, wait_seconds=0)
+        assert (workspace / "a").read_text() == "dirty\n"
+        with root_agent_module._claim_writes(workspace, [{"claim_id": "parallel", "write_paths": ["a"]}],
+                                            root_agent_module._DispatchScope(root_agent_module._DispatchBudget())):
+            with pytest.raises(ValueError, match="conflict"):
+                await send("busy", **params)
+        receipt = await send("accept", **params)
+        assert receipt["success"] and receipt["application"] == "applied" and "proposed" not in str(receipt)
+        assert await send("repeat", **params) == receipt
+        assert (workspace / "a").read_text() == "proposed\n"
+        (workspace / "a").write_text("dirty\n")
+        stale = await send("revert", **params)
+        assert not stale["success"] and stale["application"] == "applied_changed"
+        assert (workspace / "a").read_text() == "dirty\n"
+        (workspace / "b").write_text("my concurrent edit")
+        conflict = await send("drift", action="apply", task_name="b", patch_id=other["patch_id"])
+        assert not conflict["success"] and conflict["conflicts"] == ["b"]
+        assert (workspace / "b").read_text() == "my concurrent edit"
+        assert sorted(calls) == ["a", "b", "reader"]
+    finally:
+        await recovery.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forecast", [True, False])
+async def test_shutdown_progress_drain_preserves_terminal_reports(root_context, monkeypatch, forecast):
+    from unittest.mock import AsyncMock
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-test"
+    engine.feishu_bridge = object()
+    session.commit()
+    engine.store.set_native_thread(project.id, "thread-1")
+    engine.store.begin_turn(project.id, user_request="continue")
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    state = engine._progress[project.id] = _ProgressState(0, 0, datetime.now().astimezone(), "running")
+    posted, done = [], asyncio.Event()
+
+    async def record(_, *, event_identity):
+        posted.append(event_identity)
+        await done.wait()
+
+    class RunningRoot:
+        active_turn_id = "turn"
+
+        async def interrupt(self, _):
+            engine._queue_progress_snapshot(project.id, event_identity="late-child")
+            done.set()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(engine, "_publish_progress_snapshot", record)
+    engine._queue_progress_snapshot(project.id, event_identity="sending")
+    await asyncio.sleep(0)
+    engine._queue_progress_snapshot(project.id, event_identity="superseded")
+    root_agent_module._ROOT_THREADS[project.id] = root_agent_module._RootHandle(
+        RunningRoot(), asyncio.get_running_loop(), "codex", engine=engine)
+    if forecast:
+        assert not await root_agent_module.pause_root_progress_for_restart()
+        engine._queue_progress_snapshot(project.id, event_identity="during-forecast")
+        assert state.restarting and not engine._pending_progress_delivery
+        assert not engine._progress_delivery_tasks[project.id].done()
+    await root_agent_module.close_root_threads()
+    assert state.restarting and posted == ["sending"] and not engine._pending_progress_delivery
+    assert not engine._progress_delivery_tasks
+    deliver = AsyncMock()
+    monkeypatch.setattr(root_agent_module, "deliver_card", deliver)
+    for status, queued, count in [("interrupted", True, 0), ("interrupted", False, 1),
+                                  ("completed", False, 2), ("failed", False, 3)]:
+        await engine._publish_turn_status(project, TurnResult("thread-1", "turn", status, None, ()),
+                                          restart_queued=queued, user_request="request", reports=[])
+        assert deliver.await_count == count
+
+
+@pytest.mark.asyncio
+async def test_restart_forecast_waits_for_foreign_loop_pause(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    owner = asyncio.new_event_loop()
+    service = asyncio.get_running_loop()
+    started, entered = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    order = []
+
+    def pause(project_id):
+        assert asyncio.get_running_loop() is owner
+        service.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        order.append(project_id)
+
+    engine = SimpleNamespace(_pause_progress_for_restart=pause)
+    stopped = asyncio.new_event_loop()
+    monkeypatch.setattr(root_agent_module, "_ROOT_THREADS", {
+        "worker": SimpleNamespace(engine=engine, loop=owner),
+        "offline": SimpleNamespace(engine=engine, loop=stopped),
+    })
+
+    async def forecast():
+        skipped = await root_agent_module.pause_root_progress_for_restart()
+        order.append("forecast")
+        return skipped
+
+    owner.call_soon(service.call_soon_threadsafe, started.set)
+    thread = threading.Thread(target=owner.run_forever)
+    thread.start()
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task = asyncio.create_task(forecast())
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not task.done() and not order
+        release.set()
+        assert await asyncio.wait_for(task, 2) == {"offline"}
+        assert order == ["worker", "forecast"]
+    finally:
+        release.set()
+        owner.call_soon_threadsafe(owner.stop)
+        thread.join(4)
+        owner.close()
+        stopped.close()

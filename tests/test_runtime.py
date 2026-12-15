@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 
@@ -36,6 +37,43 @@ def test_optional_nulls_are_omitted_without_changing_required_values():
     assert normalize_optional_nulls(
         {"required": None, "optional": None}, schema
     ) == {"required": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer", [True, False])
+@pytest.mark.parametrize("shell", [True, False])
+async def test_claude_mcp_grants_only_callers_tools(tmp_path, monkeypatch, writer, shell):
+    runtime = ClaudeCodeRuntime(Path("claude"))
+    endpoint = {"headers": [{"value": "Bearer private-test-value"}], "url": "http://local.test"}
+
+    if shell:
+        endpoint["verify_shell"] = True
+
+    async def capture(*args, **kwargs):
+        assert "--dangerously-skip-permissions" not in args
+        assert args[args.index("--tools") + 1] == "Read"
+        assert args[args.index("--permission-mode") + 1] == "dontAsk"
+        assert "--strict-mcp-config" in args
+        expected = {"Read", "mcp__mac__list_agents", "mcp__mac__delegate_tasks"}
+        if shell:
+            expected.add("mcp__mac__verify_shell")
+        if writer:
+            expected.add("mcp__mac__write_file")
+        assert set(args[args.index("--allowedTools") + 1].split(",")) == expected
+        assert "private-test-value" not in " ".join(args)
+        assert kwargs["env"]["MAC_MCP_TOKEN"] == "private-test-value"
+        raise RuntimeError("command captured")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+
+    async def invoke(tools):
+        await runtime._run_session("external", "task", tmp_path / "s", tmp_path, None, tools, [], 30,
+                                   mcp_endpoint=endpoint)
+
+    with pytest.raises(ValueError, match="permissions"):
+        await invoke([])
+    with pytest.raises(RuntimeError, match="command captured"):
+        await invoke(["Read", "Edit", "Write", "Bash"] if writer else ["Read"])
 
 
 def test_claude_command_is_isolated_and_capability_scoped():
@@ -294,3 +332,18 @@ async def test_fake_runtime_is_deterministic(tmp_path):
     )
     assert result.success
     assert result.output_json["reply"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_verification_shell_bounds_and_unavailable(tmp_path, monkeypatch):
+    from mac_system.agents import verification_shell as shell
+
+    if shell.AVAILABLE:
+        data = await shell.verify_shell(tmp_path, "python3 -c 'print(40000 * chr(97))'; exit 9", 10)
+        assert data["truncated"] and len(data["output"]) <= 32768 and data["exit_code"] == 9
+        with pytest.raises(ValueError, match="deadline"):
+            await shell.verify_shell(tmp_path, "sleep 10", 0.2)
+    monkeypatch.setattr(shell, "AVAILABLE", False)
+    with pytest.raises(ValueError, match="unavailable"):
+        await shell.verify_shell(tmp_path, "echo bad > bad", 1)
+    assert not (tmp_path / "bad").exists()

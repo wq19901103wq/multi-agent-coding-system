@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, update
+from sqlalchemy.orm import load_only
 from sqlmodel import Session, select
 
 from mac_system.config import get_settings, path_within_allowed_bind_roots
@@ -834,6 +835,7 @@ class ProjectService:
         execution_status: str = "not_applicable",
         execution_rounds: int = 0,
         acceptance_criteria: list[str] | None = None,
+        commit: bool = True,
     ) -> ProjectDecision:
         row = ProjectDecision(
             id=generate_id("decision"),
@@ -865,8 +867,9 @@ class ProjectService:
             ][:12],
         )
         self.session.add(row)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
         return row
 
     def get_project_decision(self, decision_id: str) -> ProjectDecision | None:
@@ -1076,10 +1079,11 @@ class ProjectService:
         reply_context: dict[str, Any] | None = None,
         native_thread_id: str | None = None,
         started_at: datetime | None = None,
+        commit: bool = True,
     ) -> ProjectHistoryRound:
         """Open one durable instruction/result round without execution detail."""
 
-        self._bootstrap_project_history(project_id)
+        self._bootstrap_project_history(project_id, commit=commit)
         now = started_at or _now()
         request = redact_text(str(user_request or "").strip())
         instruction = {
@@ -1107,8 +1111,9 @@ class ProjectService:
             updated_at=now,
         )
         self.session.add(row)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
         return row
 
     def append_project_history_instruction(
@@ -1166,7 +1171,7 @@ class ProjectService:
         return result
 
     def finish_unreported_project_history_round(
-        self, round_id: str, *, status: str = "missing_report"
+        self, round_id: str, *, status: str = "missing_report", commit: bool = True
     ) -> ProjectHistoryRound | None:
         row = self.session.get(ProjectHistoryRound, round_id)
         if row is None or row.report_status != "pending":
@@ -1175,7 +1180,8 @@ class ProjectService:
         row.completed_at = _now()
         row.updated_at = _now()
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return row
 
     def record_project_history_report(
@@ -1190,26 +1196,32 @@ class ProjectService:
         fallback_user_request: str = "",
         request_origin: str = "human",
         parent_decision_id: str | None = None,
+        report_staged_at: datetime | None = None,
+        commit: bool = True,
     ) -> ProjectHistoryRound:
-        """Attach one delivered logical report to its active project round."""
+        """Attach a logical report to its original project round."""
 
         root = self.session.exec(
             select(RootAgentSession).where(
                 RootAgentSession.project_id == project_id
             )
         ).first()
-        row = (
-            self.session.get(ProjectHistoryRound, root.active_history_round_id)
-            if root is not None and root.active_history_round_id
-            else None
-        )
-        if row is None and native_turn_id:
+        row = None
+        if native_turn_id:
             row = self.session.exec(
                 select(ProjectHistoryRound).where(
                     ProjectHistoryRound.project_id == project_id,
                     ProjectHistoryRound.native_turn_id == native_turn_id,
                 )
             ).first()
+        if row is None and root is not None and root.active_history_round_id:
+            active = self.session.get(ProjectHistoryRound, root.active_history_round_id)
+            if (
+                active is not None
+                and active.native_turn_id in {None, native_turn_id}
+                and (report_staged_at is None or active.started_at <= report_staged_at)
+            ):
+                row = active
         if row is None:
             row = self.begin_project_history_round(
                 project_id,
@@ -1217,9 +1229,10 @@ class ProjectService:
                 request_origin=request_origin,
                 parent_decision_id=parent_decision_id,
                 native_thread_id=(root.native_thread_id if root is not None else None),
+                commit=False,
             )
         row.native_turn_id = native_turn_id or row.native_turn_id
-        if root is not None and root.native_thread_id:
+        if root is not None and root.native_thread_id and not row.native_thread_id:
             row.native_thread_id = root.native_thread_id
         row.report_title = redact_text(str(title or ""))
         row.report_content = redact_text(str(content or ""))
@@ -1232,35 +1245,35 @@ class ProjectService:
             root.active_history_round_id = None
             root.updated_at = _now()
             self.session.add(root)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
         return row
 
-    def _bootstrap_project_history(self, project_id: str) -> None:
+    def _bootstrap_project_history(self, project_id: str, *, commit: bool = True) -> None:
         """Recover pre-projection rounds from durable delivered-review jobs."""
 
-        known_turn_ids = {
-            str(value)
-            for value in self.session.exec(
-                select(ProjectHistoryRound.native_turn_id).where(
-                    ProjectHistoryRound.project_id == project_id,
-                    ProjectHistoryRound.native_turn_id.is_not(None),
-                )
-            ).all()
-            if value
-        }
+        # Exclude archived reviews before loading their JSON payloads. A pending
+        # round can have a null turn ID, which must not suppress legacy rows.
+        archived = select(ProjectHistoryRound.native_turn_id).where(
+            ProjectHistoryRound.project_id == project_id,
+            ProjectHistoryRound.native_turn_id.is_not(None),
+        )
         reviews = list(
             self.session.exec(
                 select(ProjectOwnerReview)
                 .where(
                     ProjectOwnerReview.project_id == project_id,
                     ProjectOwnerReview.native_turn_id.is_not(None),
+                    ProjectOwnerReview.native_turn_id.not_in(archived),
                     ProjectOwnerReview.request_item_id.like("report:%"),
                 )
                 .order_by(ProjectOwnerReview.created_at)
             ).all()
         )
-        added = False
+        if not reviews:
+            return
+        known_turn_ids: set[str] = set()
         sequence = self._next_project_history_sequence(project_id)
         for review in reviews:
             turn_id = str(review.native_turn_id or "")
@@ -1303,9 +1316,28 @@ class ProjectService:
             self.session.add(row)
             known_turn_ids.add(turn_id)
             sequence += 1
-            added = True
-        if added:
+        if known_turn_ids and commit:
             self.session.commit()
+
+    def recent_human_history_rounds(self, project_id: str) -> list[ProjectHistoryRound]:
+        """Read the latest five rounds with human input, including mid-turn steers."""
+        self._bootstrap_project_history(project_id)
+        query = (
+            select(ProjectHistoryRound)
+            .where(ProjectHistoryRound.project_id == project_id)
+            .options(load_only(ProjectHistoryRound.id, ProjectHistoryRound.user_instructions))
+            .order_by(ProjectHistoryRound.sequence.desc())
+            .execution_options(yield_per=12)
+        )
+        recent = []
+        with self.session.exec(query) as rows:
+            for row in rows:
+                if any(isinstance(item, dict) and str(item.get("origin") or "").startswith("human")
+                       for item in row.user_instructions or []):
+                    recent.append(row)
+                    if len(recent) == 5:
+                        break
+        return recent
 
     def get_project_history_rounds(
         self,
@@ -1459,6 +1491,8 @@ class ProjectService:
         report_card: dict[str, Any] | None = None,
         request_origin: str = "human",
         parent_decision_id: str | None = None,
+        history_round: ProjectHistoryRound | None = None,
+        commit: bool = True,
     ) -> ProjectOwnerReview:
         """Persist Owner post-processing before releasing the project turn."""
 
@@ -1467,9 +1501,8 @@ class ProjectService:
         )
         if existing is not None:
             existing_payload = dict(existing.input_payload or {})
-            history_round = None
             history_round_id = str(existing_payload.get("history_round_id") or "")
-            if history_round_id:
+            if history_round is None and history_round_id:
                 history_round = self.session.get(ProjectHistoryRound, history_round_id)
             if native_turn_id and history_round is None:
                 existing_card = existing_payload.get("report_card")
@@ -1494,6 +1527,7 @@ class ProjectService:
                     parent_decision_id=(
                         existing.parent_decision_id or parent_decision_id
                     ),
+                    commit=False,
                 )
             if history_round is not None:
                 # A restart/recovery is only the transport that resumes a turn.
@@ -1509,10 +1543,10 @@ class ProjectService:
                 }
                 existing.updated_at = _now()
                 self.session.add(existing)
-                self.session.commit()
+                if commit:
+                    self.session.commit()
             return existing
-        history_round = None
-        if native_turn_id:
+        if native_turn_id and history_round is None:
             color = (
                 str(report_card.get("color") or "")
                 if isinstance(report_card, dict)
@@ -1528,6 +1562,7 @@ class ProjectService:
                 fallback_user_request=user_request,
                 request_origin=request_origin,
                 parent_decision_id=parent_decision_id,
+                commit=False,
             )
         effective_request_origin = (
             history_round.request_origin if history_round is not None else request_origin
@@ -1559,8 +1594,9 @@ class ProjectService:
             },
         )
         self.session.add(row)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
         return row
 
     def list_recoverable_project_owner_reviews(
@@ -2257,7 +2293,7 @@ class ProjectService:
         existing = self.get_project_policies(project_id)
         active_by_id = {row.id: row for row in existing}
         active_by_content = {row.content.casefold(): row for row in existing}
-        seen = {row.content.casefold() for row in existing}
+        corrected = False
         added: list[ProjectPolicy] = []
         for observation in observations[:20]:
             content = " ".join(
@@ -2271,7 +2307,8 @@ class ProjectService:
             )
             if not content or not evidence or not observation_ref:
                 continue
-            if content.casefold() in seen:
+            current = active_by_content.get(content.casefold())
+            if current is not None and current.status != "active":
                 continue
             raw_replaces = observation.get("replaces") or []
             if isinstance(raw_replaces, str):
@@ -2286,8 +2323,46 @@ class ProjectService:
                 superseded = active_by_id.get(replacement_ref) or active_by_content.get(
                     replacement_ref.casefold()
                 )
-                if superseded is not None and superseded not in superseded_rows:
+                if (
+                    superseded is not None
+                    and superseded is not current
+                    and superseded.status == "active"
+                    and observation.get("kind") != "inferred"
+                    and superseded not in superseded_rows
+                ):
                     superseded_rows.append(superseded)
+            # A correction can reaffirm an existing rule while retiring others.
+            if current is not None:
+                if not superseded_rows:
+                    continue
+                if current.kind != "explicit" and observation.get("kind", "explicit") == "explicit":
+                    # Keep inferred or legacy evidence separate from the new grant.
+                    superseded_rows.append(current)
+                    current = None
+            for superseded in superseded_rows:
+                superseded.status = "superseded"
+                superseded.updated_at = _now()
+            if current is not None:
+                current.supersedes_id = current.supersedes_id or superseded_rows[0].id
+                prior_refs = current.supersedes_refs or []
+                current.supersedes_refs = list(
+                    dict.fromkeys([*prior_refs, *(item.id for item in superseded_rows)])
+                )
+                incoming = observation.get("source_context") or {}
+                if isinstance(incoming, dict) and incoming.get("supporting_sources"):
+                    context = dict(current.source_context or {})
+                    sources = list(context.get("supporting_sources") or [
+                        {**context, "source_ref": current.source_ref, "original_text": current.evidence}
+                    ])
+                    known = {item.get("source_ref") for item in sources if isinstance(item, dict)}
+                    context["supporting_sources"] = sources + [
+                        item for item in incoming["supporting_sources"]
+                        if isinstance(item, dict) and item.get("source_ref") not in known
+                    ]
+                    current.source_context = context
+                current.updated_at = _now()
+                corrected = True
+                continue
             source_context = observation.get("source_context")
             source_context = (
                 dict(source_context) if isinstance(source_context, dict) else {}
@@ -2337,15 +2412,10 @@ class ProjectService:
                 supersedes_id=(superseded_rows[0].id if superseded_rows else None),
                 supersedes_refs=[item.id for item in superseded_rows],
             )
-            for superseded in superseded_rows:
-                superseded.status = "superseded"
-                superseded.updated_at = _now()
-                self.session.add(superseded)
             self.session.add(row)
             added.append(row)
-            seen.add(content.casefold())
             active_by_content[content.casefold()] = row
-        if added:
+        if added or corrected:
             self.session.commit()
             for row in added:
                 self.session.refresh(row)
@@ -2430,9 +2500,9 @@ class ProjectService:
 
         existing = self.get_owner_memories(open_id, project_id=project_id)
         active_by_id = {row.id: row for row in existing}
-        active_by_content = {row.content.casefold(): row for row in existing}
-        seen = {
-            (row.scope, (row.project_id or ""), row.content.casefold()) for row in existing
+        by_scope = {
+            (row.scope, row.project_id or "", row.content.casefold()): row
+            for row in existing
         }
         added: list[UserOwnerMemory] = []
         for observation in observations[:10]:
@@ -2447,54 +2517,48 @@ class ProjectService:
             key = (scope, scoped_project or "", content.casefold())
             if not content or not evidence:
                 continue
-            if key in seen:
-                existing_row = next(
-                    (
-                        row for row in existing
-                        if row.scope == scope
-                        and (row.project_id or "") == (scoped_project or "")
-                        and row.content.casefold() == content.casefold()
-                    ),
-                    None,
-                )
-                if existing_row is not None:
-                    refs = list(existing_row.source_refs or [existing_row.source_ref])
-                    new_refs = observation.get("source_refs") or [source_ref]
-                    for ref in new_refs:
-                        normalized_ref = str(ref or "").strip()
-                        if normalized_ref and normalized_ref not in refs:
-                            refs.append(normalized_ref)
-                    existing_row.source_refs = refs[-20:]
-                    existing_row.reinforcement_count = max(
-                        1, int(existing_row.reinforcement_count or 1)
-                    ) + 1
-                    existing_row.confidence = (
-                        "high"
-                        if existing_row.reinforcement_count >= 2
-                        or str(observation.get("confidence") or "") == "high"
-                        else existing_row.confidence
-                    )
-                    if str(observation.get("learning_type") or "explicit") == "explicit":
-                        existing_row.learning_type = "explicit"
-                    existing_row.updated_at = _now()
-                    self.session.add(existing_row)
+            existing_row = by_scope.get(key)
+            if existing_row is not None and existing_row.status != "active":
                 continue
-            replaces = " ".join(
-                str(observation.get("replaces") or "").split()
-            )[:500]
-            superseded = (
-                active_by_id.get(replaces)
-                or active_by_content.get(replaces.casefold())
-                if replaces
-                else None
+            replaces = " ".join(str(observation.get("replaces") or "").split())[:500]
+            superseded = active_by_id.get(replaces) or by_scope.get(
+                (scope, scoped_project or "", replaces.casefold())
             )
             if superseded is not None and (
-                superseded.scope != scope
+                superseded is existing_row
+                or superseded.status != "active"
+                or observation.get("learning_type") == "repeated_choice"
+                or superseded.scope != scope
                 or (superseded.project_id or "") != (scoped_project or "")
             ):
-                # A project correction may not retire a global policy, and a
-                # global correction may not erase one project's rule.
                 superseded = None
+            if superseded is not None:
+                superseded.status = "superseded"
+                superseded.updated_at = _now()
+            if existing_row is not None:
+                if superseded is not None and not existing_row.supersedes_id:
+                    existing_row.supersedes_id = superseded.id
+                refs = list(existing_row.source_refs or [existing_row.source_ref])
+                new_refs = observation.get("source_refs") or [source_ref]
+                for ref in new_refs:
+                    normalized_ref = str(ref or "").strip()
+                    if normalized_ref and normalized_ref not in refs:
+                        refs.append(normalized_ref)
+                existing_row.source_refs = refs[-20:]
+                existing_row.reinforcement_count = max(
+                    1, int(existing_row.reinforcement_count or 1)
+                ) + 1
+                existing_row.confidence = (
+                    "high"
+                    if existing_row.reinforcement_count >= 2
+                    or str(observation.get("confidence") or "") == "high"
+                    else existing_row.confidence
+                )
+                if str(observation.get("learning_type") or "explicit") == "explicit":
+                    existing_row.learning_type = "explicit"
+                existing_row.updated_at = _now()
+                self.session.add(existing_row)
+                continue
             row = UserOwnerMemory(
                 id=generate_id("omem"),
                 human_id=self.get_human_id(open_id),
@@ -2533,14 +2597,9 @@ class ProjectService:
                 ][:20],
                 supersedes_id=(superseded.id if superseded is not None else None),
             )
-            if superseded is not None:
-                superseded.status = "superseded"
-                superseded.updated_at = _now()
-                self.session.add(superseded)
             self.session.add(row)
             added.append(row)
-            seen.add(key)
-            active_by_content[content.casefold()] = row
+            by_scope[key] = row
         if added or self.session.dirty:
             self.session.commit()
             for row in added:
@@ -3342,6 +3401,7 @@ class ProjectService:
         conversation_id: str | None = None,
         bot_account_id: str | None = None,
         channel: str = "feishu",
+        commit: bool = True,
     ) -> NotificationOutbox:
         existing = self.session.exec(
             select(NotificationOutbox).where(NotificationOutbox.dedupe_key == dedupe_key)
@@ -3366,20 +3426,27 @@ class ProjectService:
             payload=dict(payload),
         )
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return row
 
     def claim_notification(self, notification_id: str) -> NotificationOutbox | None:
-        row = self.session.get(NotificationOutbox, notification_id)
-        if row is None or row.status not in {"pending", "failed"}:
-            return None
-        row.status = "sending"
-        row.attempt_count += 1
-        row.last_error = None
-        row.updated_at = _now()
-        self.session.add(row)
+        claim = self.session.exec(
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.id == notification_id,
+                NotificationOutbox.status.in_(["pending", "failed"]),
+            )
+            .values(
+                status="sending",
+                attempt_count=NotificationOutbox.attempt_count + 1,
+                last_error=None,
+                updated_at=_now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
         self.session.commit()
-        return row
+        return self.session.get(NotificationOutbox, notification_id) if claim.rowcount else None
 
     def finish_notification(
         self,

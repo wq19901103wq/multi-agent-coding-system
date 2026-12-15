@@ -297,7 +297,12 @@ async def test_pending_handoff_resumes_durable_target_and_deduplicates_notice(ta
     engine.store.set_native_thread('proj-root', 'old-codex')
     row = engine.store.prepare_provider_handoff('proj-root', provider='kimi_code', thread_id='durable-kimi',
                                                reason='offline', public_context='保留的公开进度')
-    await engine._publish_handoff(session.get(Project, 'proj-root'), row.provider_handoff)
+    session.expire_all()
+    project = session.get(Project, 'proj-root')
+    assert row.status == 'running'
+    assert row.active_turn_id is None
+    assert project.execution_status == 'running'
+    await engine._publish_handoff(project, row.provider_handoff)
     session.expire_all()  # reconstruct the durable state after a transport loss
     result = await engine.run('proj-root', '重启后继续')
     assert result.status == 'completed'
