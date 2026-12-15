@@ -369,6 +369,7 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 | `/model [选项]` | — | 查看或设置当前项目的模型选项，`/model default` 恢复默认 |
 | `/multi` | — | 查看当前项目的派工模式，Codex、Claude Code、Kimi 和 DSH 共用。用 `/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 跟随全局默认 |
 | `/multi emergency` | — | 卡住时单独发送，停用当前项目的 MAC 派工并取消当前执行和排队任务。保留文件和会话，清理未确认时用 `/reset` 重试 |
+| `/limit` | — | 管理员私聊查看本机各计费账号的使用数、并发上限和排队数。发送 `/limit kimi 1` 调整上限，`/limit kimi off` 取消本地限制 |
 | `/owner [on或off]` | `/ow` | 查看、开启或关闭当前项目 Owner |
 | `/new` | `/n` | 保留项目文件，开始新对话；不清空项目管理历史 |
 | `/pause` | `/p` | 将项目标为暂停，保留会话；要中断当前执行请用 `/stop` |
@@ -388,6 +389,36 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 
 Claude Code 或 DSH 遇到计费额度错误时，MAC 可切到已配置且可用的备用渠道的 Flash 规格，
 并发送通知。没有可用备用渠道时保留当前选择并报告错误。
+
+### 按云厂商计费账号限制并发
+
+在管理员飞书私聊中单独发送 `/limit`。例如，Kimi 套餐只允许一个任务时发送
+`/limit kimi 1`，升级到五并发后发送 `/limit kimi 5`。设置会立即保存，重启后保留。
+调高时按排队顺序放行，调低时让运行中的任务继续。派工的超时包含排队时间。
+主助手排队时可以用 `/stop` 停止。上级已占用同一账号且名额已满时，派工会直接说明原因；
+Owner 无法立即处理原生审批或问题时，原卡仍交给用户。
+
+限额按本机共享配置计算，覆盖各项目的主助手轮次、MAC 派工、Owner 与偏好导入。
+同账号的 Claude Code 和 DSH 共用 DeepSeek 官方名额，火山方舟单独计数。
+Pi 使用配置中的 `provider`。其他设备、独立启动的 CLI 和助手内部自行发起的请求不在统计内。
+MAC 不会从云端同步套餐，`off` 只解除 MAC 的限制。
+
+首次启用时，在 `agent_config.json` 所在目录下创建仅服务用户可读写的
+`.mac/cloud-limits.json`，将管理员填为已核实的飞书身份对应的 `user_identity_links.human_id`。
+未配置时保持原有行为。配置示例如下。
+
+```json
+{
+  "admin_human_id": "<管理员的 human_id>",
+  "limits": {"kimi": 1},
+  "accounts": {}
+}
+```
+
+同一渠道有多个独立订阅时，可在 `accounts` 中按客户端和渠道指定账号别名。
+例如 `{"dsh:deepseek": "team", "pi:deepseek": "team"}` 让这两个客户端在 DeepSeek 官方渠道
+共用 `team` 名额，Claude Code 继续使用 `deepseek`。管理员可用 `/limit team 2` 设置该账号。
+配置仅存别名与管理员身份，请勿填写密钥或提交到 Git。
 
 ## Project Owner 与执行后端
 

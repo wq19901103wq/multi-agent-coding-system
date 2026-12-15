@@ -26,6 +26,7 @@ from mac_system.core.agent_work_items import (
     confirm_item,
     dismiss_item,
 )
+from mac_system.core.cloud_limits import LimitCommandError, limit_command
 from mac_system.core.provider_status import status_lines
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
@@ -114,6 +115,7 @@ _KNOWN_COMMANDS = {
     "/create",
     "/projects",
     "/list",
+    "/limit",
     "/switch",
     "/current",
     "/agents",
@@ -1014,6 +1016,14 @@ async def handle_text_message(
     if not msg.attachments and _canonical_command(text) == "/reset":
         await _handle_command(ctx, msg, text)
         return
+    # A global setting must never answer a pending question or steer a turn.
+    if _canonical_command(text) == "/limit":
+        if (msg.sender_type != "user" or msg.message_type != "text" or msg.parent_id
+                or msg.attachments or msg.chat_type != "p2p"):
+            await _send_card(ctx, msg.open_id, "全局并发", "请在私聊中单独发送纯文本命令。", color="orange")
+            return
+        await _handle_command(ctx, msg, text)
+        return
     await _acknowledge_message(ctx, msg.message_id)
 
     chat_id = _chat_id(ctx, msg.open_id)
@@ -1262,6 +1272,7 @@ async def _handle_command(
                     "- 私聊发送 `/agents history [页码]` 查看当前项目的任务历史，`/agents stats` 查看各助手的回执统计\n"
                     "- `/agent`：查看项目执行助手；`/agent codex`、`/agent kimi` 切换后续消息\n"
                     "- `/owner` 或 `/ow`：查看 Owner；加 `on` / `off` 可启用或关闭\n"
+                    "- `/limit`：查看各计费账号的全局并发；`/limit kimi 1`、`/limit kimi 5` 设置并发，`/limit kimi off` 关闭（仅管理员私聊，全局生效）\n"
                     "- `/multi` 查看本项目派工模式，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 跟随默认\n"
                     "- 卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务\n"
                     "- `/new` 或 `/n`：清空当前项目对话（目录不变）\n"
@@ -1277,6 +1288,18 @@ async def _handle_command(
                     "- `/help` 或 `/h`：显示本帮助"
                 ),
             )
+        return
+
+    if command == "/limit":
+        try:
+            body = limit_command(ctx.service, open_id, argument)
+        except LimitCommandError as exc:
+            await _send_card(ctx, open_id, "全局并发", str(exc), color="orange")
+        except Exception:
+            logger.warning("Cloud limit command failed", exc_info=True)
+            await _send_card(ctx, open_id, "全局并发", "无法读取或保存并发设置，请稍后重试。", color="orange")
+        else:
+            await _send_card(ctx, open_id, "全局并发", body, color="blue")
         return
 
     if command == "/create":

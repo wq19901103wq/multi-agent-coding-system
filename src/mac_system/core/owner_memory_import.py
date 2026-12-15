@@ -14,6 +14,7 @@ from typing import Any, Iterable
 
 from mac_system.agents.owner_adapters import build_owner_memory_runtime
 from mac_system.config import Settings
+from mac_system.core import cloud_limits
 from mac_system.utils.redaction import redact_text
 
 
@@ -543,6 +544,17 @@ def _output_schema() -> dict[str, Any]:
     }
 
 
+async def _memory_turn(settings, instructions, payload, schema):
+    with tempfile.TemporaryDirectory(prefix="mac-owner-memory-") as raw_dir:
+        runtime = build_owner_memory_runtime(settings, Path(raw_dir), instructions=instructions)
+        try:
+            account = cloud_limits.account(settings, getattr(runtime, "provider_id", None))
+            async with cloud_limits.slot(settings, account):
+                return await runtime.run_turn(json.dumps(payload, ensure_ascii=False), output_schema=schema)
+        finally:
+            await runtime.close()
+
+
 async def extract_preferences(
     rows: list[PreferenceSource], settings: Settings
 ) -> list[dict[str, str]]:
@@ -562,17 +574,7 @@ async def extract_preferences(
             for row in rows
         ]
     }
-    with tempfile.TemporaryDirectory(prefix="mac-owner-memory-import-") as raw_dir:
-        owner_dir = Path(raw_dir)
-        runtime = build_owner_memory_runtime(
-            settings, owner_dir, instructions=_EXTRACT_INSTRUCTIONS
-        )
-        try:
-            result = await runtime.run_turn(
-                json.dumps(payload, ensure_ascii=False), output_schema=_output_schema()
-            )
-        finally:
-            await runtime.close()
+    result = await _memory_turn(settings, _EXTRACT_INSTRUCTIONS, payload, _output_schema())
     if result.status != "completed" or not result.final_message:
         raise RuntimeError(f"Owner preference extraction failed: {result.status}")
     parsed = json.loads(result.final_message)
@@ -655,17 +657,7 @@ async def audit_new_preferences(
             for item in candidates
         ],
     }
-    with tempfile.TemporaryDirectory(prefix="mac-owner-memory-audit-") as raw_dir:
-        owner_dir = Path(raw_dir)
-        runtime = build_owner_memory_runtime(
-            settings, owner_dir, instructions=_AUDIT_INSTRUCTIONS
-        )
-        try:
-            result = await runtime.run_turn(
-                json.dumps(payload, ensure_ascii=False), output_schema=_audit_schema()
-            )
-        finally:
-            await runtime.close()
+    result = await _memory_turn(settings, _AUDIT_INSTRUCTIONS, payload, _audit_schema())
     if result.status != "completed" or not result.final_message:
         raise RuntimeError(f"Owner memory audit failed: {result.status}")
     parsed = json.loads(result.final_message)

@@ -2055,7 +2055,7 @@ async def test_help_presents_short_mobile_commands(ctx):
         "/agents", "/a", "/agents history [页码]", "/agents stats",
         "/new", "/n", "/open", "/o", "/bind", "/b", "/unbind", "/u", "/pause", "/p",
         "/resume", "/r", "/stop", "/x", "/menu", "/m", "/help", "/h",
-        "/owner", "/ow",
+        "/owner", "/ow", "/limit",
     ):
         assert f"`{command}" in markdown
     assert "/newthread" not in markdown
@@ -3505,3 +3505,108 @@ async def test_agents_history_real_card_isolated_by_project(ctx):
     card = str(ctx.bridge.cards[-1][2])
     assert "本项目的任务" in card and "本项目的结果" in card and "其他项目" not in card
     assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_limit_command_private_global_admin(ctx, tmp_path):
+    from mac_system.core.cloud_limits import config_path
+
+    ctx.service.settings.agent_config_path = tmp_path / "agent_config.json"
+    path = config_path(ctx.service.settings)
+    path.parent.mkdir()
+    cfg = {"admin_human_id": ctx.service.get_human_id("ou-user"), "limits": {"kimi": 1}}
+    path.write_text(json.dumps(cfg))
+    ctx.service.upsert_pending_intent("ou-user", None, "awaiting_description", chat_id="oc-chat")
+
+    await handle_text_message(ctx, message("/limit"))
+    assert "使用 0 · 上限 1 · 排队 0" in str(ctx.bridge.cards[-1][2])
+    assert ctx.service.get_pending_intent("ou-user", "oc-chat") is None
+    for argument, value in (("5", 5), ("off", None), ("1", 1)):
+        await handle_text_message(ctx, message("/limit kimi " + argument))
+        assert json.loads(path.read_text()) == {**cfg, "limits": {"kimi": value}}
+        assert "全局生效" in str(ctx.bridge.cards[-1][2])
+
+    for text in ("/limit", "/limit kimi 5"):
+        other = message(text)
+        other.open_id = "another-user"
+        await handle_text_message(ctx, other)
+        card = str(ctx.bridge.cards[-1][2])
+        assert "管理员" in card and "排队" not in card
+    for invalid in ("kimi 0", "kimi -1", "kimi 1.5", "../other 5", "unknown 1", "kimi off now"):
+        await handle_text_message(ctx, message("/limit " + invalid))
+        assert "请用 /limit" in str(ctx.bridge.cards[-1][2])
+    assert json.loads(path.read_text()) == cfg
+    assert not ctx.service.session.exec(select(Project)).all()
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+    assert not ctx.bridge.reactions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attribute,value", [
+    ("chat_type", "group"), ("parent_id", "om-any"), ("sender_type", "app"),
+    ("message_type", "post"), ("attachments", [MessageAttachment("data", "file", "file.txt")]),
+    ("message_type", "merge_forward"),
+])
+async def test_limit_rejects_non_private_or_embedded_command(ctx, monkeypatch, attribute, value):
+    async def expand(message_id):
+        return "/limit kimi 1", []
+
+    monkeypatch.setattr(ctx.bridge, "read_forwarded_message", expand, raising=False)
+    command = Mock()
+    monkeypatch.setattr("mac_system.feishu.handlers.limit_command", command)
+    incoming = message("/limit kimi 1")
+    setattr(incoming, attribute, value)
+    await handle_text_message(ctx, incoming)
+    command.assert_not_called()
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+    assert "私聊" in str(ctx.bridge.cards[-1][2])
+
+
+@pytest.mark.asyncio
+async def test_limit_command_not_swallowed_by_waiting_question(ctx, monkeypatch):
+    project = await ctx.service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    interaction = await ctx.service.create_question_interaction(
+        project.id, None, 1, "ACTIVE", "root_agent", "conversation", "limit-q",
+        [{"question_id": "q1", "kind": "decision", "question": "选哪个？",
+          "options": [{"key": "A", "label": "A"}]}],
+        request_item_id="limit-test-q",
+    )
+    ctx.service.set_execution_status(project.id, "waiting_user", reason="选哪个？")
+    limit_command = Mock(return_value="限流已更新")
+    monkeypatch.setattr("mac_system.feishu.handlers.limit_command", limit_command)
+
+    await handle_text_message(ctx, message("/limit kimi 5"))
+
+    limit_command.assert_called_once_with(ctx.service, "ou-user", "kimi 5")
+    assert ctx.service.get_question_interaction(interaction.id).status == "pending"
+    assert ctx.orchestrator.scheduled == []
+    assert ctx.orchestrator.steered == []
+
+
+@pytest.mark.asyncio
+async def test_limit_command_hides_unexpected_failure_details(ctx, monkeypatch):
+    monkeypatch.setattr(
+        "mac_system.feishu.handlers.limit_command",
+        Mock(side_effect=RuntimeError("internal secret trace")),
+    )
+
+    await handle_text_message(ctx, message("/limit"))
+
+    card = str(ctx.bridge.cards[-1][2])
+    assert "internal secret trace" not in card
+    assert "失败" in card or "重试" in card
+
+
+@pytest.mark.asyncio
+async def test_help_mentions_limit_admin_private_chat_global_scope(ctx):
+    await handle_text_message(ctx, message("/h"))
+
+    markdown = ctx.bridge.cards[-1][2]["body"]["elements"][0]["content"]
+    assert "`/limit`" in markdown
+    assert "管理员私聊" in markdown
+    assert "全局生效" in markdown
+    assert "`/limit kimi 1`" in markdown
+    assert "`/limit kimi 5`" in markdown
+    assert "`/limit kimi off`" in markdown

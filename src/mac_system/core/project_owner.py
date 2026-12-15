@@ -35,6 +35,7 @@ from mac_system.agents.root_runtime import (
 )
 from mac_system.agents.runtime import parse_json_output
 from mac_system.config import Settings
+from mac_system.core import cloud_limits
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.feishu.card import build_content_card
 from mac_system.models import Project, ProjectHistoryRound
@@ -2460,17 +2461,23 @@ class ProjectOwner:
                         output_schema=output_schema,
                     )
 
-                try:
-                    # Include runtime construction, process initialization and
-                    # thread creation in the deadline, not only the response.
-                    runtime = create_runtime()
-                    turn_result = await asyncio.wait_for(run_attempt(), timeout=turn_timeout)
-                except (ProjectLeadRuntimeError, OSError, asyncio.TimeoutError) as exc:
-                    transport_error = exc
-                finally:
-                    # A failed close must propagate, never start two runtimes.
-                    if runtime is not None:
-                        await runtime.close()
+                # A native question may itself be holding the only slot. Leave
+                # the original card with the human when the Owner cannot enter.
+                # Local contention must never trigger infrastructure failover.
+                deadline = monotonic() + turn_timeout
+                async with cloud_limits.slot(
+                    self.settings, cloud_limits.account(self.settings, provider),
+                    deadline=deadline, wait=report_review is not None,
+                ):
+                    try:
+                        runtime = create_runtime()
+                        turn_result = await asyncio.wait_for(run_attempt(), timeout=deadline - monotonic())
+                    except (ProjectLeadRuntimeError, OSError, asyncio.TimeoutError) as exc:
+                        transport_error = exc
+                    finally:
+                        # A failed close must propagate, never start two runtimes.
+                        if runtime is not None:
+                            await runtime.close()
                 infrastructure_failure = transport_error is not None or (
                     turn_result is not None and owner_infrastructure_failure(turn_result)
                 )

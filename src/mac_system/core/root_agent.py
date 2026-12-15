@@ -53,6 +53,7 @@ from mac_system.agents.ds_models import DS_PROVIDERS, is_quota_failure, is_visio
 from mac_system.agents.process_lifecycle import snapshot_host_execution, host_execution_has_exited
 from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import Settings, load_agent_config
+from mac_system.core import cloud_limits
 from mac_system.core.lock_manager import get_default_lock_manager
 from mac_system.core.provider_status import record_backend_status, unusable_backend
 from mac_system.core.notification_service import (
@@ -155,6 +156,7 @@ class _RootHandle:
     shutdown_round_id: str | None = None
     stop_round_id: str | None = None
     multi_agent_mode: str | None = None
+    queue_stop: asyncio.Event | None = None
 
 
 @dataclass
@@ -195,6 +197,7 @@ class _TurnTiming:
     history_round_id: str | None = None
     dispatch_recovery: _DispatchRecovery | None = None
     provider: str | None = None
+    cloud_account: str | None = None
     receipts: NativeReceipts = field(default_factory=NativeReceipts)
 
     def mark_once(self, field_name: str) -> None:
@@ -800,6 +803,12 @@ def _compact_text(value: Any, *, limit: int = 4_000) -> str | None:
     return f"{value[:half]}\n... [output compacted] ...\n{value[-half:]}"
 
 
+_CAPACITY_GUIDANCE = (
+    "Honor the user's named assignee. Otherwise prefer a suitable agent with free capacity. "
+    "Busy accounts queue within the timeout. A busy account held by a parent cannot wait."
+)
+
+
 def _provider_selection_guidance(
     profiles: dict[str, dict[str, Any]],
     metrics: dict[str, dict[str, float | int]],
@@ -880,6 +889,7 @@ class _DispatchScope:
     deadline: float | None = None
     verify_shell: bool = False
     read_files: bool = False
+    cloud_accounts: tuple[str, ...] = ()
 
 
 def _recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
@@ -2005,6 +2015,9 @@ class RootAgentEngine:
             return True
 
         async def stop_provider_work() -> bool:
+            if handle.queue_stop is not None:
+                handle.queue_stop.set()
+                return True
             interrupted = await handle.runtime.interrupt(turn_id)
             if interrupted:
                 await handle.runtime.clean_background_terminals()
@@ -2440,11 +2453,32 @@ class RootAgentEngine:
                         return await execute(text)
             runtime_error: ProjectLeadRuntimeError | None = None
             recovery = timing.dispatch_recovery
+            account = cloud_limits.account(self.settings, provider, project_context=project.context)
+            stop = asyncio.Event()
+            with _ROOT_THREADS_GUARD:
+                handle = _ROOT_THREADS.get(project.id)
+
+            async def waiting():
+                if handle is not None:
+                    handle.queue_stop = stop
+                self._update_progress(project.id, label=f"正在等待 {account} 并发名额")
+                self._queue_progress_snapshot(project.id, event_identity=generate_id("cloud-wait"))
+
             try:
-                result = await root.run_turn(text + recovery.prompt if recovery else text)
+                async with cloud_limits.slot(self.settings, account, on_wait=waiting, stop=stop):
+                    if handle is not None and handle.queue_stop is stop:
+                        handle.queue_stop = None
+                        self._update_progress(project.id, label="主助手正在处理本轮消息")
+                    timing.cloud_account = account
+                    result = await root.run_turn(text + recovery.prompt if recovery else text)
+            except cloud_limits.QueueStopped:
+                result = TurnResult(root.thread_id, "", "interrupted", None, ())
             except ProjectLeadRuntimeError as exc:
                 runtime_error, result = exc, None
             finally:
+                timing.cloud_account = None
+                if handle is not None and handle.queue_stop is stop:
+                    handle.queue_stop = None
                 if recovery:
                     timing.dispatch_recovery = None
                     await recovery.close()
@@ -3417,6 +3451,10 @@ class RootAgentEngine:
             ],
         }
 
+    def _worker_capacity(self, provider, profile):
+        account = cloud_limits.account(self.settings, provider, profile=profile)
+        return cloud_limits.capacity(self.settings, account)
+
     async def _list_external_agents(
         self,
         project: Project,
@@ -3438,6 +3476,7 @@ class RootAgentEngine:
                 {
                     "id": provider,
                     "profile": dict(profiles.get(provider) or {}),
+                    "capacity": self._worker_capacity(provider, profiles.get(provider)),
                     "recent_metrics": dict(metrics.get(provider) or {}),
                 }
                 for provider in providers
@@ -3445,7 +3484,7 @@ class RootAgentEngine:
             "configured_timeout_limit_seconds": max(
                 10, self.settings.agent_timeout_seconds
             ),
-            "selection_guidance": _provider_selection_guidance(profiles, metrics),
+            "selection_guidance": _provider_selection_guidance(profiles, metrics) + " " + _CAPACITY_GUIDANCE,
         }
 
     def _list_open_work_items(
@@ -3666,6 +3705,7 @@ class RootAgentEngine:
                 "agents": [
                     {"id": name, "access": catalog[name], "tools": list(self.runtime.delegation_tools_for(name)),
                      "profile": profiles.get(name, {}),
+                     "capacity": self._worker_capacity(name, profiles.get(name)),
                      **({"read_files": "Require read_files to read UTF-8 files by path in a private Git snapshot."}
                         if self.runtime.uses_mcp_reader(name) else {}),
                      **({"shell": "Require shell for offline checks in a private Git snapshot. "
@@ -3678,6 +3718,7 @@ class RootAgentEngine:
                 "parent_remaining_seconds": (None if current.deadline is None
                                              else max(0, int(current.deadline - monotonic()))),
                 "remaining_tasks_in_batch": current.budget.remaining,
+                "selection_guidance": _CAPACITY_GUIDANCE,
                 "permitted_write_paths": current.write_paths,
                 **notices(context),
             }
@@ -4442,9 +4483,9 @@ class RootAgentEngine:
                         "batch_id": delegated.budget.batch_id}
                        if delegated else {})
             resume = agent.result.get("resume")
+            deadline = monotonic() + timeout_seconds
             effective_limit = timeout_seconds
             if delegated:
-                deadline = monotonic() + timeout_seconds
                 if resume:
                     deadline = min(deadline, monotonic() + resume["expires"] - time())
                 if delegated.deadline is not None:
@@ -4512,7 +4553,23 @@ class RootAgentEngine:
                 workspace = Path(project.workspace_path)
                 instruction = ""
                 options = {}
+                profile = self.runtime.provider_profiles().get(provider)
+                account = cloud_limits.account(self.settings, provider, profile=profile)
+                timing = self._turn_timings.get(project.id)
+                ancestors = delegated.cloud_accounts if delegated else ()
+                if not ancestors and timing and timing.cloud_account:
+                    ancestors = (timing.cloud_account,)
+
+                async def waiting():
+                    await self._project_external_agent_activity(
+                        project.id, agent.id, provider, selection_reason,
+                        f"{display} 正在等待 {account} 并发名额", step_status="running", task_name=task_name,
+                    )
+
                 async with AsyncExitStack() as stack:
+                    await stack.enter_async_context(cloud_limits.slot(
+                        self.settings, account, ancestors=ancestors, deadline=deadline, on_wait=waiting,
+                    ))
                     if delegated:
                         from mac_system.agents import verification_shell
                         from mac_system.agents.local_mcp import worker_mcp
@@ -4541,6 +4598,7 @@ class RootAgentEngine:
                             objectives=(*delegated.objectives, " ".join(message.split())),
                             write_paths=paths, snapshot=snapshot, deadline=deadline, verify_shell=verify,
                             read_files=read_files,
+                            cloud_accounts=(*ancestors, account) if account else ancestors,
                         )
                         instruction = _DELEGATION_ROUTE + _DELEGATION_VALUE + (
                             "Do the assigned analysis or review yourself. Never forward it even rephrased. "
@@ -4593,8 +4651,7 @@ class RootAgentEngine:
                         progress_callback=on_progress,
                         **options,
                     )
-                    result = (await asyncio.wait_for(execution, timeout=deadline - monotonic())
-                              if delegated else await execution)
+                    result = await asyncio.wait_for(execution, timeout=deadline - monotonic())
                     if delegated and paths and result.success:
                         patch = await snapshot.patch()
                         patch_base = snapshot.base
@@ -8301,7 +8358,9 @@ async def close_root_threads() -> None:
                         project_id,
                         exc_info=True,
                     )
-            if turn_id:
+            if handle.queue_stop is not None:
+                handle.queue_stop.set()
+            elif turn_id:
                 await handle.runtime.interrupt(turn_id)
             if handoff is not None:
                 # The provider reader can clear active_turn_id before the
