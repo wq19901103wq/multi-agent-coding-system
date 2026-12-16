@@ -590,9 +590,10 @@ class AgentWorkItem(SQLModel, table=True):
 class BackendStatus(SQLModel, table=True):
     """Last-known usability of one execution backend (provider x DS channel).
 
-    Written when a turn fails with a quota/concurrency error and cleared by the
-    next successful turn on the same backend. Drives automatic switching and
-    the `/agent` status card; never hides a backend permanently (TTL).
+    Written when a turn fails with a quota/concurrency error and cleared only by
+    a successful turn on the same backend or an explicit user switch. Drives
+    automatic switching and the `/agent` status card; a quota mark is sticky
+    and never expires on its own.
     """
 
     __tablename__ = "backend_status"

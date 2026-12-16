@@ -2257,9 +2257,13 @@ async def test_async_answer_never_runs_in_replacement_runtime(root_context, monk
 
 
 def _quota_failover_settings(root_context):
+    workspace = Path(root_context[0].get(Project, "proj-root").workspace_path).parent
     return Settings(
-        PROJECTS_DIR=Path(root_context[0].get(Project, "proj-root").workspace_path).parent,
+        PROJECTS_DIR=workspace,
         PROJECT_LEAD_FAILOVER_PROVIDER="kimi_code",
+        # Isolate from the repo's real .mac/cloud-limits.json: a live turn on
+        # the host backend would hold its slot and make the wait unbounded.
+        AGENT_CONFIG_PATH=workspace / "agent_config.json",
     )
 
 
@@ -2362,7 +2366,7 @@ async def test_quota_failure_fails_over_despite_pinned_execution_provider(
     context = session.get(Project, "proj-root").context
     assert context["execution_provider"] == "kimi_code"
     assert context["quota_failover"]["original_provider"] == "codex"
-    mark = session.get(BackendStatus, "codex")
+    mark = session.get(BackendStatus, "codex:gpt-6.1-sol")
     assert mark is not None and mark.status == "quota_exhausted"
     assert result.status == "completed"
     assert any("自动接管" in str(card) for _recipient, _kind, card in cards)
@@ -2419,7 +2423,10 @@ async def test_unpinned_quota_failure_fails_over_and_marks_restore(
 
 
 @pytest.mark.asyncio
-async def test_quota_failover_auto_restores_after_mark_expires(root_context, monkeypatch):
+async def test_quota_failover_stays_taken_over_while_original_marked(root_context, monkeypatch):
+    """An old quota mark never expires on its own. The takeover keeps running
+    on the failover provider until an explicit switch or a detected success
+    clears the original's mark (owner directive)."""
     session, engine = root_context
     project = session.get(Project, "proj-root")
     project.context = {
@@ -2429,6 +2436,7 @@ async def test_quota_failover_auto_restores_after_mark_expires(root_context, mon
         "quota_failover": {"original_provider": "codex"},
     }
     session.commit()
+    engine.settings = _quota_failover_settings(root_context)
     durable = engine.store.ensure("proj-root")
     durable.provider = "kimi_code"
     durable.native_thread_id = "kimi-thread"
@@ -2437,6 +2445,54 @@ async def test_quota_failover_auto_restores_after_mark_expires(root_context, mon
         id="codex", status="quota_exhausted", detail="usage limit exceeded",
         updated_at=datetime.utcnow() - timedelta(minutes=31),
     ))
+    session.commit()
+    cards = []
+
+    class Bridge:
+        async def _send_interactive(self, recipient, card, *, receive_id_type):
+            cards.append((recipient, receive_id_type, card))
+            return "om-restore"
+
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    engine.feishu_bridge = Bridge()
+
+    async def root_thread(_project, **_kwargs):
+        return _CompletedRoot()
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    _seed_turn_state(engine)
+
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
+    _root, result = await engine._run_with_failover(project, "继续任务", progress)
+
+    durable = engine.store.ensure("proj-root")
+    assert durable.provider == "kimi_code"
+    assert durable.provider_handoff in ({}, None)
+    context = session.get(Project, "proj-root").context
+    assert context.get("quota_failover") is not None
+    assert result.status == "completed"
+    assert not any("已自动切回" in str(card) for _recipient, _kind, card in cards)
+
+
+@pytest.mark.asyncio
+async def test_quota_failover_restores_after_original_mark_cleared(root_context, monkeypatch):
+    """A cleared mark is a probe of recovery: the takeover reverts to the
+    original provider on the next turn with a fresh thread and a notice."""
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.context = {
+        **project.context,
+        "execution_provider": "kimi_code",
+        "project_lead_provider": "kimi_code",
+        "quota_failover": {"original_provider": "codex"},
+    }
+    session.commit()
+    engine.settings = _quota_failover_settings(root_context)
+    durable = engine.store.ensure("proj-root")
+    durable.provider = "kimi_code"
+    durable.native_thread_id = "kimi-thread"
+    session.add(durable)
     session.commit()
     cards = []
 
@@ -2480,6 +2536,7 @@ async def test_quota_failover_stays_while_mark_is_fresh(root_context, monkeypatc
         "quota_failover": {"original_provider": "codex"},
     }
     session.commit()
+    engine.settings = _quota_failover_settings(root_context)
     durable = engine.store.ensure("proj-root")
     durable.provider = "kimi_code"
     session.add(durable)
@@ -7877,6 +7934,96 @@ async def test_mcp_approval_dispatch_and_distinct_human_requests(root_context):
             'action': action, 'content': {} if action == 'accept' else None, '_meta': None,
         }
     assert identities[0] != identities[1]
+
+
+def _guard_fixture(root_context, *, provider="codex"):
+    """Configure engine/project for direct _delegation_catalog guard tests."""
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.context = {**(project.context or {}), "codex_multi_agent_mode": "proactive"}
+    session.commit()
+    engine.store.ensure(project.id, provider=provider)
+    scope = root_agent_module._DispatchScope(root_agent_module._DispatchBudget())
+    return session, engine, project, scope
+
+
+def _live_handle(engine, *, thread_id, turn_id, closing=False):
+    runtime = SimpleNamespace(thread_id=thread_id, active_turn_id=turn_id)
+    loop = SimpleNamespace(is_running=lambda: True)
+    return root_agent_module._RootHandle(runtime, loop, "codex", engine, closing=closing)
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_delegation_guard_live_handle_pair_when_durable_turn_unbound(root_context, closing):
+    """Fix B: a streaming turn bound only in the live handle still delegates.
+
+    begin_turn starts the durable row with active_turn_id NULL; the native
+    TURN_STARTED projection may lag or never arrive. The live handle pair is
+    the authority, but only while the handle is alive and not closing.
+    """
+    session, engine, project, scope = _guard_fixture(root_context)
+    handle = _live_handle(engine, thread_id="thread", turn_id="turn", closing=closing)
+    with root_agent_module._ROOT_THREADS_GUARD:
+        root_agent_module._ROOT_THREADS[project.id] = handle
+    try:
+        context = ToolContext("thread", "turn", "catalog", "list_agents")
+        if closing:
+            with pytest.raises(ValueError, match="delegation is not active"):
+                engine._delegation_catalog(project.id, context, scope)
+        else:
+            assert engine._delegation_catalog(project.id, context, scope) == {}
+    finally:
+        with root_agent_module._ROOT_THREADS_GUARD:
+            root_agent_module._ROOT_THREADS.pop(project.id, None)
+
+
+def test_delegation_guard_denies_without_any_turn_anywhere(root_context):
+    session, engine, project, scope = _guard_fixture(root_context)
+    with pytest.raises(ValueError, match="delegation is not active"):
+        engine._delegation_catalog(project.id, ToolContext("thread", "turn", "c", "list_agents"), scope)
+
+
+def test_delegation_guard_denies_when_no_handle_after_reset(root_context):
+    """A duplicated reset left the durable row bound but the handle is gone."""
+    session, engine, project, scope = _guard_fixture(root_context)
+    engine.store.set_native_thread(project.id, "thread")
+    engine.store.set_turn(project.id, "turn", status="running")
+    with pytest.raises(ValueError, match="delegation is not active"):
+        engine._delegation_catalog(project.id, ToolContext("thread", "turn", "c", "list_agents"), scope)
+
+
+def test_delegation_guard_accepts_durable_pair_without_live_handle(root_context):
+    session, engine, project, scope = _guard_fixture(root_context)
+    engine.store.set_native_thread(project.id, "thread")
+    engine.store.set_turn(project.id, "turn", status="running")
+    assert engine._delegation_catalog(project.id, ToolContext("thread", "turn", "c", "list_agents"), scope) == {}
+
+
+def test_delegation_guard_covers_durable_and_live_pairs_across_turn_advance(root_context):
+    """Durable row lags on the old turn while the handle moved on: both the
+    durable pair and the live handle pair stay valid authorities, a third
+    context passes neither."""
+
+    session, engine, project, scope = _guard_fixture(root_context)
+    engine.store.set_native_thread(project.id, "thread")
+    engine.store.set_turn(project.id, "old-turn", status="running")
+    handle = _live_handle(engine, thread_id="thread", turn_id="new-turn")
+    with root_agent_module._ROOT_THREADS_GUARD:
+        root_agent_module._ROOT_THREADS[project.id] = handle
+    try:
+        assert engine._delegation_catalog(
+            project.id, ToolContext("thread", "old-turn", "c", "list_agents"), scope
+        ) == {}
+        assert engine._delegation_catalog(
+            project.id, ToolContext("thread", "new-turn", "c2", "list_agents"), scope
+        ) == {}
+        with pytest.raises(ValueError, match="delegation is not active"):
+            engine._delegation_catalog(
+                project.id, ToolContext("thread", "third-turn", "c3", "list_agents"), scope
+            )
+    finally:
+        with root_agent_module._ROOT_THREADS_GUARD:
+            root_agent_module._ROOT_THREADS.pop(project.id, None)
 
 
 def _dispatch_fixture(root_context, lead, run):

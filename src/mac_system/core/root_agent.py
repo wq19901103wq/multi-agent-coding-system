@@ -59,7 +59,9 @@ from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import Settings, load_agent_config
 from mac_system.core import cloud_limits
 from mac_system.core.lock_manager import ProjectLockManager, get_default_lock_manager
-from mac_system.core.provider_status import record_backend_status, unusable_backend
+from mac_system.core.provider_status import (
+    clear_backend_marks, record_backend_status, unusable_backend,
+)
 from mac_system.core.notification_service import (
     deliver_card,
     plain_report_card,
@@ -1632,6 +1634,10 @@ class RootAgentEngine:
         old_thread_id = row.native_thread_id
         if switching:
             self.store.switch_provider(project.id, provider, commit=False)
+            # An explicit /agent choice overrides every recorded mark of that
+            # backend: the user asserts it is usable; a fresh failure will
+            # re-record the mark and the next turn resumes failover.
+            clear_backend_marks(self.session, provider)
         context = row.next_context(project.context)
         if fresh:
             row.native_thread_id = None
@@ -2743,9 +2749,9 @@ class RootAgentEngine:
             switch_label = ""
             if not channel_retried and quota_detail and is_quota_failure(quota_detail):
                 provider_now = self.store.ensure(project.id).provider
+                obs = self._backend_observation(project, provider_now, active_model)
                 record_backend_status(
-                    self.session, *self._backend_observation(project, provider_now),
-                    "quota_exhausted", quota_detail)
+                    self.session, obs[0], obs[1], "quota_exhausted", quota_detail, model=obs[2])
                 if not recovery_thread_id and provider_now in DS_PROVIDERS:
                     quota_switch = await self._auto_switch_ds_channel(project, quota_detail)
                     switch_label = "当前渠道欠费，已切换渠道重试"
@@ -2775,9 +2781,10 @@ class RootAgentEngine:
                 raise runtime_error
             if result.status == "completed":
                 observed = self._backend_observation(
-                    project, self.store.ensure(project.id).provider)
-                if unusable_backend(self.session, *observed) is not None:
-                    record_backend_status(self.session, *observed, "ok")
+                    project, self.store.ensure(project.id).provider, active_model)
+                if unusable_backend(self.session, observed[0], observed[1], observed[2]) is not None:
+                    record_backend_status(
+                        self.session, observed[0], observed[1], "ok", model=observed[2])
             return root, result
 
         async def run_handoff(text, *, pending=None, reason=None, quota_override=False):
@@ -2795,7 +2802,8 @@ class RootAgentEngine:
                         await self._release_root(project.id, handle.runtime)
                     handoff_reason = redact_text(reason or "Codex provider unavailable")
                     if quota_override:
-                        handoff_reason += "\n该失败为额度/配额耗尽；配额恢复后会自动切回原助手，无需手动操作。"
+                        handoff_reason += "\n该失败为额度/配额耗尽。原助手在被探测到可用之前不会自动切回；" \
+                                          "如需马上用回原助手，请手动切换。"
                     while True:
                         with _ROOT_THREADS_GUARD:
                             stop = _ROOT_STOPS.get(project.id)
@@ -2914,7 +2922,8 @@ class RootAgentEngine:
         await self.service.log_event(
             project.id,
             "WARNING",
-            "Temporary quota failover to Kimi; reverts when quota recovers",
+            "Temporary quota failover to Kimi; reverts only when the original "
+            "backend is probed usable (a success clears its mark)",
             {
                 "from_provider": HANDOFF_SOURCE,
                 "to_provider": HANDOFF_TARGET,
@@ -2925,12 +2934,13 @@ class RootAgentEngine:
         self.session.commit()
 
     async def _maybe_restore_quota_failover(self, project) -> None:
-        """Revert a temporary quota takeover once the original backend recovers.
+        """Revert a temporary quota takeover once the original backend is usable.
 
         Runs at the start of every turn while a takeover marker exists. The
-        quota mark (30-minute TTL) must have expired for this to fire; the
-        original provider then resumes with a fresh thread, and the user gets
-        a notification card.
+        mark never expires on its own: only a successful run on the original
+        backend or an explicit user switch clears it. When it is gone, the
+        original provider resumes with a fresh thread and the user gets a
+        notification card.
         """
 
         marker = (project.context or {}).get("quota_failover")
@@ -3045,10 +3055,12 @@ class RootAgentEngine:
             },
         )
 
-    def _backend_observation(self, project, provider: str) -> tuple[str, str | None]:
-        """Provider + effective DS channel identifying the backend in use."""
+    def _backend_observation(
+        self, project, provider: str, model: str | None = None,
+    ) -> tuple[str, str | None, str | None]:
+        """Provider + effective DS channel + model identifying the backend instance."""
 
-        return provider, backend_channel(self.settings, provider, project.context)
+        return provider, backend_channel(self.settings, provider, project.context), model
 
     def _backend_unavailable(self, provider, channel):
         return unusable_backend(self.session, provider, channel) is not None

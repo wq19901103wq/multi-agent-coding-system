@@ -6,7 +6,7 @@ from sqlmodel import Session as DBSession
 
 from mac_system.config import Settings
 from mac_system.core.provider_status import (
-    QUOTA_STATUS_TTL_SECONDS, backend_key, record_backend_status, status_lines,
+    backend_key, clear_backend_marks, record_backend_status, status_lines,
     status_overview, unusable_backend,
 )
 from mac_system.models import BackendStatus
@@ -23,6 +23,48 @@ def session():
 def test_backend_key_names_provider_and_channel():
     assert backend_key("kimi_code") == "kimi_code"
     assert backend_key("claude_code", "volcengine") == "claude_code:volcengine"
+    assert backend_key("codex", None, "gpt-6.1-sol") == "codex:gpt-6.1-sol"
+    assert backend_key("claude_code", "volcengine", "ds-v3") == "claude_code:volcengine:ds-v3"
+
+
+def test_model_scoped_mark_blocks_only_that_model(session):
+    record_backend_status(session, "codex", None, "quota_exhausted", "403", model="gpt-6.1-sol")
+    assert unusable_backend(session, "codex", None, "gpt-6.1-sol") is not None
+    assert unusable_backend(session, "codex", None, "other-model") is None
+    # No model info falls back to provider-level marks only, never to
+    # another model's scoped mark.
+    assert unusable_backend(session, "codex", None) is None
+
+
+def test_provider_level_mark_falls_back_across_models(session):
+    record_backend_status(session, "codex", None, "quota_exhausted", "usage limit")
+    assert unusable_backend(session, "codex", None, "gpt-6.1-sol") is not None
+    assert unusable_backend(session, "codex", None, "gpt-5.2-x") is not None
+
+
+def test_success_clears_exact_scoped_mark(session):
+    record_backend_status(session, "codex", None, "quota_exhausted", "403", model="gpt-6.1-sol")
+    record_backend_status(session, "codex", None, "ok", model="gpt-6.1-sol")
+    assert unusable_backend(session, "codex", None, "gpt-6.1-sol") is None
+
+
+def test_clear_backend_marks_drops_all_scoped_rows(session):
+    record_backend_status(session, "codex", None, "quota_exhausted", "x", model="m1")
+    record_backend_status(session, "codex", None, "quota_exhausted", "y", model="m2")
+    record_backend_status(session, "kimi_code", None, "quota_exhausted", "z")
+    clear_backend_marks(session, "codex")
+    assert unusable_backend(session, "codex", None, "m1") is None
+    assert unusable_backend(session, "codex", None, "m2") is None
+    assert unusable_backend(session, "codex", None) is None
+    assert unusable_backend(session, "kimi_code", None) is not None
+
+
+def test_status_lines_show_model_for_scoped_mark(session):
+    settings = Settings(_env_file=None, VOLCENGINE_API_KEY="ark", DEEPSEEK_API_KEY="ds")
+    record_backend_status(session, "claude_code", "volcengine", "quota_exhausted", model="ds-v3")
+    text = "\n".join(status_lines(session, settings))
+    assert "- Claude Code（火山 · ds-v3）：额度受限" in text
+    assert "- Claude Code（火山）：正常" not in text
 
 
 def test_quota_mark_expires_and_success_clears(session):
@@ -38,13 +80,17 @@ def test_quota_mark_expires_and_success_clears(session):
     assert status_overview(session)["kimi_code"].status == "ok"
 
 
-def test_stale_quota_mark_stops_blocking(session):
-    record_backend_status(session, "claude_code", "volcengine", "quota_exhausted")
-    row = session.get(BackendStatus, "claude_code:volcengine")
-    row.updated_at = datetime.utcnow() - timedelta(seconds=QUOTA_STATUS_TTL_SECONDS + 1)
+def test_old_quota_mark_stays_blocked_until_ok(session):
+    record_backend_status(session, "codex", None, "quota_exhausted", "usage limit")
+    row = session.get(BackendStatus, "codex")
+    row.updated_at = datetime.utcnow() - timedelta(days=2)
     session.add(row)
     session.commit()
-    assert unusable_backend(session, "claude_code", "volcengine") is None
+    # A mark never expires on its own: no availability from time passing.
+    assert unusable_backend(session, "codex", None) is not None
+    # A successful turn clears it immediately.
+    record_backend_status(session, "codex", None, "ok")
+    assert unusable_backend(session, "codex", None) is None
 
 
 def test_unknown_status_rejected(session):

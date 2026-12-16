@@ -1,37 +1,39 @@
-"""Last-known usability registry for execution backends (provider x DS channel).
+"""Last-known usability registry for execution backends (provider x DS channel x model).
 
-A backend is *unusable* while a quota/concurrency failure is fresh (TTL);
-the next successful turn on that backend clears the mark immediately. The
-registry drives automatic switching target selection and the user-visible
-``/agent`` status card. It records observations; it never decides on its own.
+A backend instance is *unusable* while a quota/concurrency failure was recorded,
+until a success on the same instance or an explicit user choice clears it again.
+Availability is deduced only from observations (failed attempts, completed
+turns, manual switches) — never from time passing or from error-message hints.
+The registry records observations; it never decides on its own.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from sqlmodel import Session, select
 
 from mac_system.models import BackendStatus
 
-# Quota/concurrency failures retry on their own after the TTL; a shorter mark
-# would re-hit the same limit, a longer one would lag behind a recharge.
-QUOTA_STATUS_TTL_SECONDS = 30 * 60
 
+def backend_key(provider: str, channel: str | None = None, model: str | None = None) -> str:
+    """Registry key for one backend; model scopes the vendor x account x instance."""
 
-def backend_key(provider: str, channel: str | None = None) -> str:
-    return f"{provider}:{channel}" if channel else provider
+    key = f"{provider}:{channel}" if channel else provider
+    if model:
+        key = f"{key}:{model}"
+    return key
 
 
 def record_backend_status(
     session: Session, provider: str, channel: str | None,
-    status: str, detail: str = "",
+    status: str, detail: str = "", *, model: str | None = None,
 ) -> None:
     """Persist one observation; commits immediately (short transaction)."""
 
     if status not in {"ok", "quota_exhausted"}:
         raise ValueError(f"未知后端状态：{status}")
-    key = backend_key(provider, channel)
+    key = backend_key(provider, channel, model)
     row = session.get(BackendStatus, key)
     detail = (detail or "")[:300]
     if row is not None and row.status == status and row.detail == detail:
@@ -51,16 +53,36 @@ def record_backend_status(
 
 def unusable_backend(
     session: Session, provider: str, channel: str | None,
+    model: str | None = None,
 ) -> BackendStatus | None:
-    """Fresh quota mark for the backend, or None when it is usable/unknown."""
+    """Most specific quota mark for the backend instance, or None when usable.
 
-    row = session.get(BackendStatus, backend_key(provider, channel))
-    if row is None or row.status != "quota_exhausted":
-        return None
-    age = datetime.utcnow() - row.updated_at
-    if age > timedelta(seconds=QUOTA_STATUS_TTL_SECONDS):
-        return None
-    return row
+    A quota mark never expires on its own: a backend is unusable until a
+    successful run on the same instance records ``ok`` or the user explicitly
+    chooses it. Lookup narrows to the model when known and widens to the
+    channel/provider namespace otherwise, so an instance-level failure blocks
+    only that instance.
+    """
+
+    keys = {backend_key(provider, channel, model), backend_key(provider, channel), provider}
+    for key in keys:
+        row = session.get(BackendStatus, key)
+        if row is not None and row.status == "quota_exhausted":
+            return row
+    return None
+
+
+def clear_backend_marks(session: Session, provider: str) -> None:
+    """Explicit user choice asserts the whole backend usable: drop every mark
+    under the provider across channels and models."""
+
+    victims = [row for row in session.exec(select(BackendStatus)).all()
+               if row.id == provider or row.id.startswith(f"{provider}:")]
+    if not victims:
+        return
+    for row in victims:
+        session.delete(row)
+    session.commit()
 
 
 def status_overview(session: Session) -> dict[str, BackendStatus]:
@@ -74,28 +96,37 @@ def status_lines(session: Session, settings) -> list[str]:
 
     rows = status_overview(session)
     now = datetime.utcnow()
+    names = {"codex": "Codex", "kimi_code": "Kimi",
+             "claude_code": "Claude Code", "dsh": "DSH"}
+    channels = {"deepseek": "官方", "volcengine": "火山"}
 
-    def line(provider: str, channel: str | None) -> str:
-        name = {"codex": "Codex", "kimi_code": "Kimi",
-                "claude_code": "Claude Code", "dsh": "DSH"}.get(provider, provider)
-        channel_label = {"deepseek": "官方", "volcengine": "火山"}.get(channel)
-        label = f"{name}（{channel_label}）" if channel_label else name
-        row = rows.get(backend_key(provider, channel))
-        if row is None or row.status != "quota_exhausted":
-            return f"- {label}：正常"
-        age = now - row.updated_at
-        if age > timedelta(seconds=QUOTA_STATUS_TTL_SECONDS):
-            return f"- {label}：正常"
-        minutes = int(age.total_seconds() // 60)
-        return (f"- {label}：额度受限（{minutes} 分钟前记录，"
-                f"约 {QUOTA_STATUS_TTL_SECONDS // 60} 分钟后自动重试，成功即恢复）")
+    def label(provider: str, channel: str | None, model: str | None = None) -> str:
+        parts = [part for part in (channels.get(channel or ""), model) if part]
+        if not parts:
+            return names.get(provider, provider)
+        return f"{names.get(provider, provider)}（{' · '.join(parts)}）"
 
-    lines = [line("codex", None), line("kimi_code", None)]
+    def marked_rows(provider: str, channel: str | None):
+        base = backend_key(provider, channel)
+        return [row for row in rows.values() if row.status == "quota_exhausted"
+                and (row.id == base or row.id.startswith(base + ":"))]
+
+    def line(provider: str, channel: str | None) -> list[str]:
+        marked = marked_rows(provider, channel)
+        if not marked:
+            return [f"- {label(provider, channel)}：正常"]
+        return [
+            f"- {label(provider, channel, row.id[len(backend_key(provider, channel)) + 1:] or None)}："
+            f"额度受限（{int((now - row.updated_at).total_seconds() // 60)} 分钟前记录）"
+            for row in sorted(marked, key=lambda row: row.id)
+        ]
+
+    lines = [*line("codex", None), *line("kimi_code", None)]
     official_configured = bool(settings.deepseek_api_key) or bool(
         settings.anthropic_base_url and "deepseek.com" in settings.anthropic_base_url)
     for provider in sorted(DS_PROVIDERS):
         if official_configured or provider == "dsh":
-            lines.append(line(provider, "deepseek"))
+            lines.extend(line(provider, "deepseek"))
         if settings.volcengine_api_key:
-            lines.append(line(provider, "volcengine"))
+            lines.extend(line(provider, "volcengine"))
     return lines

@@ -1448,7 +1448,7 @@ async def _handle_command(
                 ctx, open_id, "当前项目执行助手",
                 f"**项目**：{project.name or project.id}\n\n"
                 f"**当前**：{provider_names.get(current, current)}\n\n{saved}"
-                "**后端状态**（额度/限流自动记录，约 30 分钟自动过期，成功即恢复）：\n"
+                "**后端状态**（额度/限流自动记录，成功运行或手动切换后解除）：\n"
                 + "\n".join(backend_lines)
                 + "\n\n发送 `/agent codex`、`/agent kimi` 、`/agent claude` 或 `/agent dsh` 切换后续消息。"
                 "`/agents` 查看外部 Coding-Agent。",
