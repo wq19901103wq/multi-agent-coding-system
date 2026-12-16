@@ -419,6 +419,52 @@ async def _close_historical_interaction(
         )
 
 
+async def _deliver_choice_receipt(
+    ctx: FeishuHandlerContext, action: ButtonAction, project: Project, card: dict,
+    *, subject_id: str, intent: Literal["question", "decision"], message_id: str | None,
+    selected: str | None, resulting_state: str | None,
+) -> str | None:
+    """Close the exact form mirrored to WeChat. Keep Feishu's own timeline behavior."""
+    via_wechat = ctx.choice_channel == "wechat"
+    subject = "project_decision" if intent == "decision" else "question_interaction"
+    key = f"{intent}:{subject_id}"
+    receipt_key = "project-owner-choice-receipt" if intent == "decision" else "question-receipt"
+    if via_wechat:
+        # submit_reply has rebound the original card, account and choice digest.
+        # Never patch a replacement card or a later progress message.
+        if not message_id or message_id != action.message_id:
+            logger.warning("Original card changed after WeChat answer %s", subject_id)
+            return None
+        original = ctx.service.get_card_projection_by_message_id(message_id)
+        if original:
+            if (original.project_id != project.id or original.subject_id != subject_id
+                    or original.subject_type != subject):
+                logger.warning("Card no longer belongs to WeChat choice %s", subject_id)
+                return None
+            key = original.projection_key
+        ctx.service.supersede_projection_notifications({key}, reason="Answered through WeChat")
+    else:
+        await _close_historical_interaction(ctx, message_id)
+    recipient, recipient_type = _recipient(ctx, action.open_id)
+    try:
+        return await deliver_card(
+            ctx.service, ctx.bridge, dedupe_key=f"{receipt_key}:{subject_id}",
+            recipient_id=recipient, recipient_type=recipient_type, intent_type=intent,
+            card=card, project_id=project.id, update_message_id=message_id if via_wechat else None,
+            projection_key=key if via_wechat else f"{key}:resolution",
+            subject_type=subject if via_wechat else f"{subject}_resolution",
+            subject_id=subject_id, lifecycle_status="resolved_by_user",
+            selected_action=selected, resolved_by=action.open_id, resulting_state=resulting_state,
+        )
+    except Exception:
+        if not via_wechat:
+            raise
+        # The answer has won its claim. Only the persisted card update may
+        # retry; a Feishu outage must not consume the answer without routing it.
+        logger.warning("Feishu update failed for WeChat choice %s", subject_id, exc_info=True)
+        return None
+
+
 async def _close_pending_adjustment_prompt(
     ctx: FeishuHandlerContext, decision: ProjectDecision
 ) -> None:
@@ -729,6 +775,10 @@ async def _update_project_decision_card(
     embedded_report = bool((decision.answer_payload or {}).get("embedded_report"))
     if embedded_report:
         report_card = dict((decision.answer_payload or {}).get("report_card") or {})
+        projection_key = str(report_card.get("projection_key") or f"decision:{decision.id}")
+        wechat_answer = ctx.choice_channel == "wechat" and decision.status == "resolved_by_user"
+        if wechat_answer:
+            ctx.service.supersede_projection_notifications({projection_key}, reason="Answered through WeChat")
         owner_outcome = (
             "resolved_by_user"
             if decision.status == "resolved_by_user"
@@ -749,7 +799,9 @@ async def _update_project_decision_card(
             color=str(report_card.get("color") or "blue"),
             footer=[
                 (
-                    "Project Owner · 已按你的选择继续"
+                    "Project Owner · 微信已作答"
+                    if wechat_answer
+                    else "Project Owner · 已按你的选择继续"
                     if decision.status == "resolved_by_user"
                     else "Project Owner · 等待你的调整"
                     if decision.status == "awaiting_adjustment"
@@ -805,10 +857,11 @@ async def _update_project_decision_card(
             card=card,
             project_id=project.id,
             update_message_id=decision.card_message_id,
-            projection_key=str(report_card.get("projection_key") or f"decision:{decision.id}"),
+            projection_key=projection_key,
             subject_type="root_turn",
             subject_id=str(report_card.get("subject_id") or decision.native_turn_id or decision.id),
             lifecycle_status=decision.status,
+            selected_action=decision.user_override if wechat_answer else None,
             resolved_by=resolved_by,
             resulting_state=project.execution_status,
         )
@@ -2370,15 +2423,19 @@ async def handle_card_action(
             ctx.service.set_chat_user_context(
                 _chat_id(ctx, action.open_id), action.open_id, project.id
             )
+        record_only = (decision.decision_type == "advice"
+                       and str(selected_option.get("action") or "execute") == "record_only")
         if bool((decision.answer_payload or {}).get("embedded_report")):
             # This is still the unresolved event represented by the current
             # result card, so resolving it in place preserves the timeline and
             # avoids turning a user choice into another AI-decision card.
-            await _update_project_decision_card(
-                ctx, project, updated, resolved_by=action.open_id
-            )
+            try:
+                await _update_project_decision_card(ctx, project, updated, resolved_by=action.open_id)
+            except Exception:
+                if ctx.choice_channel != "wechat":
+                    raise
+                logger.warning("Feishu report update failed for WeChat choice %s", decision.id, exc_info=True)
         else:
-            await _close_historical_interaction(ctx, decision.card_message_id)
             receipt = build_project_decision_card(
                 updated.id,
                 project_name=project.name or project.id,
@@ -2393,35 +2450,20 @@ async def handle_card_action(
                 actor_duration_seconds=updated.actor_duration_seconds,
                 chat_id=project.feishu_chat_id,
                 chat_type=project.feishu_chat_type,
+                via_wechat=ctx.choice_channel == "wechat",
             )
-            receive_id, receive_id_type = _recipient(ctx, action.open_id)
-            receipt_message_id = await deliver_card(
-                ctx.service,
-                ctx.bridge,
-                dedupe_key=f"project-owner-choice-receipt:{decision.id}",
-                recipient_id=receive_id,
-                recipient_type=receive_id_type,
-                intent_type="decision",
-                card=receipt,
-                project_id=project.id,
-                projection_key=f"decision:{decision.id}:resolution",
-                subject_type="project_decision_resolution",
-                subject_id=decision.id,
-                lifecycle_status="resolved_by_user",
-                selected_action=selected,
-                resolved_by=action.open_id,
-                resulting_state="running",
+            receipt_message_id = await _deliver_choice_receipt(
+                ctx, action, project, receipt, subject_id=decision.id, intent="decision",
+                message_id=decision.card_message_id, selected=selected,
+                resulting_state=project.execution_status if record_only else "running",
             )
-            if receipt_message_id:
+            if receipt_message_id and receipt_message_id != decision.card_message_id:
                 ctx.service.update_project_decision(
                     updated.id,
                     status="resolved_by_user",
                     card_message_id=receipt_message_id,
                 )
-        if (
-            decision.decision_type == "advice"
-            and str(selected_option.get("action") or "execute") == "record_only"
-        ):
+        if record_only:
             return None
         await _deliver_to_root(
             ctx,
@@ -2931,6 +2973,10 @@ async def _handle_question_action(
             commit=False,
         ):
             raise RuntimeError("Question interaction reservation was lost")
+        if ctx.choice_channel == "wechat" and not interaction.card_message_id:
+            # An outbox retry only updates the projection. Keep the verified
+            # original message with the answer even if the first PATCH fails.
+            interaction.card_message_id = action.message_id
         ctx.service.session.commit()
     except Exception:
         ctx.service.session.rollback()
@@ -2964,7 +3010,9 @@ async def _handle_question_action(
     for question in questions:
         answer = ctx.service.get_question_answer(question.id)
         if answer is not None and not answer.skipped and answer.answer:
-            receipt_answers[question.question_id] = str(answer.answer)
+            receipt_answers[question.question_id] = str(
+                (answer.answer_label or answer.answer) if ctx.choice_channel == "wechat" else answer.answer
+            )
             if is_async_question:
                 answer_lines.append(
                     f"{question.question}\n答复：{answer.answer_label or answer.answer}"
@@ -2999,27 +3047,16 @@ async def _handle_question_action(
         chat_type=project.feishu_chat_type,
         submitted_answers=receipt_answers,
         resolution_note=receipt_note,
+        via_wechat=ctx.choice_channel == "wechat",
     )
     if action.message_id:
-        receive_id, receive_id_type = _recipient(ctx, action.open_id)
-        await _close_historical_interaction(ctx, action.message_id)
-        receipt_message_id = await deliver_card(
-            ctx.service,
-            ctx.bridge,
-            dedupe_key=f"question-receipt:{interaction.id}",
-            recipient_id=receive_id,
-            recipient_type=receive_id_type,
-            intent_type="question",
-            card=receipt,
-            project_id=project.id,
-            projection_key=f"question:{interaction.id}:resolution",
-            subject_type="question_interaction_resolution",
-            subject_id=interaction.id,
-            lifecycle_status="resolved_by_user",
-            resolved_by=action.open_id,
+        receipt_message_id = await _deliver_choice_receipt(
+            ctx, action, project, receipt, subject_id=interaction.id, intent="question",
+            message_id=action.message_id,
+            selected=receipt_answers.get(target_id) if ctx.choice_channel == "wechat" else None,
             resulting_state=None if is_async_question else "running",
         )
-        if receipt_message_id:
+        if receipt_message_id and receipt_message_id != interaction.card_message_id:
             interaction.card_message_id = receipt_message_id
             ctx.service.session.add(interaction)
             ctx.service.session.commit()
@@ -3045,6 +3082,8 @@ async def _handle_question_action(
             project.id,
             "用户回答了上一轮问题：\n" + json.dumps(answers, ensure_ascii=False),
         )
+    if ctx.choice_channel == "wechat":
+        return None
     await _send_card(
         ctx,
         action.open_id,

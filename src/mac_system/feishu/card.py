@@ -195,6 +195,7 @@ def build_project_decision_card(
     details_expanded: bool = False,
     execution_status: str = "not_applicable",
     execution_rounds: int = 0,
+    via_wechat: bool = False,
 ) -> dict[str, Any]:
     """Render one durable, non-blocking AI Project Owner decision.
 
@@ -214,6 +215,8 @@ def build_project_decision_card(
         "superseded": "这项决定已被后续决定替代",
         "advice": "这是一条建议，等待你的选择",
     }.get(status, "AI 决策记录")
+    if status == "resolved_by_user" and via_wechat:
+        status_text = "已通过微信提交"
     primary_label = (
         "建议"
         if status == "advice"
@@ -381,7 +384,7 @@ def build_project_decision_card(
                 if status == "advice"
                 else "需要你选择"
                 if status == "requires_user"
-                else "你的选择"
+                else ("微信已作答" if via_wechat else "你的选择")
                 if status == "resolved_by_user"
                 else "AI 决策记录"
             ),
@@ -729,6 +732,7 @@ def build_question_batch_card(
     inline_free_text_question_id: str | None = None,
     owner_decision: dict[str, Any] | None = None,
     owner_reviewing: bool = False,
+    via_wechat: bool = False,
 ) -> dict[str, Any]:
     """Render Codex `request_user_input` as a state-synchronized card."""
 
@@ -930,7 +934,10 @@ def build_question_batch_card(
         reason = str(question.get("reason") or "")
         if reason:
             text += f"\n{reason}"
-        if is_question_submitted:
+        if via_wechat and is_question_submitted:
+            text += f"\n**已通过微信选择** · {format_card_markdown(str(final_answer))}"
+            options = []
+        elif is_question_submitted:
             text += f"\n已提交：{final_answer}"
         elif selected:
             text += f"\n已选：{selected}"
@@ -1064,7 +1071,7 @@ def build_question_batch_card(
     # or ``root_agent`` into the card header.
     del agent, stage
     title = (
-        "已提交"
+        ("微信已作答" if via_wechat else "已提交")
         if all_submitted
         else (
             "Owner 审阅中"
@@ -1087,4 +1094,6 @@ def build_question_batch_card(
             "green" if all_submitted else ("blue" if owner_reviewing else "orange"),
         ),
     }
+    if via_wechat and all_submitted:
+        card["config"]["summary"] = {"content": ("微信已作答 · " + "、".join(submitted_answers.values()))[:500]}
     return {"schema": "2.0", **card, "body": {"elements": elements}}

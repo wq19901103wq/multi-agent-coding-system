@@ -369,7 +369,10 @@ async def test_owner_choice_superseded_before_delivery_is_not_sent(service, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["async", "advice", "changed", "ambiguous", "unbound", "approval"])
+@pytest.mark.parametrize("kind", [
+    "async", "conversation", "advice", "record_only", "embedded", "retry", "question_retry",
+    "changed", "ambiguous", "unbound", "approval", "feishu_first", "replaced",
+])
 async def test_bound_wechat_number_uses_original_action_once(service, monkeypatch, kind):
     from unittest.mock import Mock
     from mac_system.core.wechat_choices import binding_for, route_reply, submit_reply
@@ -383,7 +386,13 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
     service.session.add(ProjectUser(project_id="p", open_id="ou-owner", role="owner"))
     form = user_waiting(service)
     form.stage = "native_approval" if kind == "approval" else ASYNC_USER_INPUT_STAGE
+    if kind == "conversation":
+        form.stage = "conversation"
+        resolve = Mock(return_value=True)
+        monkeypatch.setattr("mac_system.core.root_agent.resolve_root_user_input", resolve)
     opts = [{"key": "keep", "label": "保留"}, {"key": "go", "label": "继续"}]
+    if kind == "record_only":
+        opts[1]["action"] = "record_only"
     question = Question(id="q1", interaction_id="q", question_id="1", question="继续还是保留？", options=opts)
     service.session.add(question)
     service.session.commit()
@@ -400,7 +409,8 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
         return httpx.Response(200, json={"ret": 0})
 
     fake_api(monkeypatch, respond)
-    if kind != "advice":
+    owner = kind in {"advice", "record_only", "embedded", "retry", "feishu_first", "replaced"}
+    if not owner:
         notice = queue(service)
         await retry_wechat_reminder(service, notice)
         assert notice.status == "sent"
@@ -410,15 +420,24 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
             return
         assert "1. 保留" in requests[0] and "2. 继续" in requests[0]
 
-    if kind in {"advice", "ambiguous"}:
+    if owner or kind == "ambiguous":
         decision = owner_choice(service)
         decision.options = opts
         decision.card_message_id = "om-decision"
+        if kind == "embedded":
+            decision.answer_payload = {"embedded_report": True, "report_card": {
+                "projection_key": "report:turn", "subject_id": "turn", "content": "原始报告",
+            }}
         service.session.commit()
         bridge._send_interactive.return_value = "om-decision"
-        await deliver_card(service, bridge, dedupe_key="advice", project_id="p", recipient_id="oc-demo",
-                           recipient_type="chat_id", intent_type="advice", card={},
-                           subject_id="choice", subject_type="project_decision", lifecycle_status="requires_user")
+        await deliver_card(
+            service, bridge, dedupe_key="advice", project_id="p", recipient_id="oc-demo",
+            recipient_type="chat_id", intent_type="advice", card={},
+            projection_key="report:turn" if kind == "embedded" else "decision:choice",
+            subject_id="turn" if kind == "embedded" else "choice",
+            subject_type="root_turn" if kind == "embedded" else "project_decision",
+            lifecycle_status="requires_user",
+        )
         choice = queue_wechat_reminder(service, project_id="p", event_key="decision:choice", decision_id="choice")
         await retry_wechat_reminder(service, choice)
         assert "2. 继续" in requests[-1]
@@ -428,8 +447,19 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
 
     orchestrator = Mock(rotate_root_progress_for_timeline_event=AsyncMock())
     ctx = FeishuHandlerContext(bridge, service, orchestrator)
+    bridge.reset_mock()
+    if kind in {"retry", "question_retry"}:
+        bridge.update_card.side_effect = [httpx.ConnectError("offline"), None]
+
     async def dispatch(account_id, project_id, payload):
         assert (account_id, project_id) == ("default", "p")
+        # Between the inbox match and the account handler, the original
+        # card may have changed or a Feishu action may have won the claim.
+        if kind == "feishu_first":
+            assert service.claim_owner_choice("choice", "保留", "ou-owner", "feishu")
+        if kind == "replaced":
+            service.get_card_projection_by_message_id("om-decision").subject_id = "another-choice"
+            service.session.commit()
         await submit_reply(ctx, project_id, payload)
 
     send = AsyncMock(side_effect=dispatch)
@@ -438,22 +468,64 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
     await route_reply(service, account, send, "2", now, "9")
     send.assert_not_awaited()
     await route_reply(service, account, send, "3", now, "2")
+    if kind in {"feishu_first", "replaced"}:
+        send.assert_awaited_once()
+        bridge.update_card.assert_not_awaited()
+        bridge._send_interactive.assert_not_awaited()
+        orchestrator.schedule_root_agent.assert_not_called()
+        assert decision.user_override == ("保留" if kind == "feishu_first" else None)
+        return
     if kind == "changed":
         send.assert_not_awaited()
         return
     if kind == "ambiguous":
         send.assert_not_awaited()
+        hint = service.session.exec(select(NotificationOutbox).where(
+            NotificationOutbox.dedupe_key.startswith("wechat:guidance:"))).one()
+        await retry_wechat_reminder(service, hint)
+        assert hint.status == "sent" and "未提交" in requests[-1]
+        for item in (choice, notice):
+            assert "#" + item.payload["choice"][:6].upper() + " 2" in requests[-1]
         await route_reply(service, account, send, "4", now, "#" + notice.payload["choice"][:6] + " 2")
     await route_reply(service, account, send, "3", now, "2")
     send.assert_awaited_once()
-    orchestrator.schedule_root_agent.assert_called_once()
-    if kind == "advice":
+    assert ctx.choice_channel == "feishu"
+    target = "om-decision" if owner else "om-original"
+    bridge.update_card.assert_awaited_once()
+    original, card = bridge.update_card.await_args.args
+    assert original == target and "微信已作答" in str(card) and "继续" in str(card)
+    assert "button" not in str(card) and "submit_selected_options" not in str(card)
+    if kind == "embedded":
+        assert "原始报告" in str(card)
+    if kind in {"retry", "question_retry"}:
+        pending = service.session.exec(select(NotificationOutbox).where(
+            NotificationOutbox.status == "failed", NotificationOutbox.channel == "feishu")).one()
+        assert pending.payload["update_message_id"] == target
+        if kind == "question_retry":
+            assert form.card_message_id == target
+        await retry_notification(service, bridge, pending)
+        assert bridge.update_card.await_count == 2 and bridge.update_card.await_args.args == (target, card)
+    bridge.delete_message.assert_not_awaited()
+    bridge._send_interactive.assert_not_awaited()
+    projection = service.get_card_projection_by_message_id(target)
+    assert projection.lifecycle_status == "resolved_by_user"
+    assert projection.selected_action == "继续"
+    if kind == "conversation":
+        resolve.assert_called_once_with(service, "q")
+    if kind in {"record_only", "conversation"}:
+        orchestrator.schedule_root_agent.assert_not_called()
+    else:
+        orchestrator.schedule_root_agent.assert_called_once()
+    if owner:
         assert decision.user_override == "继续"
+        assert decision.card_message_id == target
         assert service.claim_owner_choice("choice", "保留", "ou-owner", "feishu") is None
     else:
-        assert form.status == "answered"
+        assert form.status == "answered" and form.card_message_id == target
+        assert not service.claim_question_interaction("q", resolution_source="user:ou-owner")
         assert service.get_question_answer("q1").answer == "go"
-        assert orchestrator.schedule_root_agent.call_args.kwargs["expected_thread_id"] == "native"
+        if kind != "conversation":
+            assert orchestrator.schedule_root_agent.call_args.kwargs["expected_thread_id"] == "native"
     event = service.session.exec(select(EventLog).where(EventLog.message == "User choice recorded")).one()
     assert event.meta["channel"] == "wechat"
 

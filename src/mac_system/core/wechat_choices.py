@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -69,7 +69,8 @@ def choice_for(service, account, notice) -> Choice | None:
             return None
         card = _pending_card(service, form)
         questions = service.get_questions_for_interaction(interaction_id)
-        if not card or len(questions) != 1:
+        if (not card or len(questions) != 1
+                or (form.card_message_id and form.card_message_id != card.provider_message_id)):
             return None
         q = questions[0]
         if q.status != "pending" or q.multiple or q.sensitivity != "internal" or q.secret_env_var:
@@ -83,6 +84,15 @@ def choice_for(service, account, notice) -> Choice | None:
                 or (decision.answer_payload or {}).get("continue_execution")):
             return None
         message_id = decision.card_message_id
+        projection = service.get_card_projection_by_message_id(message_id)
+        if projection:
+            expected = {("project_decision", decision.id)}
+            payload = decision.answer_payload or {}
+            if payload.get("embedded_report"):
+                report = payload.get("report_card") or {}
+                expected.add(("root_turn", report.get("subject_id") or decision.native_turn_id or decision.id))
+            if projection.project_id != p.id or (projection.subject_type, projection.subject_id) not in expected:
+                return None
         if not service.session.exec(select(NotificationOutbox.id).where(
             NotificationOutbox.project_id == p.id, NotificationOutbox.status == "sent",
             NotificationOutbox.recipient_id == p.feishu_chat_id,
@@ -109,7 +119,7 @@ def choice_for(service, account, notice) -> Choice | None:
     for n, (label, option) in enumerate(zip(labels, options), 1):
         detail = option.get("description")
         lines.append(f"{n}. {label}" + (f"（{detail}）" if detail else ""))
-    lines.append(f"直接回数字。多题同时待答请带题号，如 #{code} 1。")
+    lines.append(f"只有本题待答时可直接回数字。多题请带题号，如 #{code} 1。")
     text = "\n".join(lines)
     if len(text.encode()) > 1800 or redact_text(text) != text:
         return None
@@ -162,14 +172,13 @@ async def submit_reply(ctx, project_id: str, data: dict) -> None:
     if not found:
         return
     notice, choice, index = found
-    if (notice.id != data["notice_id"] or notice.project_id != project_id
+    if (choice.digest != data.get("digest") or notice.id != data["notice_id"] or notice.project_id != project_id
             or notice.bot_account_id != ctx.bot_account_id):
         return
     project = service.require_project(project_id)
     interaction = notice.payload.get("interaction_id")
     decision = notice.payload.get("decision_id")
-    ctx.choice_channel = "wechat"
-    await handle_card_action(ctx, ButtonAction(
+    await handle_card_action(replace(ctx, choice_channel="wechat"), ButtonAction(
         open_id=choice.actor, approval_id=interaction or decision, decision_id=decision,
         action="answer_question_option" if interaction else "select_owner_option",
         option_key=choice.keys[index], state="ROOT_AGENT_WAITING_USER",
@@ -178,24 +187,72 @@ async def submit_reply(ctx, project_id: str, data: dict) -> None:
     ))
 
 
+def guidance_text(service, account, payload, *, now):
+    """Rebuild references without copying prompts, options or answers."""
+    if not service.settings.wechat_choice_binding or payload.get("account") != binding_for(account, ""):
+        return None
+    incoming = datetime.utcfromtimestamp(payload["created_ms"] / 1000)
+    if not now - timedelta(hours=24) <= incoming <= now + timedelta(seconds=30):
+        return None
+    lines = []
+    for notice in _recent(service, account, now):
+        if notice.id not in payload["notices"] or notice.updated_at >= incoming:
+            continue
+        choice = choice_for(service, account, notice)
+        if not choice or choice.digest != notice.payload.get("choice"):
+            continue
+        code = choice.digest[:6].upper()
+        replies = " / ".join(f"#{code} {n}" for n in range(1, len(choice.keys) + 1))
+        sent = notice.updated_at.replace(tzinfo=timezone.utc).astimezone()
+        line = f"{sent:%m-%d %H:%M:%S} · {replies}"
+        if len(("\n".join(lines) + line).encode()) > 1400:
+            lines.append("还有其他待答题，请对照原消息的题号回复。")
+            break
+        lines.append(line)
+    if not lines:
+        return None
+    return "这次选择未提交。请对照原题的发送时间和题号，复制下方对应的「#题号 数字」回复。\n" + "\n".join(lines)
+
+
+def queue_reply_guidance(service, account, created_ms, *, now):
+    payload = {
+        "account": binding_for(account, ""), "created_ms": created_ms,
+        "notices": [n.id for n in _recent(service, account, now) if n.payload.get("choice")],
+    }
+    if not guidance_text(service, account, payload, now=now):
+        return
+    bucket = int(now.replace(tzinfo=timezone.utc).timestamp()) // 60
+    hint_key = hashlib.sha256(json.dumps(payload["notices"]).encode()).hexdigest()
+    service.enqueue_notification(
+        channel="wechat", dedupe_key=f"wechat:guidance:{payload['account']}:{hint_key}:{bucket}",
+        recipient_id=account["userId"], recipient_type="ilink_user_id", intent_type="reminder",
+        payload={"guidance": payload}, commit=False,
+    )
+
+
 async def route_reply(service, account, dispatch, message_id, created_ms, text):
     # Ordinary conversation never becomes a command and is never persisted.
-    if not re.fullmatch(r"(?:#?[0-9a-fA-F]{6}\s+)?[1-9]", text.strip()):
+    if not re.fullmatch(r"(?:#?[0-9a-fA-F]{6}\s+)?[0-9]{1,3}", text.strip()):
         return
     key = "wechat-choice:" + hashlib.sha256(
         json.dumps([account["botId"], account["userId"], message_id]).encode()
     ).hexdigest()
     if service.session.get(ProcessedEvent, key):
         return
-    found = match_reply(service, account, created_ms, text, now=datetime.utcnow())
+    now = datetime.utcnow()
+    found = match_reply(service, account, created_ms, text, now=now)
     if found:
-        notice, _, _ = found
-        data = {"notice_id": notice.id, "created_ms": created_ms, "number": text.strip()}
+        notice, choice, _ = found
+        data = {"notice_id": notice.id, "created_ms": created_ms, "number": text.strip(),
+                "digest": choice.digest}
         await dispatch(notice.bot_account_id, notice.project_id, data)
-    # An ambiguous number cannot become valid when another form later closes.
-    service.session.exec(insert(ProcessedEvent).values(
+    # The inbox cursor may replay a failed dispatch. Only acknowledge after
+    # dispatch, or atomically with guidance so ambiguity cannot later vanish.
+    claimed = service.session.exec(insert(ProcessedEvent).values(
         event_id=key, event_type="wechat_choice",
     ).on_conflict_do_nothing())
+    if claimed.rowcount and not found:
+        queue_reply_guidance(service, account, created_ms, now=now)
     service.session.commit()
 
 
