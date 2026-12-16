@@ -330,6 +330,10 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                             raise ProjectLeadRuntimeError("Claude result belongs to another session")
                         # Background notifications have their own native results.
                         if message.origin is None or message.origin.get("kind") == "human":
+                            # A native cancellation can also originate in a
+                            # permission callback, before a steer is acknowledged.
+                            if message.terminal_reason in _ABORTED:
+                                self._interrupted = True
                             if self._pending_inputs and not self._interrupted:
                                 continue
                             result = message
@@ -431,6 +435,8 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                 choices=("accept", "decline", "cancel"),
             ))
             decision = response.get("decision")
+            if decision == "cancel":
+                self._interrupted = True
             return (PermissionResultAllow() if decision == "accept" else
                     PermissionResultDeny(message="MAC declined the operation", interrupt=decision == "cancel"))
         finally:

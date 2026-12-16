@@ -515,13 +515,44 @@ async def test_provider_switch_saves_without_waiting_for_turn(root_context, stat
         assert durable.status == status
         assert session.get(Project, "proj-root").context == context
     engine.store.set_turn("proj-root", turn_id=None, status="idle")
-    await engine.multi_agent_mode("proj-root", "8")
+    await engine.multi_agent_mode("proj-root", "native")
     assert engine.store.ensure("proj-root").provider == "codex"
     assert not engine.store.ensure("proj-root").next_turn_settings
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,turn_id", [("running", None), ("idle", "active-turn")])
+async def test_owner_continuation_applies_choice_saved_before_restart(root_context, monkeypatch):
+    session, engine = root_context
+    engine.store.switch_provider("proj-root", "kimi_code")
+    row = engine.store.set_native_thread("proj-root", "kimi-thread")
+    row.next_turn_settings = {"provider": "codex", "new_thread": True}
+    row.last_user_request = "continue"
+    row.restart_recovery_pending = True
+    session.commit()
+    starts = []
+
+    async def execute(project, text, state, **kwargs):
+        active = engine.store.ensure(project.id)
+        starts.append((active.provider, active.native_thread_id))
+        if not active.native_thread_id:
+            engine.store.set_native_thread(project.id, "fresh")
+        turn = f"turn-{len(starts)}"
+        thread = active.native_thread_id
+        await engine._on_event(project.id, AgentEvent(
+            "turn/started", thread, turn, {"turn": {"id": turn, "status": "inProgress"}},
+        ))
+        return None, TurnResult(thread, turn, "completed", "done", ())
+
+    monkeypatch.setattr(engine, "_run_with_failover", execute)
+    await engine.run("proj-root", "resume", request_origin="system_recovery",
+                     recovery_thread_id="kimi-thread")
+    await engine.run("proj-root", "after review", request_origin="project_owner")
+    assert starts == [("kimi_code", "kimi-thread"), ("codex", None)]
+    assert not row.next_turn_settings and row.active_turn_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,turn_id", [("running", "active-turn"), ("idle", "active-turn")])
 async def test_provider_switch_checks_durable_state_and_releases_lock(
     root_context, status, turn_id,
 ):
@@ -537,6 +568,18 @@ async def test_provider_switch_checks_durable_state_and_releases_lock(
     assert await engine.set_lead_provider("proj-root", "codex") == ("kimi_code", "codex")
     assert not durable.next_turn_settings
     assert durable.native_thread_id == "codex-thread"
+
+
+@pytest.mark.asyncio
+async def test_provider_switch_preserves_unsubmitted_request_without_a_live_turn(root_context):
+    session, engine = root_context
+    engine.store.begin_turn("proj-root", user_request="not submitted")
+    await engine.set_lead_provider("proj-root", "kimi_code")
+    row = engine.store.ensure("proj-root")
+    assert row.provider == "kimi_code" and not row.next_turn_settings
+    assert row.status == "idle" and row.active_turn_id is None
+    assert row.last_user_request == "not submitted"
+    assert session.get(Project, "proj-root").context["queued_user_request_ts"]
 
 
 @pytest.mark.asyncio

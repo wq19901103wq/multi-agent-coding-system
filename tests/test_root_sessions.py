@@ -145,14 +145,13 @@ def test_explicit_provider_switch_rejects_active_turn(session):
 
 def test_terminal_turn_projection_overwrites_concurrent_event_session(session):
     store = RootSessionStore(session)
+    root = store.ensure("proj-1")
+    assert root.active_turn_id is None
     project = session.get(Project, "proj-1")
     assert project.execution_status == "idle"
 
     with Session(session.get_bind()) as event_session:
-        event_project = event_session.get(Project, "proj-1")
-        event_project.execution_status = "running"
-        event_session.add(event_project)
-        event_session.commit()
+        RootSessionStore(event_session).set_turn("proj-1", turn_id="native", status="running")
 
     # The owning Session still has the old idle value cached. The terminal
     # lifecycle boundary must nevertheless write idle over the event Session's
@@ -161,6 +160,8 @@ def test_terminal_turn_projection_overwrites_concurrent_event_session(session):
     session.expire_all()
 
     assert session.get(Project, "proj-1").execution_status == "idle"
+    assert root.active_turn_id is None and root.status == "idle"
+    assert store.switch_provider("proj-1", "kimi_code") == ("codex", "kimi_code")
 
 
 def test_service_restart_recovers_interrupted_native_turn(session):

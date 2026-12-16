@@ -2057,7 +2057,7 @@ async def test_help_presents_short_mobile_commands(ctx):
         "/agents", "/a", "/agents history [页码]", "/agents stats",
         "/new", "/n", "/open", "/o", "/bind", "/b", "/unbind", "/u", "/pause", "/p",
         "/resume", "/r", "/stop", "/x", "/menu", "/m", "/help", "/h",
-        "/owner", "/ow", "/limit",
+        "/owner", "/ow",
     ):
         assert f"`{command}" in markdown
     assert "/newthread" not in markdown

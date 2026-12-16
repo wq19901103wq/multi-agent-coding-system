@@ -296,6 +296,22 @@ async def test_interrupt_without_idle_rejects_late_permissions(runtime, reason):
     assert (await next_task).final_message == "next"
 
 
+@pytest.mark.parametrize("cancel_via_permission", [False, True])
+async def test_sdk_abort_ends_turn_even_with_unacknowledged_steer(runtime, cancel_via_permission):
+    task, client = await start(runtime)
+    await runtime.steer(runtime.active_turn_id, "pending")
+    context = SimpleNamespace(tool_use_id="tool", description="operation")
+    if cancel_via_permission:
+        runtime.server_request_handler = lambda request: {"decision": "cancel"}
+        denied = await runtime._permission("Bash", {"command": "pwd"}, context)
+        assert isinstance(denied, PermissionResultDeny) and denied.interrupt
+        runtime.server_request_handler = lambda request: pytest.fail("late approval")
+        assert (await runtime._permission("Bash", {}, context)).interrupt
+    client.result("", terminal_reason="aborted_tools")
+    assert (await asyncio.wait_for(task, 1)).status == "interrupted"
+    assert (await runtime._permission("Bash", {}, context)).interrupt
+
+
 async def test_native_questions_permissions_and_live_tool_bindings(runtime):
     observed = []
     decision = 'accept'

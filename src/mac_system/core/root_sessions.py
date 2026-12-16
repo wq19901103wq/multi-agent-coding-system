@@ -273,6 +273,10 @@ class RootSessionStore:
         """
 
         row = self.ensure(project_id)
+        # turn/started is persisted in an independent event session. The
+        # caller may still have a cached None, which would suppress the
+        # terminal UPDATE and block an already saved provider switch.
+        self.session.refresh(row, attribute_names=["active_turn_id", "status", "last_error"])
         row.active_turn_id = turn_id
         row.status = status
         row.last_error = error
