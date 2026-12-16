@@ -17,8 +17,10 @@ from mac_system.core.project_files import _is_public_file
 from mac_system.utils.redaction import redact_text
 
 
-_MAX_PATCH = 64 * 1024
+# The size of a tool reply is independent of the private trial/apply budget.
+INLINE_PATCH_BYTES = 64 * 1024
 _MAX_FILES = 16 * 1024 * 1024
+_MAX_PATCH = 16 * 1024 * 1024
 
 
 def _safe_file(path: Path) -> bool:
@@ -259,7 +261,7 @@ class _WorkingCopy:
             output.seek(0)
             data = output.read(_MAX_PATCH + 1)
         if len(data) > _MAX_PATCH:
-            raise ValueError("Delegation patch exceeds 64 KiB")
+            raise ValueError("Delegation patch exceeds 16 MiB")
         if b"\nBinary files " in data or b"\0" in data:
             raise ValueError("Binary delegation patch is unsupported")
         patch = data.decode("utf-8")

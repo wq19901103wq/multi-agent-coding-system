@@ -43,6 +43,7 @@ from mac_system.agents.root_runtime import (
 from mac_system.agents.approval_adapter import (
     ApprovalRequest, UserInputRequest, _request_user_input_response,
 )
+from mac_system.agents.delegation_workspace import INLINE_PATCH_BYTES
 from mac_system.agents.lead_adapters import (
     ASYNC_CARD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, QUOTA_FALLBACKS, VISION_TARGET,
     alternate_model, backend_channel, build_lead_registry, changed_model_context,
@@ -971,11 +972,48 @@ class _DispatchJob:
     announced: bool = False
     collectors: int = 0
     offered_patch: str | None = None
+    review_id: str | None = None
+    reviewed_chars: int = 0
 
     def patch_id(self, item):
         # Bind the exact bytes and file baseline to this caller's reservation.
-        payload = [self.call["reservation"], item["patch_base"], item["patch"]]
-        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        payload = [self.call["reservation"], item["patch_base"]]
+        data = item["patch"].encode()
+        if len(data) <= INLINE_PATCH_BYTES:
+            # Preserve existing receipt IDs, including across an upgrade.
+            return hashlib.sha256(json.dumps([*payload, item["patch"]], sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
+        digest.update(data)
+        return digest.hexdigest()
+
+    def offer_patch(self, item, *, summary_only=False):
+        patch_id = self.patch_id(item)
+        size = len(item["patch"].encode())
+        result = dict(item, patch_id=patch_id, patch_bytes=size)
+        if summary_only:
+            result.pop("patch")
+            result.pop("patch_base")
+        elif size <= INLINE_PATCH_BYTES:
+            self.offered_patch = patch_id
+        else:
+            if self.review_id != patch_id:
+                self.review_id, self.reviewed_chars = patch_id, 0
+                self.offered_patch = None
+            # A partial diff must never look like a complete, applicable patch.
+            result.update(self.patch_chunk(result.pop("patch"), 0))
+        return result
+
+    def patch_chunk(self, patch, offset):
+        # The job owns an immutable result. Allow repeated reads but never a
+        # gap, even after a restart (the new job starts with no review state).
+        if not self.review_id or not patch or not 0 <= offset <= self.reviewed_chars or offset >= len(patch):
+            raise ValueError("Collect the result first, then follow next_patch_offset in order")
+        end = min(offset + 16384, len(patch))
+        self.reviewed_chars = max(self.reviewed_chars, end)
+        if end == len(patch):
+            self.offered_patch = self.review_id
+        return {"patch_id": self.review_id, "patch_offset": offset,
+                "next_patch_offset": end if end < len(patch) else None, "patch_chunk": patch[offset:end]}
 
     def terminal_status(self):
         if self.task.cancelled():
@@ -3733,6 +3771,9 @@ class RootAgentEngine:
                 "task_name": text,
                 "patch_id": {"type": "string", "pattern": "^[a-f0-9]{64}$",
                              "description": "With action=apply and task_name only, after reviewing that result."},
+                "patch_offset": {"type": "integer", "minimum": 1,
+                                 "description": "For a large diff, pass next_patch_offset with action=result "
+                                                "and one task_name. Review all chunks before applying."},
                 "summary_only": {"type": "boolean", "description": "For result, omit diffs and baselines. "
                                  "Collect full result before applying."},
                 "task_names": {
@@ -3884,6 +3925,21 @@ class RootAgentEngine:
         async def execute(calls, context, current, *, collecting=True):
             try:
                 batch = await self._run_external_agents(project, {"agents": calls}, context, delegated=current)
+                # Both the single-call and batch replay caches carry only a
+                # reference for large diffs. Resolve it in this caller's scope.
+                for call, item in zip(calls, batch["results"]):
+                    if ref := item.get("patch_ref"):
+                        with Session(self.bind) as session:
+                            row = session.get(AgentSession, ref)
+                            if (not row or row.project_id != project.id or row.task_name != call["task_name"]
+                                    or row.id != call.get("reservation", ref) or row.provider != call["provider"]
+                                    or row.access != call["access"] or row.result.get("cancelled")
+                                    or row.result.get("parent_agent_id") != current.parent_id
+                                    or row.result.get("write_paths") != call["write_paths"]
+                                    or not row.result.get("patch")):
+                                raise ValueError("Large patch unavailable for this task")
+                            call["reservation"] = ref
+                            item.update(patch=row.result["patch"], patch_base=row.result["patch_base"])
                 return batch, await checked(batch, collecting=collecting)
             except (Exception, asyncio.CancelledError):
                 await self._record_patch_checks(project.id, calls, interrupted=True)
@@ -3912,7 +3968,7 @@ class RootAgentEngine:
             if send := recipient():
                 context.track(asyncio.create_task(notify_when_ready(job, context, current, send)))
 
-        async def inspect_job(job, current, action, wait_seconds, summary_only=False):
+        async def inspect_job(job, current, action, wait_seconds, summary_only=False, patch_offset=None):
             task = job.task
             name = job.call["task_name"]
             if action == "cancel" and not task.done() and not job.cancelling:
@@ -3943,6 +3999,11 @@ class RootAgentEngine:
             if exc := task.exception():
                 return {**reply, "status": "failed", "success": False, "error": redact_text(str(exc))[:500]}
             raw, outcome = task.result()
+            if patch_offset is not None:
+                # Continue the same checked result without replaying the Git
+                # trial for every chunk. Apply always rechecks the live files.
+                chunk = job.patch_chunk(outcome["results"][0].get("patch"), patch_offset)
+                return {**reply, "status": job.terminal_status(), "success": True, "results": [chunk]}
             if action == "result" and "integration" in outcome:
                 item = outcome["results"][0]
                 if outcome["integration"]["status"] != "conflict" or item.get("application"):
@@ -3956,14 +4017,7 @@ class RootAgentEngine:
                 reply.update(outcome)
                 item = outcome["results"][0]
                 if item.get("patch") and item["success"]:
-                    patch_id = job.patch_id(item)
-                    compact = dict(item, patch_id=patch_id, patch_bytes=len(item["patch"].encode()))
-                    if summary_only:
-                        compact.pop("patch")
-                        compact.pop("patch_base")
-                    else:
-                        job.offered_patch = patch_id
-                    reply["results"] = [compact]
+                    reply["results"] = [job.offer_patch(item, summary_only=summary_only)]
             return reply
 
         async def apply_job(job, current, context, patch_id):
@@ -4021,6 +4075,10 @@ class RootAgentEngine:
             action = arguments.get("action")
             owner = (context.thread_id, context.turn_id)
             grouped = "task_names" in arguments
+            if "patch_offset" in arguments and (
+                    action != "result" or arguments.keys() != {"action", "task_name", "patch_offset"}
+                    or type(arguments["patch_offset"]) is not int):
+                raise ValueError("Use patch_offset only with action=result and one task_name")
             if action == "apply":
                 if arguments.keys() != {"action", "task_name", "patch_id"}:
                     raise ValueError("Use apply with only task_name and patch_id")
@@ -4046,7 +4104,7 @@ class RootAgentEngine:
                     for job in selected:
                         try:
                             reply = await inspect_job(job, current, action, arguments.get("wait_seconds", 0),
-                                                      arguments.get("summary_only", False))
+                                                      arguments.get("summary_only", False), arguments.get("patch_offset"))
                         except ValueError as exc:
                             if not grouped:
                                 raise
@@ -4080,7 +4138,9 @@ class RootAgentEngine:
                         if job.task.done():
                             job.announced = True
                     return {"tasks": states}
-                raise ValueError("Task name already used. Collect results by task_name.")
+                if action is not None or any(job and (job.call_id != context.call_id
+                                                      or not job.call.get("synchronous")) for job in existing):
+                    raise ValueError("Task name already used. Collect results by task_name.")
             calls = []
             if len(names) > current.budget.remaining:
                 raise ValueError("Shared delegation budget exhausted. Finish locally.")
@@ -4142,7 +4202,25 @@ class RootAgentEngine:
                     current.budget.remaining -= len(calls)
                     synchronous.update(batch)
                     try:
-                        _, outcome = await execute(calls, context, current)
+                        raw, outcome = await execute(calls, context, current)
+                        # Legacy synchronous callers still receive ordered trial
+                        # results. Bind oversized edits for the same review/apply
+                        # path as background jobs, without dispatching again.
+                        for index, item in enumerate(outcome["results"]):
+                            original = raw["results"][index]
+                            if not original.get("patch_ref") or not item.get("patch"):
+                                continue
+                            job = existing[index]
+                            if not job:
+                                future = asyncio.get_running_loop().create_future()
+                                future.set_result(({"results": [original]}, {
+                                    "success": True, "results": [item],
+                                    "integration": {"status": "needs_validation"},
+                                }))
+                                call = dict(calls[index], synchronous=True)
+                                job = _DispatchJob(context.call_id, call, future, announced=True)
+                                jobs[(*owner, item["task_name"])] = job
+                            outcome["results"][index] = job.offer_patch(item)
                         return outcome
                     finally:
                         for key in batch:
@@ -4315,7 +4393,9 @@ class RootAgentEngine:
                         "Completion notices arrive in the active turn or on the next MAC reply as indicated. "
                         "Work in parallel without polling. Group ready results with action=result and task_names. "
                         "Use action=status, result or cancel with one task_name from this caller. "
-                        "After reviewing a background diff, use action=apply with task_name and patch_id. "
+                        "For patch_chunk, read each next_patch_offset with action=result, task_name and "
+                        "patch_offset until null. "
+                        "After reviewing the complete diff, use action=apply with task_name and patch_id if provided. "
                         "It confirms application, not tests. Never echo the diff into a command. "
                         "When retrying a failed job, link the new task with retry_of. "
                         "Only result accepts wait_seconds (0–30, default 0). Collect before finishing "
@@ -4704,6 +4784,7 @@ class RootAgentEngine:
                             instruction += (" Check the final changes against the acceptance criteria before returning. "
                                             "Fix in-scope issues and rerun affected checks. Flag skipped or blocked "
                                             "checks and why. Prefer MAC write_file for scoped edits. "
+                                            "Declared files together and the text diff must each fit in 16 MiB. "
                                             "Edit only these files in your isolated copy, do not commit: "
                                             + json.dumps(paths, ensure_ascii=False))
                         recovery = (_DispatchRecovery(context.thread_id, resume["round"])
@@ -4796,12 +4877,21 @@ class RootAgentEngine:
             if delivery:
                 status, latest = "failed", failure_detail
                 stored_payload["integration"] = delivery["delivery"]
+            patch_reply = {}
             if patch:
                 status, latest = "running", "已生成补丁，等待冲突检查"
                 stored_payload.update(success=None, execution_success=True, integration="pending",
                                       pending_check=arguments["claim_id"], patch_target={})
-                if resume:
+                large = len(patch.encode()) > INLINE_PATCH_BYTES
+                if resume or large:
                     stored_payload.update(patch=patch, patch_base=patch_base)
+                if large and not resume:
+                    stored_payload["resume"] = {
+                        "round": tool_store.ensure(project.id).active_history_round_id,
+                        "thread": context.thread_id, "workspace": str(Path(project.workspace_path).resolve()),
+                        "attempt": 0, "requires": arguments.get("requires", []),
+                    }
+                patch_reply = {"patch_ref": agent.id} if large else {"patch": patch, "patch_base": patch_base}
             # Finish any in-flight card transaction before committing the
             # authoritative provider result. This keeps presentation writes
             # from turning a successful provider execution into a failed Root
@@ -4866,7 +4956,7 @@ class RootAgentEngine:
                 "timeout_seconds": timeout_seconds,
                 "message": _compact_text(answer, limit=8_000) or "",
                 "message_truncated": len(answer) > 8_000,
-                **({"patch": patch, "patch_base": patch_base} if patch is not None else {}),
+                **patch_reply,
                 "error": failure_detail,
                 "cost": result.cost_info,
                 "tool_activity": _external_tool_summary(result.tool_calls),

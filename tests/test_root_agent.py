@@ -67,6 +67,7 @@ from mac_system.models import (
     AgentWorkItem,
     Approval,
     BackendStatus,
+    DynamicToolCall,
     EventLog,
     NotificationOutbox,
     Project,
@@ -9615,6 +9616,102 @@ async def test_mcp_apply_reviewed_patch_by_id(root_context, resumed):
         assert sorted(calls) == ["a", "b", "reader"]
     finally:
         await recovery.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background,resume", [(True, False), (True, True), (False, True)])
+async def test_mcp_large_patch_review_and_apply(root_context, background, resume):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    calls = []
+    data = "成果☀️\n" * 4500
+
+    async def run(name, worktree, **kwargs):
+        calls.append(name)
+        (worktree / "a").write_text(data)
+        (worktree / "b").write_text("tail" * 9000)
+        return "ready"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    (workspace / "a").write_text("original")
+    history = engine.store.begin_turn(project.id, user_request="edit").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    task = _job("large", "claude_code", "a", "b")
+    get = dict(action="result", task_name="large")
+    if background:
+        await send("start", task, action="start")
+        summary = (await send("summary", **get, wait_seconds=5, summary_only=True))["results"][0]
+        assert summary["patch_bytes"] > 65536 and not ({"patch_chunk", "patch", "patch_base"} & summary.keys())
+        with pytest.raises(ValueError, match="review"):
+            await send("early", action="apply", task_name="large", patch_id=summary["patch_id"])
+        first = (await send("group", action="result", task_names=["large"]))["tasks"][0]["results"][0]
+    else:
+        batch = await send("batch", task)
+        assert batch == await send("batch", task)
+        first = batch["results"][0]
+
+    session.expire_all()
+    row = engine.store.get_agent(project.id, "large")
+    diff = row.result["patch"]
+    assert row.status == "completed" and first["patch_bytes"] == len(diff.encode()) > 65536
+    assert "patch" not in first and first["patch_chunk"] == diff[:first["next_patch_offset"]]
+    cache = session.exec(select(DynamicToolCall)).all()
+    assert len(cache) == 2 and all(row.id in str(c.result) and "成果" not in str(c.result) for c in cache)
+    apply = dict(action="apply", task_name="large", patch_id=first["patch_id"])
+    with pytest.raises(ValueError, match="review"):
+        await send("partial", **apply)
+    with pytest.raises(ValueError, match="in order"):
+        await send("skip", **get, patch_offset=first["next_patch_offset"] + 1)
+    with pytest.raises(ValueError, match="only"):
+        await send("group-page", action="result", task_names=["large"], patch_offset=1)
+
+    recovery = root_agent_module._DispatchRecovery("thread", history)
+    if resume:
+        engine.store.set_turn(project.id, turn_id="new", status="running")
+        _, tool = engine._delegation_tools(project, recovery=recovery)
+        recovery.start("thread", "new")
+
+        def send(key, **options):
+            return tool.handler(options, ToolContext("thread", "new", key, tool.name))
+
+        with pytest.raises(ValueError, match="in order"):
+            await send("stale", **get, patch_offset=first["next_patch_offset"])
+        restored = (await send("restored", **get))["results"][0]
+        assert restored["patch_id"] == first["patch_id"] and restored["patch_chunk"] == first["patch_chunk"]
+    try:
+        page, chunks = first, [first["patch_chunk"]]
+        while (offset := page["next_patch_offset"]) is not None:
+            page = (await send("chunk", **get, patch_offset=offset))["results"][0]
+            assert page["patch_id"] == first["patch_id"] and page["patch_offset"] == offset
+            assert 0 < len(page["patch_chunk"].encode()) <= 65536
+            assert (await send("repeat", **get, patch_offset=offset))["results"][0] == page
+            chunks.append(page["patch_chunk"])
+        assert "".join(chunks) == diff
+        assert (workspace / "a").read_text() == "original" and not (workspace / "b").exists()
+        receipt = await send("accept", **apply)
+        assert receipt["application"] == "applied" and await send("again", **apply) == receipt
+        assert (workspace / "a").read_text() == data and (workspace / "b").read_text() == "tail" * 9000
+        assert calls == ["claude_code"]
+    finally:
+        await recovery.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_large_patch_rechecks_files_after_review(root_context):
+    async def run(name, worktree, **kwargs):
+        (worktree / "a").write_text("x" * 65536)
+        return "ready"
+
+    workspace, _, send = _dispatch_fixture(root_context, "codex", run)
+    await send("start", _job("big", "codex", "a"), action="start")
+    get = dict(action="result", task_name="big")
+    page = (await send("first", **get, wait_seconds=5))["results"][0]
+    (workspace / "a").write_text("concurrent edit")
+    while (offset := page["next_patch_offset"]) is not None:
+        page = (await send("read", **get, patch_offset=offset))["results"][0]
+    rejected = await send("accept", action="apply", task_name="big", patch_id=page["patch_id"])
+    assert not rejected["success"] and rejected["conflicts"] == ["a"]
+    assert (workspace / "a").read_text() == "concurrent edit"
 
 
 @pytest.mark.asyncio

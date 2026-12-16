@@ -90,8 +90,9 @@ async def test_refuse_unsafe_snapshots_and_patches(repo):
     async with isolated_workspace(repo, ["draft.txt"]) as work:
         assert await work.patch() == ""
         target = work.path / "draft.txt"
-        for content, reason in [(b"\0raw", "Binary"), (b"x" * 65536, "64 KiB"),
-                                (b"password=private", "Sensitive")]:
+        for content, reason in [(b"\0raw", "Binary"), (b"password=private", "Sensitive"),
+                                (b"x" * 65536 + b"\0tail", "Binary"),
+                                (b"x" * 65536 + b"\npassword=private", "Sensitive")]:
             target.write_bytes(content)
             with pytest.raises(ValueError, match=reason):
                 await work.patch()
@@ -104,6 +105,15 @@ async def test_refuse_unsafe_snapshots_and_patches(repo):
         with pytest.raises(ValueError, match="outside declared"):
             await work.patch()
     assert (repo / "extra.txt").read_text() == "untracked"
+
+
+async def test_large_patch_is_bounded_even_when_both_file_versions_fit(repo):
+    half = b"x" * (8 * 1024 * 1024)
+    (repo / "draft.txt").write_bytes(half)
+    async with isolated_workspace(repo, ["draft.txt"]) as work:
+        (work.path / "draft.txt").write_bytes(half + b"!")
+        with pytest.raises(ValueError, match="patch exceeds 16 MiB"):
+            await work.patch()
 
 
 async def test_refuse_non_git_workspace(tmp_path):
