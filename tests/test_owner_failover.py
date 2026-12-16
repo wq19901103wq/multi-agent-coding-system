@@ -169,6 +169,17 @@ async def test_owner_failover_never_loops_or_ignores_cancellation(owner_takeover
 
 
 @pytest.mark.asyncio
+async def test_quota_mark_skips_owner_start_and_preserves_one_handoff(owner_takeover):
+    from mac_system.core.provider_status import record_backend_status
+    owner, project, calls, _ = owner_takeover
+    record_backend_status(owner.service.session, "codex", None, "quota_exhausted", model="gpt-6.2-sol")
+    result = await owner.decide(project, [_question()])
+    assert result.outcome == "defer"
+    assert [name for name, action in calls if action == "build"] == ["kimi_code"]
+    assert len(owner.service.session.exec(select(NotificationOutbox)).all()) == 1
+
+
+@pytest.mark.asyncio
 async def test_kimi_owner_invalid_schema_gets_bounded_correction(owner_takeover):
     owner, project, calls, control = owner_takeover
     control['invalid'] = True

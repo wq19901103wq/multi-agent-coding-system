@@ -296,7 +296,7 @@ async def test_next_owner_review_reads_saved_choice_context(
 
 
 @pytest.mark.asyncio
-async def test_owner_retries_one_fresh_ephemeral_turn_after_empty_failure(
+async def test_owner_failed_turn_does_not_start_a_second_review(
     owner_context, monkeypatch, tmp_path
 ):
     service, project, _workspace = owner_context
@@ -327,24 +327,7 @@ async def test_owner_retries_one_fresh_ephemeral_turn_after_empty_failure(
                         ),
                     ),
                 )
-            return TurnResult(
-                thread_id="thread-owner-2",
-                turn_id="turn-owner-2",
-                status="completed",
-                final_message=project_owner_module.json.dumps(
-                    {
-                        **_submission(),
-                        "outcome": "defer",
-                        "decision": "",
-                        "rationale": "没有可回查的人类依据，保留原问题给用户。",
-                        "impact": "原问题继续等待用户回答。",
-                        "reversible": False,
-                        "confidence": "low",
-                        "answers": [],
-                    }
-                ),
-                events=(),
-            )
+            pytest.fail("failed provider was retried")
 
         async def close(self):
             return None
@@ -353,15 +336,11 @@ async def test_owner_retries_one_fresh_ephemeral_turn_after_empty_failure(
         owner_adapters, "CodexAppServerThread", FlakyOwnerThread
     )
 
-    result = await ProjectOwner(
-        service, Settings(PROJECTS_DIR=tmp_path / "projects")
-    ).decide(project, [_question()])
-
-    assert attempts == 2
-    # Retrying is transport recovery only. The second model response still
-    # cannot answer a business choice without traceable evidence and sources.
-    assert result.outcome == "defer"
-    assert result.answers == {}
+    with pytest.raises(RuntimeError, match="temporary capacity"):
+        await ProjectOwner(service, Settings(
+            PROJECTS_DIR=tmp_path / "projects", PROJECT_LEAD_FAILOVER_PROVIDER="",
+        )).decide(project, [_question()])
+    assert attempts == 1
 
 
 @pytest.mark.asyncio
@@ -421,7 +400,7 @@ async def test_owner_report_review_uses_full_execution_budget_not_180s_cap(
     # Report reviews used to be capped at 180s while approvals got 600s;
     # nearly every background review failure was exactly a ~180s timeout.
     assert deadlines
-    assert all(deadline == 600 for deadline in deadlines)
+    assert all(599 < deadline <= 600 for deadline in deadlines)
 
 
 @pytest.mark.asyncio
@@ -1056,18 +1035,17 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
         ),
     }
 
-    result = await ProjectOwner(
-        service, Settings(
-            PROJECTS_DIR=tmp_path / "projects",
-            AGENT_TIMEOUT_SECONDS=600,
-            PROJECT_LEAD_FAILOVER_PROVIDER="",
-            PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id,
-        )
-    ).decide(project, [question])
-
-    assert len(runtimes) == (2 if first_failure else 1)
-    assert all(runtime.closed for runtime in runtimes)
-    # The remaining budget excludes the time spent acquiring the provider slot.
+    owner = ProjectOwner(service, Settings(
+        PROJECTS_DIR=tmp_path / "projects", AGENT_TIMEOUT_SECONDS=600,
+        PROJECT_LEAD_FAILOVER_PROVIDER="", PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id,
+    ))
+    if first_failure:
+        with pytest.raises(OSError if first_failure == "transport" else TimeoutError):
+            await owner.decide(project, [question])
+        assert len(runtimes) == 1 and runtimes[0].closed
+        return
+    result = await owner.decide(project, [question])
+    assert len(runtimes) == 1 and runtimes[0].closed
     assert len(deadlines) == len(runtimes)
     assert all(599 < remaining <= 600 for remaining in deadlines)
     assert captured["task"]["kind"] == "answer_approval"
@@ -1134,7 +1112,7 @@ def test_owner_only_uses_decline_and_continue_when_native_request_offers_it(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result_kind", ["defer", "exhausted", "close_failure", "cancelled"])
-async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
+async def test_owner_approval_failure_preserves_human_choice_and_stop_boundaries(
     owner_context, monkeypatch, tmp_path, result_kind
 ):
     service, project, _workspace = owner_context
@@ -1153,7 +1131,7 @@ async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
         async def run_turn(self, _prompt, *, output_schema=None):
             if result_kind == "cancelled":
                 raise project_owner_module.asyncio.CancelledError()
-            if len(runtimes) == 1 or result_kind == "exhausted":
+            if result_kind in {"exhausted", "close_failure"}:
                 raise project_owner_module.asyncio.TimeoutError()
             return TurnResult(
                 thread_id="thread-owner",
@@ -1188,13 +1166,13 @@ async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
         }[result_kind]
         with pytest.raises(error_type):
             await owner.decide(project, [question])
-    assert len(runtimes) == (2 if result_kind in {"defer", "exhausted"} else 1)
+    assert len(runtimes) == 1
     assert all(runtime.closed for runtime in runtimes) == (result_kind != "close_failure")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_fails", [False, True])
-async def test_claude_owner_retries_wrapped_startup_timeout(
+async def test_claude_owner_stops_after_wrapped_startup_timeout(
     owner_context, monkeypatch, tmp_path, cleanup_fails
 ):
     service, project, _workspace = owner_context
@@ -1219,31 +1197,7 @@ async def test_claude_owner_retries_wrapped_startup_timeout(
                 raise OSError("Claude process has not stopped")
             self.closed = True
 
-    async def finish_review(runtime, prompt, *, output_schema=None):
-        assert runtime._client is clients[1]
-        data, _schema = prompt.split("\n只返回一个符合以下 JSON Schema", 1)
-        context = project_owner_module.json.loads(data.split("数据：\n", 1)[1])
-        source = context["authority"]["current_human_instructions"][0]["source_ref"]
-        return TurnResult(
-            thread_id=runtime.thread_id,
-            turn_id="claude-owner-turn",
-            status="completed",
-            final_message=project_owner_module.json.dumps(_submission(
-                decision="允许运行本项目回归测试",
-                rationale="用户当前指令已授权此测试。",
-                impact="验证登录修复。",
-                answers=[{
-                    "question_id": "question_1",
-                    "answer": "允许本次",
-                    "source_refs": [source],
-                    "evidence": "用户明确要求运行本项目的回归测试。",
-                }],
-            )),
-            events=(),
-        )
-
     monkeypatch.setattr(claude_runtime, "ClaudeSDKClient", StartupClient)
-    monkeypatch.setattr(claude_runtime.ClaudeCodeThread, "run_turn", finish_review)
     owner = ProjectOwner(service, Settings(
         PROJECTS_DIR=tmp_path / "projects", PROJECT_OWNER_PROVIDER="claude_code",
         PROJECT_LEAD_FAILOVER_PROVIDER="",
@@ -1260,9 +1214,9 @@ async def test_claude_owner_retries_wrapped_startup_timeout(
             await owner.decide(project, [question])
         assert len(clients) == 1
     else:
-        result = await owner.decide(project, [question])
-        assert result.answers == {"approval_decision": "允许本次"}
-        assert len(clients) == 2
+        with pytest.raises(RuntimeError, match="Control request timeout"):
+            await owner.decide(project, [question])
+        assert len(clients) == 1
         assert all(client.closed for client in clients)
 
 
@@ -2943,7 +2897,8 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
     assert captured["kwargs"]["thread_config"]["model_reasoning_summary"] == "none"
     assert captured["kwargs"]["thread_config"]["model_providers.mac_openai_https"][
         "stream_max_retries"
-    ] == 10
+    ] == 1
+    assert captured["kwargs"]["continuation_max_attempts"] == 0
     assert captured["output_schema"]["properties"]["outcome"]["enum"] == [
         "decide",
         "advise",

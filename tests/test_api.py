@@ -689,9 +689,15 @@ async def test_disconnected_recovery_drain_schedules_system_recovery_turn(
     scheduled = []
 
     class FakeOrchestrator:
+        def __init__(self, session):
+            self.session = session
+
         def schedule_root_agent(
             self, project_id, trigger, *, visible_request=None, request_origin=None
         ):
+            store = RootSessionStore(self.session)
+            store.begin_turn(project_id, user_request=trigger)
+            store.set_turn(project_id, turn_id="started", status="running")
             scheduled.append(
                 {
                     "project_id": project_id,
@@ -717,7 +723,7 @@ async def test_disconnected_recovery_drain_schedules_system_recovery_turn(
         },
     )
     monkeypatch.setattr(
-        api_main, "_build_orchestrator", lambda _session: FakeOrchestrator()
+        api_main, "_build_orchestrator", FakeOrchestrator
     )
 
     with pytest.raises(asyncio.CancelledError):
@@ -730,53 +736,24 @@ async def test_disconnected_recovery_drain_schedules_system_recovery_turn(
     assert "继续量子计算任务" in scheduled[0]["trigger"]
 
 
-def test_recovery_drain_respects_cooldown(api):
+def test_recovery_scan_has_no_project_cap_or_previous_attempt_delay(api):
     from mac_system.core import auto_recovery
     from mac_system.core.root_sessions import RootSessionStore
     from mac_system.models import Project
 
     _, service, _ = api
-    project = Project(
-        id="cooldown-proj",
-        name="cooldown",
-        task_type="feature",
-        description="cooldown",
-        status="active",
-        execution_status="idle",
-        workspace_path="/tmp/cooldown-proj",
-        context={
-            "orchestration_mode": "root_agent",
-            "queued_user_request_ts": datetime.utcnow().isoformat(),
-        },
-    )
-    service.session.add(project)
-    service.session.commit()
-    RootSessionStore(service.session).ensure("cooldown-proj")
-    service.session.commit()
-    config = {"cooldown_seconds": 1800, "max_per_scan": 3, "failed_round_window_hours": 6}
     session = service.session
-
-    project.context = {
-        **(project.context or {}),
-        auto_recovery.LAST_ATTEMPT_KEY: (
-            datetime.utcnow() - timedelta(seconds=100)
-        ).isoformat(),
-    }
-    session.add(project)
-    session.commit()
-    assert auto_recovery.list_disconnected_candidates(session, config) == []
-
-    project.context = {
-        **(project.context or {}),
-        auto_recovery.LAST_ATTEMPT_KEY: (
-            datetime.utcnow() - timedelta(hours=2)
-        ).isoformat(),
-    }
-    session.add(project)
-    session.commit()
-    assert [
-        p.id for p, _ in auto_recovery.list_disconnected_candidates(session, config)
-    ] == ["cooldown-proj"]
+    for n in range(5):
+        pid = f"queued-{n}"
+        session.add(Project(
+            id=pid, name=pid, status="active", workspace_path=f"/tmp/{pid}",
+            context={"auto_recovery_last_attempt_ts": datetime.utcnow().isoformat()},
+        ))
+        session.commit()
+        RootSessionStore(session).pend_queued_request(pid, "new input")
+    legacy = {"max_per_scan": 3, "cooldown_seconds": 1800}
+    found = auto_recovery.list_disconnected_candidates(session, legacy)
+    assert {p.id for p, _ in found} == {f"queued-{n}" for n in range(5)}
 
 
 def test_recovery_drain_skips_running_and_waiting_user(api):
@@ -886,7 +863,7 @@ def test_recovery_drain_rescues_stuck_running_sessions(api):
         for p, _ in auto_recovery.list_disconnected_candidates(session, config)
     ]
 
-    assert ids == ["stuck-stale"]
+    assert set(ids) == {"stuck-stale", "stuck-fresh"}
 
     # A turn that binds between scan and claim voids the recovery claim based
     # on the stale snapshot: the row EXISTS guard must reject it even though

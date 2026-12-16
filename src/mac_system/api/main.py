@@ -601,9 +601,8 @@ async def _drain_disconnected_recovery(
     """Schedule a recovery Root turn for projects stuck disconnected.
 
     Polls every ``interval_seconds`` (default 60). A project qualifies when
-    it is active and idle with no running turn, past the per-project
-    cooldown, and either has an unsubmitted request or never bound a native
-    turn. Terminal failures and completed turns stay closed. Scheduled turns
+    it has an unsubmitted request or never bound a native turn. The
+    process that owns the project checks whether execution is still live. Terminal failures and completed turns stay closed. Scheduled turns
     use ``request_origin="system_recovery"`` so the queued-request stamp is
     consumed by ``begin_turn``.
     """

@@ -689,7 +689,7 @@ def schedule_project_owner_review(
 
     with Session(bind) as lookup:
         review = lookup.get(ProjectOwnerReview, review_id)
-        if review is None:
+        if review is None or review.status not in {"pending", "running"}:
             return
         project_id = review.project_id
     with _ROOT_THREADS_GUARD:
@@ -717,22 +717,13 @@ def schedule_project_owner_review(
                     return
                 from mac_system.feishu.accounts import create_feishu_bridge
 
-                bridge = create_feishu_bridge(settings, project.bot_account_id)
-                engine = RootAgentEngine(
-                    session,
-                    runtime,
-                    settings,
-                    bot_account_id=project.bot_account_id,
-                    feishu_bridge=bridge,
-                )
-                if not service.is_project_owner_enabled(project.id):
-                    superseded = service.supersede_project_owner_review(review.id)
-                    if superseded is not None:
-                        await engine._sync_report_owner_review_card(
-                            project, superseded
-                        )
-                    return
+                engine = None
                 try:
+                    bridge = create_feishu_bridge(settings, project.bot_account_id)
+                    engine = RootAgentEngine(
+                        session, runtime, settings,
+                        bot_account_id=project.bot_account_id, feishu_bridge=bridge,
+                    )
                     await engine._review_delivered_report(
                         project,
                         turn_id=str(review.native_turn_id or ""),
@@ -758,7 +749,7 @@ def schedule_project_owner_review(
                 except Exception as exc:
                     session.rollback()
                     failed = service.fail_project_owner_review(review.id, str(exc) or type(exc).__name__)
-                    if failed is not None:
+                    if failed is not None and engine is not None:
                         try:
                             await engine._sync_report_owner_review_card(
                                 project, failed
@@ -6950,11 +6941,14 @@ class RootAgentEngine:
             project.id, source_id
         )
         if existing_decision is not None:
+            if (review_id is not None and existing_review is not None
+                    and existing_review.id == review_id and existing_review.status == "running"):
+                self.service.supersede_project_owner_review(review_id)
             return
         if existing_review is not None and (
             review_id is None
             or existing_review.id != review_id
-            or existing_review.status == "completed"
+            or existing_review.status not in {"pending", "running"}
         ):
             return
         try:

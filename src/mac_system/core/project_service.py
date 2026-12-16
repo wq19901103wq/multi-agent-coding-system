@@ -1816,7 +1816,7 @@ class ProjectService:
         self, review_id: str, error: str
     ) -> ProjectOwnerReview | None:
         row = self.session.get(ProjectOwnerReview, review_id)
-        if row is None:
+        if row is None or row.status not in {"pending", "running"}:
             return None
         row.status = "failed"
         row.outcome = "failed"

@@ -23,7 +23,7 @@ from mac_system.core.root_sessions import recover_interrupted_native_turns
 from mac_system.core.notification_service import reconcile_retried_root_report
 from mac_system.feishu.handlers import handle_text_message, _deliver_to_root
 from mac_system.feishu.card import build_content_card
-from mac_system.models import ProjectOwnerReview, QuestionInteraction, Approval, NotificationOutbox
+from mac_system.models import Project, ProjectOwnerReview, QuestionInteraction, Approval, NotificationOutbox
 from sqlmodel import Session, select
 from tests.test_root_agent import root_context
 from tests.test_feishu import ctx, message
@@ -381,7 +381,9 @@ async def test_emergency_cancellation_survives_recovery_scan_and_restart(root_co
     config = auto_recovery.auto_recovery_config({})
     scheduled = root._now()
     with Session(engine.bind) as scanner:
-        [(stale, _)] = auto_recovery.list_disconnected_candidates(scanner, config)
+        candidates = auto_recovery.list_disconnected_candidates(scanner, config)
+        assert bool(candidates) == (signal == "queued")
+        stale = scanner.get(Project, pid)
         scanned_at = stale.updated_at
         await engine.emergency_native(pid)
         # A scan in the main process must not overwrite the account worker's reset.
@@ -411,7 +413,7 @@ async def test_emergency_cancellation_survives_recovery_scan_and_restart(root_co
     engine.store.begin_turn(pid, user_request="new failure", request_origin="human_aligned")
     engine.store.finish_active_history_round(pid, status="failed")
     engine.store.set_turn(pid, turn_id=None, status="idle")
-    assert auto_recovery.list_disconnected_candidates(session, config)
+    assert not auto_recovery.list_disconnected_candidates(session, config)
 
 
 @pytest.mark.asyncio

@@ -629,6 +629,32 @@ async def test_repeated_owner_dispatch_runs_one_review(root_context, monkeypatch
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_owner_initialization_error_closes_job_and_late_dispatch_is_ignored(root_context, monkeypatch):
+    session, engine = root_context
+    review = engine.service.ensure_project_owner_review_job(
+        "proj-root", request_item_id="report:setup", native_turn_id="setup",
+        title="report", content="done", user_request="request",
+    )
+    review_id = review.id
+    def unavailable(*args):
+        raise OSError("bridge unavailable")
+
+    monkeypatch.setattr(root_agent_module, "_SERVICE_LOOP", asyncio.get_running_loop())
+    monkeypatch.setattr("mac_system.feishu.accounts.create_feishu_bridge", unavailable)
+    def dispatch():
+        root_agent_module.schedule_project_owner_review(
+            engine.bind, engine.runtime, engine.settings, review_id
+        )
+    dispatch()
+    with pytest.raises(OSError, match="bridge unavailable"):
+        await root_agent_module._OWNER_REVIEW_TASKS[review_id]
+    session.expire_all()
+    assert review.status == "failed" and review.last_error == "bridge unavailable"
+    dispatch()
+    assert review_id not in root_agent_module._OWNER_REVIEW_TASKS
+
+
 def test_project_display_name_hides_internal_ids_and_compacts_long_names():
     internal = Project(
         id="proj-current",

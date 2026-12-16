@@ -503,7 +503,9 @@ def reconcile_retried_root_report(
     if (
         notification.intent_type != "report"
         or payload.get("subject_type") != "root_turn"
-        or notification.dedupe_key.startswith("root-failure:")
+        # Owner status cards share the source turn and message. A PATCH
+        # acknowledgement is not a new result and cannot replace its text.
+        or not notification.dedupe_key.startswith(("root-result:", "root-status:"))
         or not notification.project_id
         or not message_id
     ):
@@ -526,6 +528,10 @@ def reconcile_retried_root_report(
     )
     if not title or not content:
         return None
+    if service.get_project_owner_review_by_request_item_id(
+        notification.project_id, f"report:{turn_id}"
+    ) is not None:
+        return None
     history = service.record_project_history_report(
         notification.project_id,
         native_turn_id=turn_id,
@@ -535,7 +541,10 @@ def reconcile_retried_root_report(
         report_status=(
             "failed" if payload.get("lifecycle_status") == "failed" else "completed"
         ),
+        report_staged_at=notification.created_at,
     )
+    if history.report_status == "failed" or not service.is_project_owner_enabled(notification.project_id):
+        return None
     user_request = "\n".join(
         str(item.get("text") or "").strip()
         for item in (history.user_instructions or [])

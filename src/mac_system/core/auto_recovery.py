@@ -10,117 +10,52 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from sqlalchemy import func, update
+from sqlalchemy import update
 from sqlmodel import Session, select
 
 from mac_system.core.project_service import ProjectService
 from mac_system.models import Project, RootAgentSession
 
 _DEFAULT_INTERVAL_SECONDS = 60
-_DEFAULT_COOLDOWN_SECONDS = 1_800
-_DEFAULT_MAX_PER_SCAN = 3
-# A session left "running" by begin_turn without a native turn id is stuck:
-# nothing can steer it and the scan below previously never picked it up.
-_DEFAULT_STALE_RUNNING_GRACE_SECONDS = 900
-
 QUEUED_REQUEST_KEY = "queued_user_request_ts"
-LAST_ATTEMPT_KEY = "auto_recovery_last_attempt_ts"
 
 
 def auto_recovery_config(agent_config: dict) -> dict:
-    block = dict(agent_config.get("auto_recovery") or {})
+    block = agent_config.get("auto_recovery") or {}
     return {
         "enabled": bool(block.get("enabled", True)),
-        "interval_seconds": int(
-            block.get("interval_seconds", _DEFAULT_INTERVAL_SECONDS)
-        ),
-        "cooldown_seconds": int(
-            block.get("cooldown_seconds", _DEFAULT_COOLDOWN_SECONDS)
-        ),
-        "max_per_scan": int(block.get("max_per_scan", _DEFAULT_MAX_PER_SCAN)),
-        "stale_running_grace_seconds": int(
-            block.get(
-                "stale_running_grace_seconds",
-                _DEFAULT_STALE_RUNNING_GRACE_SECONDS,
-            )
-        ),
+        "interval_seconds": max(1, int(block.get("interval_seconds", _DEFAULT_INTERVAL_SECONDS))),
     }
-
-
-def _parse_iso(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value))
-    except ValueError:
-        return None
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(tz=None).replace(tzinfo=None)
-    return parsed
-
-
-def _recovery_candidate(
-    project: Project,
-    row: RootAgentSession,
-    config: dict,
-) -> bool:
-    """True when the project is disconnected and past its cooldown."""
-    if project.status != "active":
-        return False
-    if row.restart_recovery_pending or row.active_turn_id is not None or row.status not in {"idle", "running"}:
-        return False
-    # begin_turn starts the durable row as "running" with no native turn id
-    # (root_sessions.py set_turn(turn_id=None)) and projects that same state
-    # onto Project.execution_status. If no turn event ever binds one, the
-    # session is stuck; the old idle-only gate never rescues it, so the stale
-    # running row itself is the disconnect signal. A live turn keeps updating
-    # the row through append_event, so only rows that have gone stale qualify.
-    stale_running = False
-    if row.status == "running":
-        grace = int(
-            config.get(
-                "stale_running_grace_seconds",
-                _DEFAULT_STALE_RUNNING_GRACE_SECONDS,
-            )
-        )
-        stale_running = row.updated_at is None or (
-            datetime.utcnow() - row.updated_at
-        ).total_seconds() >= grace
-        if not stale_running:
-            return False
-    if project.execution_status in {"owner_reviewing", "waiting_user"}:
-        return False
-    if project.execution_status == "running" and not stale_running:
-        return False
-    context = project.context or {}
-    if context.get("runtime_reset_required") or context.get("auto_recovery_paused"):
-        return False
-    last_attempt = _parse_iso(context.get(LAST_ATTEMPT_KEY))
-    if last_attempt is not None:
-        elapsed = (datetime.utcnow() - last_attempt).total_seconds()
-        if elapsed < int(config["cooldown_seconds"]):
-            return False
-    return bool(context.get(QUEUED_REQUEST_KEY) or stale_running)
 
 
 def list_disconnected_candidates(
     session: Session, config: dict
 ) -> list[tuple[Project, RootAgentSession]]:
-    """Return projects that look disconnected and are past their cooldown."""
-    candidates: list[tuple[Project, RootAgentSession]] = []
-    for project in session.exec(select(Project)).all():
-        row = session.exec(
-            select(RootAgentSession).where(
-                RootAgentSession.project_id == project.id
-            )
-        ).first()
-        if row is None:
+    """The account worker checks for live work before claiming a snapshot."""
+    if not config.get("enabled", True):
+        return []
+    rows = session.exec(
+        select(Project, RootAgentSession)
+        .join(RootAgentSession, RootAgentSession.project_id == Project.id)
+        .where(
+            Project.status == "active",
+            Project.execution_status.not_in(("owner_reviewing", "waiting_user")),
+            RootAgentSession.status.in_(("idle", "running")),
+            RootAgentSession.active_turn_id.is_(None),
+            RootAgentSession.restart_recovery_pending.is_(False),
+        )
+    )
+    candidates = []
+    for project, row in rows:
+        context = project.context or {}
+        if context.get("runtime_reset_required") or context.get("auto_recovery_paused"):
             continue
-        if not _recovery_candidate(project, row, config):
+        if row.status == "running":
+            if not row.active_history_round_id or not (row.last_user_request or "").strip():
+                continue
+        elif not context.get(QUEUED_REQUEST_KEY) or project.execution_status == "running":
             continue
         candidates.append((project, row))
-        if len(candidates) >= int(config["max_per_scan"]):
-            break
     return candidates
 
 
@@ -142,10 +77,7 @@ def stamp_recovery_attempt(
     stmt = (
         update(Project)
         .where(Project.id == project.id, Project.updated_at == scanned_at)
-        .values(
-            context=func.json_set(Project.context, f"$.{LAST_ATTEMPT_KEY}", now.isoformat()),
-            updated_at=now,
-        ).execution_options(synchronize_session=False)
+        .values(updated_at=now).execution_options(synchronize_session=False)
     )
     if row is not None:
         stmt = stmt.where(

@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 import httpx
 from mac_system.agents import owner_adapters
-from mac_system.agents.ds_models import is_quota_failure
+from mac_system.agents.ds_models import is_quota_failure, model_default
 from mac_system.agents.lead_adapters import backend_channel
 from mac_system.agents.owner_adapters import (
     _turn_failure_message,
@@ -2414,21 +2414,12 @@ class ProjectOwner:
         prompt = json.dumps(prompt_payload, ensure_ascii=False)
         failed_attempts: list[str] = []
         validation_feedback = ""
-        # Each attempt is an isolated read-only turn. A malformed result gets
-        # one correction attempt. Native approvals also use that same bounded
-        # budget for a transport failure, after the previous runtime is closed.
-        # Neither case becomes an approval without a validated Owner result.
+        # Only a completed answer can be corrected. A failed provider is
+        # never run again for this review, even for a native approval.
         max_attempts = 2
         is_native_approval = prompt_payload["task"]["kind"] == "answer_approval"
-        # The old 180s cap cancelled reviews before Codex's 300s stream
-        # watchdog could recover. Report reviews hit the same long-context
-        # latency and native retry storms as approvals (most background review
-        # failures were exactly ~180s timeouts), so both share the configured
-        # execution budget (capped at 600s), including startup and recovery.
-        turn_timeout = min(
-            600,
-            max(30, self.settings.agent_timeout_seconds),
-        )
+        # One budget across providers, startup and schema correction.
+        turn_timeout = min(600, max(30, self.settings.agent_timeout_seconds))
         output_schema = _owner_output_schema(
             report_review=report_review is not None,
             answer_questions=bool(questions) and not is_native_approval,
@@ -2455,8 +2446,12 @@ class ProjectOwner:
                 "请按 answer_questions 判断重要性、能否恢复和选错后果。"
                 "有真人依据且可轻松改回的低影响取舍直接代答，其余使用 defer。"
             )
+        deadline = monotonic() + turn_timeout
         for attempt in range(max_attempts):
             while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Owner review timed out after {turn_timeout:g}s")
                 choice_context_by_ref.clear()
                 choice_context_by_ref.update(initial_choice_contexts)
                 report_by_ref.clear()
@@ -2476,9 +2471,15 @@ class ProjectOwner:
                         output_schema=output_schema,
                     )
 
+                channel = backend_channel(self.settings, provider, {})
+                blocked = unusable_backend(
+                    self.service.session, provider, channel, model_default(provider)
+                )
                 try:
+                    if blocked is not None:
+                        raise ProjectLeadRuntimeError(f"{provider} 已标记为不可用")
                     runtime = create_runtime()
-                    turn_result = await asyncio.wait_for(run_attempt(), timeout=turn_timeout)
+                    turn_result = await asyncio.wait_for(run_attempt(), timeout=remaining)
                 except (ProjectLeadRuntimeError, OSError, asyncio.TimeoutError) as exc:
                     transport_error = exc
                 finally:
@@ -2489,20 +2490,20 @@ class ProjectOwner:
                     turn_result is not None and owner_infrastructure_failure(turn_result)
                 )
                 model = getattr(runtime, "active_model", None)
-                channel = backend_channel(self.settings, provider, {})
                 if infrastructure_failure:
                     reason = redact_text(
                         (str(transport_error) or "Owner runtime timed out")
                         if transport_error is not None else _turn_failure_message(turn_result)
                     )
-                    if is_quota_failure(reason):
+                    if blocked is None and is_quota_failure(reason):
                         record_backend_status(self.service.session, provider, channel,
                                               "quota_exhausted", reason, model=model)
                 elif turn_result.status == "completed" and unusable_backend(
                     self.service.session, provider, channel, model
                 ):
                     record_backend_status(self.service.session, provider, channel, "ok", model=model)
-                if infrastructure_failure and next_candidate < len(candidates):
+                if (infrastructure_failure and next_candidate < len(candidates)
+                        and monotonic() < deadline):
                     handoff_provider = candidates[next_candidate]
                     next_candidate += 1
                     handoff_id = generate_id("owner-handoff")
@@ -2535,23 +2536,15 @@ class ProjectOwner:
                     latest_usage = {}
                     continue
                 if transport_error is not None:
-                    if is_native_approval and attempt + 1 < max_attempts:
-                        failed_attempts.append(redact_text(
-                            str(transport_error)
-                            or f"Owner approval review timed out after {turn_timeout:g}s"
-                        ))
-                        latest_usage = {}
-                        break
+                    if isinstance(transport_error, TimeoutError) and not str(transport_error):
+                        raise TimeoutError(f"Owner {provider} review timed out") from transport_error
                     raise transport_error
                 break
-            if transport_error is not None:
-                continue
-            if turn_result is None or not turn_result.final_message:
-                failure = (
-                    _turn_failure_message(turn_result)
-                    if turn_result is not None
-                    else "Owner turn did not start"
-                )
+            if turn_result is None or turn_result.status != "completed":
+                detail = _turn_failure_message(turn_result) if turn_result else "Owner turn did not start"
+                raise RuntimeError(f"Project Owner 未返回可用结果：{detail}")
+            if not turn_result.final_message:
+                failure = _turn_failure_message(turn_result)
                 failed_attempts.append(failure)
                 if attempt + 1 < max_attempts:
                     validation_feedback = (

@@ -197,7 +197,7 @@ async def test_two_bot_accounts_can_use_same_directory_with_isolated_projects(
 
 
 @pytest.mark.asyncio
-async def test_retried_failed_root_report_closes_history_and_enqueues_owner_review(service):
+async def test_retried_failed_root_report_closes_history_without_owner_review(service):
     project = await service.create_project("retry-report", "feature", "完成项目")
     store = RootSessionStore(service.session)
     store.set_native_thread(project.id, "thread-retry")
@@ -236,9 +236,31 @@ async def test_retried_failed_root_report_closes_history_and_enqueues_owner_revi
     service.session.refresh(pending_history)
     assert pending_history.report_status == "failed"
     assert pending_history.report_content == "网络请求失败"
-    assert review is not None and review.status == "pending"
-    assert review.request_item_id == "report:turn-retry"
-    assert review.input_payload["history_round_id"] == pending_history.id
+    assert review is None
+    assert not service.list_recoverable_project_owner_reviews()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["project-owner-source-status:old:failed", "root-result:old:1"])
+async def test_receipt_cannot_reopen_failed_owner_or_replace_delivered_report(service, key):
+    project = await service.create_project("receipt", "feature", "report")
+    job = service.ensure_project_owner_review_job(
+        project.id, request_item_id="report:old", native_turn_id="old",
+        title="result", content="original", user_request="task",
+    )
+    service.fail_project_owner_review(job.id, "unavailable")
+    notice = service.enqueue_notification(
+        dedupe_key=key, recipient_id="oc-chat", recipient_type="chat_id",
+        intent_type="report", project_id=project.id,
+        payload={"card": build_content_card("status", "failed update"),
+                 "subject_type": "root_turn", "subject_id": "old",
+                 "lifecycle_status": "owner_review_failed"},
+    )
+    assert reconcile_retried_root_report(service, notice, message_id="om-update") is None
+    service.session.expire_all()
+    assert service.session.get(ProjectHistoryRound, job.input_payload["history_round_id"]).report_content == "original"
+    assert job.status == "failed"
+    assert service.mark_project_owner_review_running(job.id) is None
 
 
 @pytest.mark.asyncio

@@ -33,11 +33,13 @@ def owner_builders(instructions: str):
 
 
 def _isolated_codex(settings: Settings, owner_dir: Path, instructions: str, *,
-                    tools, event_handler, timeout: int) -> ProjectLeadRuntime:
+                    tools, event_handler, timeout: int, review: bool = False) -> ProjectLeadRuntime:
     return CodexAppServerThread(
         codex_bin=settings.codex_bin, cwd=owner_dir, tools=tools,
         developer_instructions=instructions, event_handler=event_handler,
         request_timeout_seconds=timeout,
+        # The Owner already handles transport failure and authorized handoff.
+        **({"continuation_max_attempts": 0} if review else {}),
         sandbox="read-only",
         approval_policy="never",
         ephemeral=True,
@@ -52,7 +54,7 @@ def _isolated_codex(settings: Settings, owner_dir: Path, instructions: str, *,
                 "wire_api": "responses",
                 "requires_openai_auth": True,
                 "supports_websockets": False,
-                "stream_max_retries": 10,
+                "stream_max_retries": 1 if review else 10,
             },
         },
         codex_home=owner_dir / "codex-home",
@@ -65,6 +67,7 @@ def _build_codex_owner_runtime(
     return _isolated_codex(
         context.settings, context.owner_dir, instructions,
         tools=context.tools, event_handler=context.event_handler,
+        review=True,
         timeout=min(180, max(30, context.settings.agent_timeout_seconds)),
     )
 
