@@ -911,3 +911,38 @@ def test_create_project_cannot_enable_automatic_approval(api):
     assert response.status_code == 400
     assert service.list_projects() == []
     assert list(service.settings.projects_dir.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_account_recovery_claims_once_only_in_idle_owning_process(api, monkeypatch):
+    from contextlib import asynccontextmanager
+    from mac_system.core import root_agent
+    from mac_system.core.root_sessions import RootSessionStore
+    from mac_system.feishu import ws_client
+    from mac_system.models import Project
+    from unittest.mock import Mock
+
+    _, service, _ = api
+    project = Project(id="recover", name="recover", status="active", workspace_path="/tmp/recover")
+    service.session.add(project)
+    service.session.commit()
+    store = RootSessionStore(service.session)
+    store.pend_queued_request(project.id, "continue once")
+    snapshot = {"project_at": project.updated_at, "session_at": store.ensure(project.id).updated_at}
+    target = Mock()
+
+    @asynccontextmanager
+    async def context(*args):
+        yield SimpleNamespace(service=service, orchestrator=target)
+
+    monkeypatch.setattr(ws_client, "_WsHandlerContext", context)
+    account = SimpleNamespace(id=project.bot_account_id)
+    async with root_agent._project_work(project.id):
+        await ws_client._schedule_account_recovery(account, project.id, snapshot)
+    target.schedule_root_agent.assert_not_called()
+    await ws_client._schedule_account_recovery(account, project.id, snapshot)
+    await ws_client._schedule_account_recovery(account, project.id, snapshot)
+    target.schedule_root_agent.assert_called_once()
+    call = target.schedule_root_agent.call_args
+    assert call.kwargs["request_origin"] == "system_recovery"
+    assert "continue once" in call.args[1]

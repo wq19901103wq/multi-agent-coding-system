@@ -2261,8 +2261,6 @@ def _quota_failover_settings(root_context):
     return Settings(
         PROJECTS_DIR=workspace,
         PROJECT_LEAD_FAILOVER_PROVIDER="kimi_code",
-        # Isolate from the repo's real .mac/cloud-limits.json: a live turn on
-        # the host backend would hold its slot and make the wait unbounded.
         AGENT_CONFIG_PATH=workspace / "agent_config.json",
     )
 
@@ -2373,7 +2371,7 @@ async def test_quota_failure_fails_over_despite_pinned_execution_provider(
 
 
 @pytest.mark.asyncio
-async def test_pinned_provider_stays_put_on_non_quota_failure(root_context, monkeypatch):
+async def test_pinned_provider_hands_off_infrastructure_failure_once(root_context, monkeypatch):
     session, engine = root_context
     project = session.get(Project, "proj-root")
     project.context = {**project.context, "execution_provider": "codex"}
@@ -2390,8 +2388,9 @@ async def test_pinned_provider_stays_put_on_non_quota_failure(root_context, monk
     _root, result = await engine._run_with_failover(project, "继续任务", progress)
 
     durable = engine.store.ensure("proj-root")
-    assert durable.provider == "codex"
-    assert durable.provider_handoff == {}
+    assert durable.provider == "kimi_code"
+    assert durable.provider_handoff["to_provider"] == "kimi_code"
+    assert session.get(Project, "proj-root").context["execution_provider"] == "kimi_code"
     assert session.get(Project, "proj-root").context.get("quota_failover") is None
     assert session.get(BackendStatus, "codex") is None
     assert result.status == "failed"
@@ -10241,3 +10240,40 @@ async def test_stop_prevents_handoff_from_replaying_original_request(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_queued_human_request_waits_for_delivered_report_review(root_context, monkeypatch):
+    from mac_system.core import root_agent
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    engine.store.ensure(project.id)
+    scheduled = datetime.utcnow()
+    job = ProjectOwnerReview(id="review-queue", project_id=project.id, request_item_id="report:1",
+                             native_turn_id="turn", status="running", outcome="", decision="",
+                             rationale="", impact="", confidence="")
+    session.add(job)
+    session.commit()
+    gate = asyncio.Event()
+    task = asyncio.create_task(gate.wait())
+    monkeypatch.setitem(root_agent._OWNER_REVIEW_TASKS, job.id, task)
+    pending = asyncio.create_task(engine._wait_for_report_review(project.id, scheduled, "follow up"))
+    try:
+        await asyncio.sleep(0)
+        assert not pending.done()
+        assert engine.store.ensure(project.id).last_user_request == "follow up"
+        assert not engine.service.is_project_owner_review_current(job.id)
+    finally:
+        gate.set()
+        await asyncio.wait_for(pending, 2)
+
+
+def test_recovery_never_replays_failure_behind_newer_terminal_result(root_context):
+    from mac_system.core.auto_recovery import auto_recovery_config, list_disconnected_candidates
+    session, engine = root_context
+    for status in ("failed", "interrupted"):
+        engine.store.begin_turn("proj-root", user_request="work")
+        engine.store.finish_active_history_round("proj-root", status=status)
+        engine.store.set_turn("proj-root", turn_id=None, status="idle", error="old")
+        projects = list_disconnected_candidates(session, auto_recovery_config({}))
+        assert bool(projects) == (status == "failed")

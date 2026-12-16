@@ -14,7 +14,6 @@ from typing import Any, Iterable
 
 from mac_system.agents.owner_adapters import build_owner_memory_runtime
 from mac_system.config import Settings
-from mac_system.core import cloud_limits
 from mac_system.utils.redaction import redact_text
 
 
@@ -548,9 +547,7 @@ async def _memory_turn(settings, instructions, payload, schema):
     with tempfile.TemporaryDirectory(prefix="mac-owner-memory-") as raw_dir:
         runtime = build_owner_memory_runtime(settings, Path(raw_dir), instructions=instructions)
         try:
-            account = cloud_limits.account(settings, getattr(runtime, "provider_id", None))
-            async with cloud_limits.slot(settings, account):
-                return await runtime.run_turn(json.dumps(payload, ensure_ascii=False), output_schema=schema)
+            return await runtime.run_turn(json.dumps(payload, ensure_ascii=False), output_schema=schema)
         finally:
             await runtime.close()
 

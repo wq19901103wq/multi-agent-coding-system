@@ -227,7 +227,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                     and result.deferred_tool_use is None
                     and last_state != "requires_action"
                     and not (
-                        self._steered or self._interrupted or self._pending_inputs
+                        self._interrupted or self._pending_inputs
                         or self._requests or tool_ids or further_activity
                     )
                 )
@@ -303,6 +303,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                             self._pending_inputs.remove(message.uuid)
                             result = None
                             native_idle = False
+                            await complete_text("commentary")
                         elif message.origin and message.origin.get("kind") != "human":
                             further_activity = True
                         if isinstance(message.content, list):
@@ -328,6 +329,8 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                             raise ProjectLeadRuntimeError("Claude result belongs to another session")
                         # Background notifications have their own native results.
                         if message.origin is None or message.origin.get("kind") == "human":
+                            if self._pending_inputs and not self._interrupted:
+                                continue
                             result = message
                             result_text = (
                                 message.result or (pending_text[1] if pending_text else "")

@@ -95,22 +95,18 @@ def takeover(root_context, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', [AppServerProtocolError('transport unavailable'), 'failed'])
-async def test_project_provider_pin_blocks_automatic_takeover(takeover, outcome):
+async def test_configured_takeover_also_covers_selected_codex(takeover, outcome):
     session, engine, calls, control = takeover
     project = session.get(Project, 'proj-root')
     project.context = {**(project.context or {}), 'execution_provider': 'codex'}
     session.add(project)
     session.commit()
     control.update(codex=outcome, code='httpConnectionFailed')
-    if isinstance(outcome, Exception):
-        with pytest.raises(AppServerProtocolError):
-            await engine.run(project.id, '继续')
-    else:
-        result = await engine.run(project.id, '继续')
-        assert result.status == 'failed'
-    assert not any(call[0] == 'kimi_code' for call in calls)
-    assert engine.store.ensure(project.id).provider == 'codex'
-    assert not engine.store.ensure(project.id).provider_handoff
+    result = await engine.run(project.id, '继续')
+    assert result.status == 'completed'
+    assert engine.store.ensure(project.id).provider == project.context['execution_provider'] == 'kimi_code'
+    assert engine.store.ensure(project.id).provider_handoff['status'] == 'completed'
+    assert calls.count(('kimi_code', 'build')) == 1
 
 
 @pytest.mark.asyncio

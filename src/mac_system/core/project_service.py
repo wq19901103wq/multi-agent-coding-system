@@ -1865,6 +1865,8 @@ class ProjectService:
                 return False
         elif root.status != "idle":
             return False
+        elif (self.require_project(row.project_id).context or {}).get("queued_user_request_ts"):
+            return False
         newer = self.session.exec(
             select(ProjectOwnerReview)
             .where(

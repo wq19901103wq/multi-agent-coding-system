@@ -39,6 +39,7 @@ def native_error_info(error):
 def build_kimi(settings, context):
     return KimiWireThread(
         kimi_bin=settings.kimi_bin, cwd=context.cwd, tools=list(context.tools),
+        tool_timeout_seconds=settings.agent_timeout_seconds,
         event_handler=context.event_handler, server_request_handler=context.server_request_handler,
         silence_timeout_seconds=settings.project_lead_silence_timeout_seconds,
     )

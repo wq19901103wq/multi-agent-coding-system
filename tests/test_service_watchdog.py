@@ -92,6 +92,82 @@ def run_watchdog(root, port, *extra_args, extra_env=None):
     )
 
 
+@pytest.fixture
+def offline_watchdog(monkeypatch, tmp_path):
+    spec = importlib.util.spec_from_file_location("service_watchdog", WATCHDOG)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(sys, "argv", [str(WATCHDOG), "--root", str(tmp_path)])
+    return module, tmp_path / ".mac/watchdog/state.json"
+
+
+def test_watchdog_transient_failure(offline_watchdog, monkeypatch):
+    watchdog, state_file = offline_watchdog
+    probes = iter((False, True))
+    monkeypatch.setattr(watchdog, "check_health", lambda port: next(probes))
+    monkeypatch.setattr(watchdog, "recover", lambda *args: pytest.fail("unexpected restart"))
+    monkeypatch.setattr(watchdog, "notify", lambda *args: pytest.fail("unexpected alert"))
+    assert watchdog.main() == 0
+    assert not state_file.exists()
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_watchdog_recovery_precedes_alerts(offline_watchdog, monkeypatch, recovered):
+    watchdog, state_file = offline_watchdog
+    probes = iter((False, False, False))
+    events = []
+
+    def recover(*args):
+        events.append("recover")
+        return recovered
+
+    monkeypatch.setattr(watchdog, "check_health", lambda port: next(probes))
+    monkeypatch.setattr(watchdog, "recover", recover)
+    monkeypatch.setattr(watchdog, "notify", lambda root, mode, message: events.append(message))
+    assert watchdog.main() == (0 if recovered else 1)
+    if recovered:
+        assert watchdog.load_state(state_file) == {}
+    else:
+        assert watchdog.main() == 1
+        assert watchdog.load_state(state_file)["attempts"] == 1
+        assert watchdog.load_state(state_file)["alerted_down"] is True
+    assert len(events) == 3
+    assert events[0] == "recover"
+    assert "服务宕机" in events[1]
+    assert ("服务已恢复" if recovered else "自动拉起失败") in events[2]
+
+
+@pytest.mark.parametrize("healthy_on_resume", [True, False])
+def test_watchdog_interrupted_attempt(offline_watchdog, monkeypatch, healthy_on_resume):
+    watchdog, state_file = offline_watchdog
+    probes = iter((False, False, healthy_on_resume, True))
+    alerts = []
+
+    def interrupted(*args):
+        raise SystemExit
+
+    monkeypatch.setattr(watchdog, "check_health", lambda port: next(probes))
+    monkeypatch.setattr(watchdog, "recover", interrupted)
+    monkeypatch.setattr(watchdog, "notify", lambda root, mode, message: alerts.append(message))
+    with pytest.raises(SystemExit):
+        watchdog.main()
+    assert alerts == []
+    state = watchdog.load_state(state_file)
+    assert state["attempts"] == 1
+    assert state["down_since"] <= state["last_attempt_at"]
+    assert "alerted_down" not in state
+
+    assert watchdog.main() == (0 if healthy_on_resume else 1)
+    if not healthy_on_resume:
+        assert len(alerts) == 1
+        assert watchdog.load_state(state_file) == {**state, "alerted_down": True}
+        assert watchdog.main() == 0
+    assert len(alerts) == 2
+    assert "服务宕机" in alerts[0]
+    assert "服务已恢复" in alerts[1]
+    assert watchdog.load_state(state_file) == {}
+
+
 def test_healthy_server_is_untouched(watchdog_env, http_server):
     result = run_watchdog(watchdog_env, http_server)
     assert result.returncode == 0, result.stderr
@@ -199,18 +275,13 @@ def test_wechat_notifications_bypass_ambient_proxy(monkeypatch):
     assert calls == [("https://ilinkai.weixin.qq.com/ilink/bot/sendmessage", 20)]
 
 
-def test_recovery_alert_only_after_down_alert(watchdog_env, free_port):
-    # Without an earlier down alert there is no recovery message to send.
-    state_file = watchdog_env / ".mac/watchdog/state.json"
-    state_file.parent.mkdir(parents=True)
-    state_file.write_text(json.dumps({"down_since": 1, "attempts": 1,
-                                      "alerted_down": False}))
-    start_script = watchdog_env / "scripts/start_server.sh"
-    start_script.write_text(f"""#!/bin/bash
-nohup {sys.executable} fake_server.py {free_port} >/dev/null 2>&1 &
-""")
-    start_script.chmod(0o755)
-    result = run_watchdog(watchdog_env, free_port)
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert "已恢复" not in result.stdout
-    assert "宕机" not in result.stdout
+@pytest.mark.parametrize("healthy", [True, False])
+def test_recovery_alert_only_after_down_alert(offline_watchdog, monkeypatch, healthy):
+    watchdog, state_file = offline_watchdog
+    watchdog.save_state(state_file, {"down_since": 1, "attempts": 1,
+                                     "alerted_down": False})
+    monkeypatch.setattr(watchdog, "check_health", lambda port: healthy)
+    monkeypatch.setattr(watchdog, "recover", lambda *args: True)
+    monkeypatch.setattr(watchdog, "notify", lambda *args: pytest.fail("unexpected alert"))
+    assert watchdog.main() == 0
+    assert watchdog.load_state(state_file) == {}

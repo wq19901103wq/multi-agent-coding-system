@@ -181,7 +181,7 @@ class RootSessionStore:
 
     def prepare_provider_handoff(
         self, project_id: str, *, provider: str, thread_id: str,
-        reason: str, public_context: str,
+        reason: str, public_context: str, quota_failover: dict | None = None,
     ) -> RootAgentSession:
         """Commit target identity + public handoff before starting its process.
 
@@ -212,7 +212,18 @@ class RootSessionStore:
         row.status = "running"
         row.updated_at = _now()
         project = self.session.get(Project, project_id)
-        project.context = {**(project.context or {}), "project_lead_provider": provider}
+        # Commit both provider fields with the target thread. A restart
+        # between those writes used to leave the old provider pinned.
+        context = {**(project.context or {}), "project_lead_provider": provider}
+        if context.get("execution_provider") or quota_failover:
+            context["execution_provider"] = provider
+        if quota_failover:
+            context["quota_failover"] = quota_failover
+            self.session.add(EventLog(
+                project_id=project_id, level="WARNING", message="Temporary quota failover to Kimi",
+                meta={**quota_failover, "to_provider": provider},
+            ))
+        project.context = context
         project.execution_status = "running"
         if row.active_history_round_id:
             history = self.session.get(ProjectHistoryRound, row.active_history_round_id)

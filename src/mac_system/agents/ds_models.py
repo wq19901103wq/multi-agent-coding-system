@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 
 DS_PROVIDERS = {"claude_code", "dsh"}
 DS_CHANNELS = ("deepseek", "volcengine")
@@ -142,7 +144,9 @@ def is_quota_failure(detail: str) -> bool:
     """Recognize provider billing/quota exhaustion across Claude/DSH error text."""
 
     text = (detail or "").lower()
-    return any(marker in text for marker in _QUOTA_MARKERS)
+    return any(marker in text for marker in _QUOTA_MARKERS) or bool(
+        re.search(r"\bexceeded (?:your |the )?(?:\d+[- ]\w+ )?usage quota\b", text)
+    )
 
 
 _VISION_MARKERS = (

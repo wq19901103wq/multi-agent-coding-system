@@ -1664,8 +1664,8 @@ def test_terminal_failure_does_not_reuse_earlier_transient_classification(termin
     # Account-level concurrency rejection is temporary: retry on the
     # capacity backoff plan. Auth/quota 403s without the upstream
     # signature stay non-retryable.
-    (None, "{'code': -32003, 'message': 'Error code: 403 - {\"error\": {\"message\": \"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.\", \"type\": \"access_terminated_error\"}}', 'data': None}", 30.0),
-    ("other", "Error code: 403 - concurrent request limit reached", 30.0),
+    (None, "Error code: 403 - access_terminated_error", None),
+    ("other", "Error code: 403 - concurrent request limit reached", None),
     (None, "Error code: 403 - {'error': {'message': 'Unauthorized request', 'type': 'access_terminated'}}", None),
     (None, "Error code: 403 Forbidden", None),
     ("usageLimitExceeded", "stream disconnected before completion: stream closed", None),

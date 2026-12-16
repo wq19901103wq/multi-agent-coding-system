@@ -122,6 +122,7 @@ class _ProgressState:
     projection_id: str = field(default_factory=lambda: generate_id("progress"))
     projection_segment: int = 0
     projection_suspended: bool = False
+    resume_progress_at: float = 0.0
     restarting: bool = False
     suspended_started_monotonic: float | None = None
     suspended_seconds: float = 0.0

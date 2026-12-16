@@ -192,10 +192,7 @@ def _continuation_error_code(error: JsonObject) -> str | None:
     message_text = (
         message.strip().casefold() if isinstance(message, str) else ""
     )
-    # An account-level concurrency rejection is temporary: slots free up as
-    # ongoing requests finish, so bounded backoff retries are safe. Match
-    # only the upstream signature; other 401/403 failures (auth, quota,
-    # permission) stay non-retryable below.
+    # Let the host record an upstream rejection and offer the configured handoff.
     if (
         "access_terminated_error" in message_text
         or "concurrent request limit" in message_text
@@ -233,7 +230,7 @@ def _turn_retry_delays(result: TurnResult) -> tuple[float, ...]:
 
 def _error_retry_delays(error_code: str | None) -> tuple[float, ...]:
     match error_code:
-        case "serverOverloaded" | "concurrentRequestLimit":
+        case "serverOverloaded":
             return _SERVER_OVERLOADED_RETRY_DELAYS_SECONDS
         case code if code in _STREAM_TRANSPORT_ERROR_CODES:
             return _RESPONSE_STREAM_DISCONNECTED_RETRY_DELAYS_SECONDS

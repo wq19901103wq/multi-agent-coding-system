@@ -110,3 +110,11 @@ def test_status_lines_report_quota_and_ok(session):
     assert "- Claude Code（火山）：额度受限" in text
     assert "- DSH（官方）：正常" in text
     assert "- DSH（火山）：正常" in text
+
+
+def test_success_clears_legacy_provider_mark_without_touching_other_model(session):
+    record_backend_status(session, "codex", None, "quota_exhausted")
+    record_backend_status(session, "codex", None, "quota_exhausted", model="other")
+    record_backend_status(session, "codex", None, "ok", model="current")
+    assert unusable_backend(session, "codex", None, "current") is None
+    assert unusable_backend(session, "codex", None, "other") is not None

@@ -297,12 +297,9 @@ async def test_running_project_commands_and_card_share_saved_choices(ctx, monkey
 
     await send("/model")
     old_choice = choices(ctx.bridge.cards[-1][2])[1]
-    ack = await send("/multi 8")
+    ack = await send("/multi native")
     assert "已保存，下一轮生效" in ack and "/multi emergency" not in ack
-    assert "并发上限 **8**" in ack and "并发上限 4" in ack
-    assert "下一轮使用助手原生策略" in await send("/multi native")
-    assert "并发上限 **8**" in await send("/multi")
-    assert "并发上限 **4**" in await send("/multi limit default")
+    assert "下一轮使用助手原生策略" in ack
     assert "原生策略" in await send("/multi")
     assert "跟随全局默认" in await send("/multi default")
     assert "执行助手已保存" in await send("/agent dsh")

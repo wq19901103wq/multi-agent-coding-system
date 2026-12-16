@@ -57,7 +57,6 @@ from mac_system.agents.ds_models import DS_PROVIDERS, is_quota_failure, is_visio
 from mac_system.agents.process_lifecycle import snapshot_host_execution, host_execution_has_exited
 from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import Settings, load_agent_config
-from mac_system.core import cloud_limits
 from mac_system.core.lock_manager import ProjectLockManager, get_default_lock_manager
 from mac_system.core.provider_status import (
     clear_backend_marks, record_backend_status, unusable_backend,
@@ -165,7 +164,6 @@ class _RootHandle:
     shutdown_round_id: str | None = None
     stop_round_id: str | None = None
     multi_agent_mode: str | None = None
-    queue_stop: asyncio.Event | None = None
 
 
 @dataclass
@@ -206,7 +204,6 @@ class _TurnTiming:
     history_round_id: str | None = None
     dispatch_recovery: _DispatchRecovery | None = None
     provider: str | None = None
-    cloud_account: str | None = None
     receipts: NativeReceipts = field(default_factory=NativeReceipts)
 
     def mark_once(self, field_name: str) -> None:
@@ -562,6 +559,14 @@ def _persist_queued_request(
         )
 
 
+def project_has_live_work(project_id: str) -> bool:
+    """Only the account process knows whether this project is executing."""
+    with _ROOT_THREADS_GUARD:
+        handle = _ROOT_THREADS.get(project_id)
+        return bool(_PROJECT_WORK.get(project_id) or project_id in _PROJECT_RESETTING
+                    or project_id in _ROOT_STOPS or (handle and handle.runtime.active_turn_id))
+
+
 def schedule_root_turn(
     bind: Any,
     runtime: AgentRuntime,
@@ -752,7 +757,7 @@ def schedule_project_owner_review(
                     )
                 except Exception as exc:
                     session.rollback()
-                    failed = service.fail_project_owner_review(review.id, str(exc))
+                    failed = service.fail_project_owner_review(review.id, str(exc) or type(exc).__name__)
                     if failed is not None:
                         try:
                             await engine._sync_report_owner_review_card(
@@ -832,10 +837,7 @@ def _compact_text(value: Any, *, limit: int = 4_000) -> str | None:
     return f"{value[:half]}\n... [output compacted] ...\n{value[-half:]}"
 
 
-_CAPACITY_GUIDANCE = (
-    "Honor the user's named assignee. Otherwise prefer a suitable agent with free capacity. "
-    "Busy accounts queue within the timeout. A busy account held by a parent cannot wait."
-)
+_SELECTION_GUIDANCE = "Honor the user’s named assignee. Otherwise choose a suitable available agent."
 
 _WORKER_MODEL_FIELD = {
     "type": "string", "minLength": 1,
@@ -930,7 +932,6 @@ class _DispatchScope:
     deadline: float | None = None
     verify_shell: bool = False
     read_files: bool = False
-    cloud_accounts: tuple[str, ...] = ()
 
 
 def _recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
@@ -1587,6 +1588,12 @@ class RootAgentEngine:
                 if (project_id in _PROJECT_RESETTING or (project.context or {}).get("runtime_reset_required")
                         or row.status == "resetting"):
                     raise RuntimeError("清理尚未确认，设置未更改。请先用 /reset 确认停止。")
+                # An abandoned startup has no native turn to finish. Preserve its
+                # request for recovery instead of deferring the switch forever.
+                if (idle and row.status == "running" and not row.active_turn_id
+                        and not row.restart_recovery_pending and not project_has_live_work(project_id)):
+                    self.store.finish_active_history_round(project_id, status="missing_report", commit=False)
+                    self.store.set_turn(project_id, turn_id=None, status="idle")
                 pending = dict(row.next_turn_settings or {})
                 current = project.context or {}
                 desired = row.next_context(current)
@@ -1667,16 +1674,7 @@ class RootAgentEngine:
         self, project_id: str, action: str = "status"
     ) -> tuple[str, bool]:
         """Return the project delegation mode and whether it follows the default."""
-        if action.startswith("limit "):
-            value = action[6:].strip()
-        else:
-            value = action
-        setting = action == "limit default" or value.isdecimal()
-        if setting and value != "default" and (
-            not re.fullmatch(r"[1-9][0-9]?", value) or int(value) > cloud_limits.MAX_PROJECT_LIMIT
-        ):
-            raise ValueError(f"项目并发上限应为 1–{cloud_limits.MAX_PROJECT_LIMIT} 的整数，设置未更改。")
-        if not setting and action not in ("status", "native", "proactive", "default"):
+        if action not in ("status", "native", "proactive", "default"):
             raise ValueError("未知派工模式，设置未更改。")
         if action == "status":
             self.session.expire_all()
@@ -1690,11 +1688,6 @@ class RootAgentEngine:
                 raise RuntimeError("当前助手暂未接入 MAC 派工工具，无法使用 `/multi`。")
             if action == "default":
                 context.pop("codex_multi_agent_mode", None)
-                context.pop(cloud_limits.PROJECT_LIMIT_KEY, None)
-            elif action == "limit default":
-                context.pop(cloud_limits.PROJECT_LIMIT_KEY, None)
-            elif setting:
-                context[cloud_limits.PROJECT_LIMIT_KEY] = int(value)
             else:
                 context["codex_multi_agent_mode"] = action
             return self._mode_from_context(context)
@@ -1705,12 +1698,47 @@ class RootAgentEngine:
         if provider not in self.lead_runtime_registry.available_providers():
             raise RuntimeError("该助手尚未接入项目主会话，不能安全切换。")
         async with self._edit_turn_settings(project_id) as (row, pending, _):
+            if row.provider == provider:
+                clear_backend_marks(self.session, provider)
             pending["provider"] = provider
             return row.next_provider, provider
 
     async def run(self, project_id: str, trigger: str, **kwargs: Any) -> TurnResult | None:
         async with _project_work(project_id):
             return await self._run(project_id, trigger, **kwargs)
+
+    async def _wait_for_report_review(
+        self, project_id: str, scheduled_at: datetime, request: str,
+    ) -> None:
+        """An input already queued before delivery must not overtake that review."""
+        review = self.session.exec(
+            select(ProjectOwnerReview)
+            .where(ProjectOwnerReview.project_id == project_id,
+                   ProjectOwnerReview.created_at >= scheduled_at,
+                   ProjectOwnerReview.native_turn_id.is_not(None))
+            .order_by(ProjectOwnerReview.created_at.desc()).limit(1)
+        ).first()
+        if not review or review.status not in {"pending", "running"}:
+            return
+        if not self.service.is_project_owner_enabled(project_id):
+            return
+        # The original enqueue may have happened while the previous turn
+        # was still running. Give the human instruction priority over an
+        # automatic Owner continuation and preserve it across a restart.
+        self.session.expire_all()
+        if not (self.service.require_project(project_id).context or {}).get("queued_user_request_ts"):
+            self.store.pend_queued_request(project_id, request, scheduled_at=scheduled_at)
+        if review.status == "pending":
+            schedule_project_owner_review(self.bind, self.runtime, self.settings, review.id)
+        with _ROOT_TURN_TASKS_GUARD:
+            task = _OWNER_REVIEW_TASKS.get(review.id)
+        if task is not None:
+            if isinstance(task, ConcurrentFuture):
+                task = asyncio.wrap_future(task)
+            # A review failure is recorded on its own card. It does not
+            # discard the queued input, and cancelling input cannot cancel it.
+            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+            self.session.expire_all()
 
     async def _run(
         self,
@@ -1738,6 +1766,13 @@ class RootAgentEngine:
         )
         lock = await get_default_lock_manager().acquire(project_id)
         async with lock:
+            if scheduled_at is not None and request_origin in {"human", "human_aligned"}:
+                await self._wait_for_report_review(project_id, scheduled_at, trigger)
+            if request_origin == "system_recovery" and not recovery_thread_id and scheduled_at:
+                self.session.expire_all()
+                row = self.store.ensure(project_id)
+                if row.updated_at > scheduled_at or row.active_turn_id or row.restart_recovery_pending:
+                    return
             while True:
                 with _ROOT_THREADS_GUARD:
                     stop = _ROOT_STOPS.get(project_id)
@@ -1751,7 +1786,7 @@ class RootAgentEngine:
                     continue
                 # Closing a cached runtime may await a stop. Never do that
                 # under _ROOT_THREADS_GUARD. Recheck before beginning work.
-                if recovery_thread_id is None and request_origin != "system_recovery":
+                if recovery_thread_id is None and not expected_thread_id:
                     async with await _SETTINGS_LOCKS.acquire(project_id):
                         self.session.expire_all()
                         if project_id in _PROJECT_RESETTING or (project.context or {}).get("runtime_reset_required"):
@@ -2254,11 +2289,6 @@ class RootAgentEngine:
             if close_result is not None:
                 if not await asyncio.shield(asyncio.wrap_future(close_result)):
                     raise RuntimeError("执行进程退出尚未确认。")
-            elif handle.queue_stop is not None:
-                # The lead has not submitted the prompt. Cancel its capacity
-                # wait on the owning loop and still close this round's cards.
-                handle.queue_stop.set()
-                interrupted = True
             else:
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + _STOP_PROVIDER_SECONDS
@@ -2622,7 +2652,6 @@ class RootAgentEngine:
         pinned_thread_id = recovery_thread_id or expected_thread_id
         if not pinned_thread_id:
             await self._maybe_restore_quota_failover(project)
-        pinned_provider = (project.context or {}).get("execution_provider")
         durable = self.store.ensure(project.id)
         round_id = durable.active_history_round_id
         handoff = durable.provider_handoff or {}
@@ -2633,6 +2662,7 @@ class RootAgentEngine:
             handoff = {}
 
         channel_retried = False
+        quota_model = None
 
         def handoff_round_is_active():
             row = self.store.ensure(project.id)
@@ -2644,7 +2674,7 @@ class RootAgentEngine:
             return None, TurnResult(row.native_thread_id or "", "", "interrupted", None, ())
 
         async def execute(text, *, starting_handoff=False):
-            nonlocal channel_retried
+            nonlocal channel_retried, quota_model
             if starting_handoff:
                 with _ROOT_THREADS_GUARD:
                     if not handoff_round_is_active():
@@ -2686,17 +2716,22 @@ class RootAgentEngine:
             active_model = getattr(root, "active_model", None)
             progress_state.root_model = active_model
             progress_state.model = active_model
-            if not recovery_thread_id and not channel_retried:
+            if not pinned_thread_id and not channel_retried and not starting_handoff:
                 # Proactive: a fresh quota mark from an earlier failure means
                 # this backend will fail again; switch before wasting a turn.
                 provider_now = self.store.ensure(project.id).provider
-                observed = self._backend_observation(project, provider_now)
+                observed = self._backend_observation(project, provider_now, active_model)
                 stale = unusable_backend(self.session, *observed)
                 if stale is not None:
+                    if provider_now == HANDOFF_SOURCE and self._can_failover(project.id):
+                        return await run_handoff(
+                            self._handoff_public_context(project, text),
+                            reason=stale.detail, quota_override=True, original_model=observed[2],
+                        )
                     if provider_now in DS_PROVIDERS:
                         quota_switch = await self._auto_switch_ds_channel(
                             project, stale.detail or "该渠道近期额度受限")
-                        switch_label = "当前渠道欠费，已切换渠道重试"
+                        switch_label = "当前渠道额度受限，已切换渠道重试"
                     elif provider_now in QUOTA_FALLBACKS:
                         quota_switch = await self._auto_switch_kimi_provider(
                             project, stale.detail or "Kimi 近期额度受限")
@@ -2714,32 +2749,11 @@ class RootAgentEngine:
                     _ROOT_HANDOFF_STARTS.pop(project.id, None)
             runtime_error: ProjectLeadRuntimeError | None = None
             recovery = timing.dispatch_recovery
-            account = cloud_limits.account(self.settings, provider, project_context=project.context)
-            stop = asyncio.Event()
-            with _ROOT_THREADS_GUARD:
-                handle = _ROOT_THREADS.get(project.id)
-
-            async def waiting():
-                if handle is not None:
-                    handle.queue_stop = stop
-                self._update_progress(project.id, label=f"正在等待 {account} 并发名额")
-                self._queue_progress_snapshot(project.id, event_identity=generate_id("cloud-wait"))
-
             try:
-                async with cloud_limits.slot(self.settings, account, on_wait=waiting, stop=stop):
-                    if handle is not None and handle.queue_stop is stop:
-                        handle.queue_stop = None
-                        self._update_progress(project.id, label="主助手正在处理本轮消息")
-                    timing.cloud_account = account
-                    result = await root.run_turn(text + recovery.prompt if recovery else text)
-            except cloud_limits.QueueStopped:
-                result = TurnResult(root.thread_id, "", "interrupted", None, ())
+                result = await root.run_turn(text + recovery.prompt if recovery else text)
             except ProjectLeadRuntimeError as exc:
                 runtime_error, result = exc, None
             finally:
-                timing.cloud_account = None
-                if handle is not None and handle.queue_stop is stop:
-                    handle.queue_stop = None
                 if recovery:
                     timing.dispatch_recovery = None
                     await recovery.close()
@@ -2747,24 +2761,32 @@ class RootAgentEngine:
                 (_turn_failure_detail(result) or "") if result is not None and result.status == "failed" else "")
             quota_switch = False
             switch_label = ""
-            if not channel_retried and quota_detail and is_quota_failure(quota_detail):
+            quota_error = result is not None and result.status == "failed" and classify_handoff(provider, result)[1]
+            if quota_error or (quota_detail and is_quota_failure(quota_detail)):
                 provider_now = self.store.ensure(project.id).provider
                 obs = self._backend_observation(project, provider_now, active_model)
+                quota_model = obs[2]
                 record_backend_status(
-                    self.session, obs[0], obs[1], "quota_exhausted", quota_detail, model=obs[2])
-                if not recovery_thread_id and provider_now in DS_PROVIDERS:
+                    self.session, obs[0], obs[1], "quota_exhausted", redact_text(quota_detail), model=obs[2])
+                # A later API call can exhaust quota after native tool use.
+                # Do not replay a partially executed prompt on a new channel.
+                can_retry = not starting_handoff and not pinned_thread_id and not channel_retried and not (
+                    result and any(e.kind in {"item/started", "item/completed"}
+                                   and (e.payload.get("item") or {}).get("type") in {
+                                       "commandExecution", "fileChange", "dynamicToolCall", "mcpToolCall", "nativeToolCall"
+                                   } for e in result.events)
+                )
+                if can_retry and provider_now in DS_PROVIDERS:
                     quota_switch = await self._auto_switch_ds_channel(project, quota_detail)
-                    switch_label = "当前渠道欠费，已切换渠道重试"
-                elif not recovery_thread_id and provider_now in QUOTA_FALLBACKS:
+                    switch_label = "当前渠道额度受限，已切换渠道重试"
+                elif can_retry and provider_now in QUOTA_FALLBACKS:
                     quota_switch = await self._auto_switch_kimi_provider(project, quota_detail)
                     switch_label = "Kimi 额度受限，已切换助手重试"
             if quota_switch:
-                # A quota failure happens before any model output, so retrying
-                # the same prompt on the new channel cannot double-apply work.
                 channel_retried = True
                 self._update_progress(project.id, label=switch_label, detail="")
                 return await execute(text)
-            if not recovery_thread_id and not channel_retried and quota_detail and is_vision_failure(quota_detail):
+            if not pinned_thread_id and not starting_handoff and not channel_retried and quota_detail and is_vision_failure(quota_detail):
                 # A text-only model rejected image input. Switching billing
                 # channel cannot help (the model still cannot see), so move
                 # the project to a vision-capable execution provider.
@@ -2787,7 +2809,7 @@ class RootAgentEngine:
                         self.session, observed[0], observed[1], "ok", model=observed[2])
             return root, result
 
-        async def run_handoff(text, *, pending=None, reason=None, quota_override=False):
+        async def run_handoff(text, *, pending=None, reason=None, quota_override=False, original_model=None):
             with _ROOT_THREADS_GUARD:
                 if not handoff_round_is_active():
                     return interrupted_handoff()
@@ -2813,6 +2835,12 @@ class RootAgentEngine:
                                 row = self.store.prepare_provider_handoff(
                                     project.id, provider=HANDOFF_TARGET, thread_id=str(uuid4()),
                                     reason=handoff_reason[:1200], public_context=text,
+                                    quota_failover={
+                                        "original_provider": HANDOFF_SOURCE,
+                                        "original_model": original_model or quota_model,
+                                        "switched_at": _now().isoformat(),
+                                        "quota_detail": redact_text(reason or "")[:300],
+                                    } if quota_override else None,
                                 )
                                 pending = dict(row.provider_handoff)
                                 break
@@ -2821,10 +2849,6 @@ class RootAgentEngine:
                         except Exception:
                             # The stop caller receives the failure separately.
                             pass
-                    if quota_override:
-                        await self._persist_quota_failover(
-                            project, pinned_provider or HANDOFF_SOURCE, reason or ""
-                        )
                     await self._flush_progress_snapshots(project.id)
                 with _ROOT_THREADS_GUARD:
                     if not handoff_round_is_active():
@@ -2855,7 +2879,7 @@ class RootAgentEngine:
                 raise
             failure_detail = str(exc)
             quota_override = is_quota_failure(failure_detail)
-            if not self._can_failover(project.id, quota_override=quota_override):
+            if not self._can_failover(project.id):
                 raise
             reason = failure_detail
         else:
@@ -2868,8 +2892,8 @@ class RootAgentEngine:
                 quota_override = (
                     quota_error
                     or is_quota_failure(failure_detail))
-                if (self._can_failover(project.id, quota_override=quota_override)
-                        and eligible):
+                if (self._can_failover(project.id)
+                        and (eligible or quota_override)):
                     reason = failure_detail or "Codex provider unavailable"
                 else:
                     return root, result
@@ -2882,56 +2906,15 @@ class RootAgentEngine:
             quota_override=quota_override,
         )
 
-    def _can_failover(self, project_id, *, quota_override: bool = False):
+    def _can_failover(self, project_id: str) -> bool:
         row = self.store.ensure(project_id)
-        project = self.session.get(Project, project_id)
-        execution_provider = (project.context or {}).get("execution_provider") if project else None
-        # An explicit provider pin normally disables failover; quota/usage
-        # exhaustion overrides it because the user chose temporary takeover
-        # with alert and automatic revert on recovery.
-        return (self.settings.project_lead_failover_provider == HANDOFF_TARGET
-                and (not execution_provider or quota_override)
-                and row.provider == HANDOFF_SOURCE
-                and self.store.can_prepare_provider_handoff(
-                    project_id, provider=HANDOFF_TARGET
-                ))
-
-    async def _persist_quota_failover(
-        self, project, original_provider: str, quota_detail: str
-    ) -> None:
-        """Record a temporary quota takeover so a later turn can revert it.
-
-        The durable session has already moved to Kimi; the project context
-        needs the execution pin synced (``_root_thread`` raises on mismatch)
-        plus a marker carrying the original provider for the revert.
-        """
-
-        context = {
-            **(project.context or {}),
-            "execution_provider": HANDOFF_TARGET,
-            "project_lead_provider": HANDOFF_TARGET,
-            "quota_failover": {
-                "original_provider": original_provider,
-                "switched_at": _now().isoformat(),
-                "quota_detail": redact_text(quota_detail or "")[:300],
-            },
-        }
-        project.context = context
-        project.updated_at = _now()
-        self.session.add(project)
-        await self.service.log_event(
-            project.id,
-            "WARNING",
-            "Temporary quota failover to Kimi; reverts only when the original "
-            "backend is probed usable (a success clears its mark)",
-            {
-                "from_provider": HANDOFF_SOURCE,
-                "to_provider": HANDOFF_TARGET,
-                "original_provider": original_provider,
-                "quota_detail": redact_text(quota_detail or "")[:300],
-            },
+        project = self.service.require_project(project_id)
+        return (
+            self.settings.project_lead_failover_provider == HANDOFF_TARGET
+            and row.provider == HANDOFF_SOURCE
+            and (project.context or {}).get("execution_provider") in (None, "", HANDOFF_SOURCE)
+            and self.store.can_prepare_provider_handoff(project_id, provider=HANDOFF_TARGET)
         )
-        self.session.commit()
 
     async def _maybe_restore_quota_failover(self, project) -> None:
         """Revert a temporary quota takeover once the original backend is usable.
@@ -2947,21 +2930,12 @@ class RootAgentEngine:
         original = marker.get("original_provider") if isinstance(marker, dict) else None
         if not original or original == HANDOFF_TARGET:
             return
-        if unusable_backend(self.session, original, None) is not None:
+        if unusable_backend(self.session, original, None, marker.get("original_model")) is not None:
             return
         durable = self.store.ensure(project.id)
-        if durable.provider == original:
+        if durable.provider != HANDOFF_TARGET:
             # An explicit user switch already restored the provider; only the
             # stale marker needs removal.
-            context = {**(project.context or {})}
-            context.pop("quota_failover", None)
-            project.context = context
-            project.updated_at = _now()
-            self.session.add(project)
-            self.session.commit()
-            return
-        if durable.provider != HANDOFF_TARGET:
-            # The user moved elsewhere explicitly; drop the stale marker.
             context = {**(project.context or {})}
             context.pop("quota_failover", None)
             project.context = context
@@ -3060,10 +3034,13 @@ class RootAgentEngine:
     ) -> tuple[str, str | None, str | None]:
         """Provider + effective DS channel + model identifying the backend instance."""
 
-        return provider, backend_channel(self.settings, provider, project.context), model
+        name = model.strip() if isinstance(model, str) else None
+        return provider, backend_channel(self.settings, provider, project.context), name or None
 
     def _backend_unavailable(self, provider, channel):
-        return unusable_backend(self.session, provider, channel) is not None
+        # Both alternate_model and quota_fallback select the Flash instance.
+        from mac_system.agents.ds_models import ds_model_name
+        return unusable_backend(self.session, provider, channel, ds_model_name("flash")) is not None
 
     async def _auto_switch_ds_channel(self, project, quota_detail: str) -> bool:
         """Move a Claude/DSH project to another configured billing channel.
@@ -3287,18 +3264,18 @@ class RootAgentEngine:
         assistant = self.lead_runtime_registry.display_name(provider)
         key = f"ds-quota-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
         if new_choice is not None:
-            title = f"[{self._project_display_name(project)}] {assistant} 渠道欠费，已自动切换"
+            title = f"[{self._project_display_name(project)}] {assistant} 额度受限，已自动切换"
             body = (
-                f"当前渠道返回欠费错误（{_compact_text(redact_text(quota_detail), limit=300)}）。"
+                f"当前渠道额度受限（{_compact_text(redact_text(quota_detail), limit=300)}）。"
                 f"已自动切换到 `{new_choice}`，本轮正在新渠道重试，无需操作。"
-                "\n两个渠道都欠费时会停在本渠道并报错；充值后发送 `/model` 可切回原渠道。"
+                "\n额度恢复后可以用 `/model` 切回原渠道。"
             )
         else:
-            title = f"[{self._project_display_name(project)}] {assistant} 渠道欠费告警"
+            title = f"[{self._project_display_name(project)}] {assistant} 额度受限"
             body = (
-                f"当前渠道返回欠费错误（{_compact_text(redact_text(quota_detail), limit=300)}），"
+                f"当前渠道额度受限（{_compact_text(redact_text(quota_detail), limit=300)}），"
                 "且没有其他已配置的可用渠道。"
-                "\n请充值后重试，或配置另一个渠道的 API Key 后发送 `/model` 切换。"
+                "\n额度恢复后可重试，也可以用 `/model` 选择其他可用渠道。"
             )
         await deliver_card(
             self.service, self.feishu_bridge, dedupe_key=key,
@@ -3766,10 +3743,6 @@ class RootAgentEngine:
             ],
         }
 
-    def _worker_capacity(self, provider, profile):
-        account = cloud_limits.account(self.settings, provider, profile=profile)
-        return cloud_limits.capacity(self.settings, account)
-
     async def _list_external_agents(
         self,
         project: Project,
@@ -3791,7 +3764,6 @@ class RootAgentEngine:
                 {
                     "id": provider,
                     "profile": dict(profiles.get(provider) or {}),
-                    "capacity": self._worker_capacity(provider, profiles.get(provider)),
                     "recent_metrics": dict(metrics.get(provider) or {}),
                 }
                 for provider in providers
@@ -3799,7 +3771,7 @@ class RootAgentEngine:
             "configured_timeout_limit_seconds": max(
                 10, self.settings.agent_timeout_seconds
             ),
-            "selection_guidance": _provider_selection_guidance(profiles, metrics) + " " + _CAPACITY_GUIDANCE,
+            "selection_guidance": _provider_selection_guidance(profiles, metrics) + " " + _SELECTION_GUIDANCE,
         }
 
     def _list_open_work_items(
@@ -3970,11 +3942,8 @@ class RootAgentEngine:
     def _delegation_tools(self, project: Project, scope: _DispatchScope | None = None,
                           *, recovery: _DispatchRecovery | None = None) -> list[DynamicTool]:
         limit = max(10, self.settings.agent_timeout_seconds)
-        # A lower concurrency setting still accepts the usual batch of four,
-        # running excess top-level work in order as slots become available.
-        parallelism = cloud_limits.project_limit(project)
-        batch_size = max(cloud_limits.DEFAULT_PROJECT_LIMIT, parallelism)
-        budget = max(_DEFAULT_BATCH_BUDGET, batch_size)
+        batch_size = 4
+        budget = _DEFAULT_BATCH_BUDGET
         text = {"type": "string", "minLength": 1, "pattern": r"\S"}
         fields = {
             "assignee": {**text, "description": "Exact id you chose from list_agents."},
@@ -4050,7 +4019,6 @@ class RootAgentEngine:
                 "agents": [
                     {"id": name, "access": catalog[name], "tools": list(self.runtime.delegation_tools_for(name)),
                      "profile": profiles.get(name, {}),
-                     "capacity": self._worker_capacity(name, profiles.get(name)),
                      **({"read_files": "Require read_files to read UTF-8 files by path in a private Git snapshot."}
                         if self.runtime.uses_mcp_reader(name) else {}),
                      **({"shell": "Require shell for offline checks in a private Git snapshot. "
@@ -4063,9 +4031,8 @@ class RootAgentEngine:
                 "parent_remaining_seconds": (None if current.deadline is None
                                              else max(0, int(current.deadline - monotonic()))),
                 "remaining_tasks_in_batch": current.budget.remaining,
-                "project_capacity": cloud_limits.project_capacity(self.settings, project),
                 "max_tasks_per_call": batch_size,
-                "selection_guidance": _CAPACITY_GUIDANCE,
+                "selection_guidance": _SELECTION_GUIDANCE,
                 "permitted_write_paths": current.write_paths,
                 **notices(context),
             }
@@ -4636,8 +4603,6 @@ class RootAgentEngine:
                         {"type": "object", "properties": {}, "additionalProperties": False},
                         roster, mcp_only=True),
             DynamicTool("delegate_tasks", f"Use action=start with 1–{batch_size} tasks to run in the background. "
-                        f"This project shares {parallelism} worker slots across batches and descendants. "
-                        "Check project_capacity in list_agents. Top-level excess work queues within its deadline. "
                         "Completion notices arrive in the active turn or on the next MAC reply as indicated. "
                         "Work in parallel without polling. Group ready results with action=result and task_names. "
                         "Use action=status, result or cancel with one task_name from this caller. "
@@ -4960,31 +4925,10 @@ class RootAgentEngine:
                 workspace = Path(project.workspace_path)
                 instruction = ""
                 options = {"model": model} if model else {}
-                profile = self.runtime.provider_profiles().get(provider)
-                account = cloud_limits.account(self.settings, provider, profile=profile)
-                timing = self._turn_timings.get(project.id)
-                ancestors = delegated.cloud_accounts if delegated else ()
-                if not ancestors and timing and timing.cloud_account:
-                    ancestors = (timing.cloud_account,)
-
-                async def waiting(label=account):
-                    await self._project_external_agent_activity(
-                        project.id, agent.id, provider, selection_reason,
-                        f"{display} 正在等待 {label} 并发名额", step_status="running", task_name=task_name,
-                    )
-
+                if delegated:
+                    timing = self._turn_timings.get(project.id)
+                    lineage["history_round_id"] = timing.history_round_id if timing else None
                 async with AsyncExitStack() as stack:
-                    if delegated:
-                        queue_ms = await stack.enter_async_context(cloud_limits.project_slot(
-                            self.settings, project, nested=delegated.parent_id is not None,
-                            deadline=deadline, on_wait=lambda: waiting("项目"),
-                        ))
-                        lineage.update(project_queue_ms=queue_ms,
-                                       project_limit=cloud_limits.project_limit(project),
-                                       history_round_id=timing.history_round_id if timing else None)
-                    await stack.enter_async_context(cloud_limits.slot(
-                        self.settings, account, ancestors=ancestors, deadline=deadline, on_wait=waiting,
-                    ))
                     if delegated:
                         from mac_system.agents import verification_shell
                         from mac_system.agents.local_mcp import worker_mcp
@@ -5013,7 +4957,6 @@ class RootAgentEngine:
                             objectives=(*delegated.objectives, " ".join(message.split())),
                             write_paths=paths, snapshot=snapshot, deadline=deadline, verify_shell=verify,
                             read_files=read_files,
-                            cloud_accounts=(*ancestors, account) if account else ancestors,
                         )
                         instruction = _DELEGATION_ROUTE + _DELEGATION_VALUE + (
                             "Do the assigned analysis or review yourself. Never forward it even rephrased. "
@@ -5106,6 +5049,13 @@ class RootAgentEngine:
                     failure_detail = _compact_text(
                         redact_text(result.logs), limit=4_000
                     )
+            if result.success or (failure_detail and is_quota_failure(failure_detail)):
+                channel = backend_channel(self.settings, provider, {})
+                name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
+                if not result.success or unusable_backend(tool_session, provider, channel, name):
+                    record_backend_status(tool_session, provider, channel,
+                                          "ok" if result.success else "quota_exhausted",
+                                          failure_detail or "", model=name)
             stored_payload = {
                 **lineage,
                 **delivery,
@@ -5247,8 +5197,7 @@ class RootAgentEngine:
         """Execute one native batch request as concurrent provider calls."""
 
         agents = arguments.get("agents")
-        maximum = (max(cloud_limits.DEFAULT_PROJECT_LIMIT, cloud_limits.project_limit(project))
-                   if delegated else 4)
+        maximum = 4
         if not isinstance(agents, list) or not (1 if delegated else 2) <= len(agents) <= maximum:
             if delegated:
                 raise ValueError(f"delegate_tasks requires one to {maximum} tasks")
@@ -5577,11 +5526,11 @@ class RootAgentEngine:
                     # 1.5 seconds after every completed turn.
                     if project_id not in self._pending_progress_delivery:
                         return
-                    wait_for = (
+                    wait_for = max(
                         self._progress_last_delivery.get(project_id, 0.0)
-                        + self._progress_min_delivery_interval
-                        - monotonic()
-                    )
+                        + self._progress_min_delivery_interval,
+                        state.resume_progress_at if state else 0.0,
+                    ) - monotonic()
                     if wait_for > 0:
                         flush_event = self._progress_flush_events.setdefault(
                             project_id, asyncio.Event()
@@ -5628,6 +5577,9 @@ class RootAgentEngine:
             self._pending_progress_delivery.pop(project_id, None)
             delivery_task = self._progress_delivery_tasks.get(project_id)
             if delivery_task is not None:
+                flush = self._progress_flush_events.get(project_id)
+                if flush:
+                    flush.set()
                 await asyncio.shield(delivery_task)
             state.suspended_started_monotonic = monotonic()
             projection_key = _progress_projection_key(project_id, state)
@@ -7492,21 +7444,27 @@ class RootAgentEngine:
         if not projection_key:
             return
         projection = projection_service.get_card_projection(projection_key)
-        # Superseded describes the judgment, not the card's position in the
-        # timeline. Freeze only when a human instruction was actually added
-        # after this card; input that predates the card must still allow its
-        # terminal Owner status to replace "reviewing".
-        if (
-            review.status == "superseded"
-            and projection is not None
-            and _newer_external_human_round(
-                projection_service,
-                project.id,
-                after=projection.created_at,
-            )
-            is not None
-        ):
-            return
+        # Freeze a historical report. A handoff card may now be below it,
+        # so publish the outcome separately without repeating the report.
+        newer = False
+        if projection is not None:
+            newer = projection_service.session.exec(
+                select(CardProjection.id).where(
+                    CardProjection.project_id == project.id,
+                    CardProjection.created_at > projection.created_at,
+                    CardProjection.provider_message_id.is_not(None),
+                ).limit(1)
+            ).first()
+            if _newer_external_human_round(
+                projection_service, project.id, after=projection.created_at,
+            ) is not None:
+                return
+            if newer:
+                if review.status in {"pending", "running", "superseded"}:
+                    return
+                projection_key = f"owner-review-outcome:{review.id}"
+                if projection_service.get_card_projection(projection_key):
+                    return
         message_id = str(
             report_card.get("message_id")
             or (projection.provider_message_id if projection is not None else "")
@@ -7641,16 +7599,16 @@ class RootAgentEngine:
             }
 
         card = build_content_card(
-            str(report_card.get("title") or "本轮结果"),
-            str(report_card.get("content") or ""),
-            page=int(report_card.get("page") or 1),
-            total=int(report_card.get("total") or 1),
+            "Project Owner 审阅结果" if newer else str(report_card.get("title") or "本轮结果"),
+            (review.decision or visible_status) if newer else str(report_card.get("content") or ""),
+            page=1 if newer else int(report_card.get("page") or 1),
+            total=1 if newer else int(report_card.get("total") or 1),
             color=str(report_card.get("color") or "blue"),
             footer=[visible_status, execution_status_text],
             details=details,
             owner_review=owner_review,
         )
-        if report_card.get("plain_report"):
+        if report_card.get("plain_report") and not newer:
             card = plain_report_card(card)
         try:
             await deliver_card(
@@ -7665,7 +7623,7 @@ class RootAgentEngine:
                 intent_type="report",
                 card=card,
                 project_id=project.id,
-                update_message_id=message_id,
+                update_message_id=None if newer else message_id,
                 projection_key=projection_key,
                 subject_type="root_turn",
                 subject_id=str(review.native_turn_id or review.id),
@@ -8240,6 +8198,9 @@ class RootAgentEngine:
             finally:
                 if progress_suspended and self._progress.get(project_id) is progress_state:
                     self._resume_progress_after_interaction(project_id)
+                    # Consecutive approvals already show live progress. Keep
+                    # the latest snapshot for a quiet gap or terminal flush.
+                    progress_state.resume_progress_at = monotonic() + 8.0
 
     async def _request_user_input(
         self, project_id: str, request: UserInputRequest
@@ -9046,9 +9007,7 @@ async def close_root_threads() -> None:
                 except Exception:
                     logger.warning("Explicit Root stop failed during shutdown: %s", project_id)
                 turn_id = handle.runtime.active_turn_id
-            if handle.queue_stop is not None:
-                handle.queue_stop.set()
-            elif turn_id and handle.close_result is None:
+            if turn_id and handle.close_result is None:
                 await handle.runtime.interrupt(turn_id)
             if handoff is not None:
                 # The provider reader can clear active_turn_id before the

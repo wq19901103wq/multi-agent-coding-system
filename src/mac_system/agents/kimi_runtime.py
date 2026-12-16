@@ -67,7 +67,7 @@ class KimiWireThread(ProjectLeadRuntime):
 
     def __init__(self, *, kimi_bin, cwd, tools, event_handler=None,
                  server_request_handler=None, model=None, request_timeout_seconds=60,
-                 silence_timeout_seconds=300, agent_file=None, mcp_config_file=None):
+                 silence_timeout_seconds=300, tool_timeout_seconds=600, agent_file=None, mcp_config_file=None):
         self.kimi_bin = str(kimi_bin)
         self.cwd = Path(cwd)
         self.active_model = model
@@ -75,6 +75,7 @@ class KimiWireThread(ProjectLeadRuntime):
         self.active_turn_id = None
         self.request_timeout_seconds = request_timeout_seconds
         self.silence_timeout_seconds = silence_timeout_seconds
+        self.tool_timeout_seconds = max(silence_timeout_seconds, tool_timeout_seconds)
         self.agent_file = agent_file
         self.mcp_config_file = mcp_config_file
         self._mcp = self._launch_dir = None
@@ -269,15 +270,18 @@ class KimiWireThread(ProjectLeadRuntime):
                 while True:
                     try:
                         message = await asyncio.wait_for(
-                            self._inbound.get(), self.silence_timeout_seconds,
+                            self._inbound.get(),
+                            self.tool_timeout_seconds if tool_ids else self.silence_timeout_seconds,
                         )
                     except asyncio.TimeoutError as exc:
                         for task in list(requests):
                             if task.done():
                                 requests.remove(task)
                                 task.result()
-                        if requests or tool_ids or self._requests:
+                        if requests or self._requests:
                             continue
+                        if tool_ids:
+                            raise KimiWireError("Kimi tool stopped responding") from exc
                         raise KimiWireError("Kimi model stream stopped responding") from exc
                     if "closed" in message:
                         raise KimiWireError(message["closed"])

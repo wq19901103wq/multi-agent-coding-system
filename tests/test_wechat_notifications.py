@@ -766,3 +766,43 @@ async def test_managed_window_uses_gui_only_as_backup(service, monkeypatch, stat
         assert row.status == "terminal_failed"
     if state == "absent":
         assert job.queue_window_warning(service, account, now_ms=now) is None
+
+
+@pytest.mark.asyncio
+async def test_rejected_window_waits_for_new_inbound_contact(service, monkeypatch):
+    from mac_system.core.wechat_inbox import _path, _write
+    from mac_system.core.wechat_notifications import _account
+    path = _path(service, _account(service))
+    _write(path, {"context": "private-context", "context_time": 1})
+    sent = []
+
+    def respond(request):
+        sent.append(json.loads(request.content)["msg"]["context_token"])
+        return httpx.Response(200, json={"ret": -2 if len(sent) == 1 else 0})
+
+    fake_api(monkeypatch, respond)
+    for i in range(3):
+        if i == 2:
+            stamp = datetime.now(timezone.utc) + timedelta(seconds=1)
+            _write(path, {"context": "fresh", "context_time": int(stamp.timestamp() * 1000)})
+        row = queue_wechat_reminder(service, event_key=f"failure:{i}", project_id="p")
+        await retry_wechat_reminder(service, row)
+        assert row.status == ("sent" if i == 2 else "terminal_failed")
+    assert sent == ["private-context", "fresh"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subject,phase", [("root_agent", "running"), ("root_turn", "owner_reviewing")])
+async def test_delayed_status_never_reopens_finished_card(service, subject, phase):
+    from mac_system.models import CardProjection
+    notice = service.enqueue_notification(
+        dedupe_key="late-update", recipient_id="oc-demo", recipient_type="chat_id", project_id="p",
+        intent_type="progress", payload={"projection_key": "old", "subject_type": subject,
+                                         "lifecycle_status": phase, "card": {"body": {}}},
+    )
+    service.session.add(CardProjection(id="new", project_id="p", projection_key="new", subject_id="p",
+                                       provider_message_id="om-new", lifecycle_status="completed"))
+    service.session.commit()
+    bridge = AsyncMock()
+    await retry_notification(service, bridge, notice)
+    assert notice.status == "cancelled" and not bridge.mock_calls

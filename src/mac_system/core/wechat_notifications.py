@@ -244,6 +244,19 @@ async def retry_wechat_reminder(
                 service.finish_notification(claimed.id, error="Window changed or expired", retryable=False)
                 return
         context = latest_context(service, account)
+        if context:
+            # iLink rejects a spent conversation window with -2. A new
+            # inbound message restores it. Don't keep posting into that window.
+            last = last_contact_ms(service, account)
+            previous = service.session.exec(select(NotificationOutbox).where(
+                NotificationOutbox.channel == "wechat",
+                NotificationOutbox.recipient_id == claimed.recipient_id,
+                NotificationOutbox.status.in_(("sent", "terminal_failed")),
+                NotificationOutbox.updated_at >= datetime.utcfromtimestamp(last / 1000),
+            ).order_by(NotificationOutbox.updated_at.desc()).limit(1)).first()
+            if previous and previous.payload.get("context_rejected"):
+                claimed.payload = {**payload, "context_rejected": True}
+                raise ValueError("WeChat context rejected. Awaiting a new inbound message")
         if not context:
             state_path = service.settings.wechat_credentials_dir.expanduser() / "state.json"
             state = json.loads(state_path.read_text())

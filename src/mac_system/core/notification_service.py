@@ -13,7 +13,7 @@ from sqlmodel import select, update
 from mac_system.core.project_service import ProjectService
 from mac_system.core.project_files import rewrite_card_project_file_links
 from mac_system.core.wechat_notifications import notify_original_card, queue_wechat_reminder
-from mac_system.models import NotificationOutbox, ProjectOwnerReview
+from mac_system.models import CardProjection, NotificationOutbox, ProjectOwnerReview
 
 
 def is_retryable_delivery_error(exc: Exception) -> bool:
@@ -254,6 +254,26 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
     payload = dict(notification.payload or {})
     if notification.status in ("failed", "pending"):
         subject_id = payload.get("subject_id")
+        if (notification.project_id and payload.get("projection_key")
+                and (payload.get("subject_type"), payload.get("lifecycle_status")) in {
+                    ("root_agent", "running"), ("root_turn", "owner_reviewing"),
+                }):
+            # A delayed snapshot must never put a finished turn back in progress.
+            newer = service.session.exec(select(CardProjection.id).where(
+                CardProjection.project_id == notification.project_id,
+                CardProjection.provider_message_id.is_not(None),
+                (CardProjection.created_at > notification.created_at) |
+                ((CardProjection.projection_key == payload["projection_key"]) &
+                 (CardProjection.updated_at > notification.updated_at) &
+                 CardProjection.last_error.is_(None)),
+            ).limit(1)).first()
+            if newer:
+                service.session.execute(update(NotificationOutbox).where(
+                    NotificationOutbox.id == notification.id,
+                    NotificationOutbox.status.in_(("pending", "failed")),
+                ).values(status="cancelled"))
+                service.session.commit()
+                return None
         if (payload.get("subject_type") == "project_decision"
                 and payload.get("lifecycle_status") == "requires_user"
                 and not service.open_owner_choice(subject_id, for_delivery=True)):

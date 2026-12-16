@@ -367,10 +367,8 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 | `/agents` | `/a` | 查看外部 coding-agent 的配置、可用性和能力 |
 | `/agent [codex或kimi或claude或dsh]` | — | 查看或切换项目执行助手；不是调用外部审阅任务 |
 | `/model [选项]` | — | 查看或设置当前项目的模型选项，`/model default` 恢复默认 |
-| `/multi` | — | 查看本项目的派工模式、并发上限、占用和排队数。支持 MAC 派工的主助手共用设置，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式和并发 |
-| `/multi 8` | 1–16 | 随时调整子助手并发。默认 4，`/multi limit default` 只恢复默认并发。主助手不占名额，原生模式不受此设置影响，云账号上限独立生效 |
+| `/multi` | — | 查看派工模式。`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式 |
 | `/multi emergency` | — | 卡住时单独发送，停用当前项目的 MAC 派工并取消当前执行和排队任务。保留文件和会话，清理未确认时用 `/reset` 重试 |
-| `/limit` | — | 管理员私聊查看本机各计费账号的使用数、并发上限和排队数。发送 `/limit kimi 1` 调整上限，`/limit kimi off` 取消本地限制 |
 | `/owner [on或off]` | `/ow` | 查看、开启或关闭当前项目 Owner |
 | `/new` | `/n` | 保留项目文件，开始新对话；不清空项目管理历史 |
 | `/pause` | `/p` | 将项目标为暂停，保留会话；要中断当前执行请用 `/stop` |
@@ -394,35 +392,12 @@ MAC 当场保存设置，当前轮继续执行，下一轮自动应用。同一�
 Claude Code 或 DSH 遇到计费额度错误时，MAC 可切到已配置且可用的备用渠道的 Flash 规格，
 并发送通知。没有可用备用渠道时保留当前选择并报告错误。
 
-### 按云厂商计费账号限制并发
+### 助手可用状态
 
-在管理员飞书私聊中单独发送 `/limit`。例如，Kimi 套餐只允许一个任务时发送
-`/limit kimi 1`，升级到五并发后发送 `/limit kimi 5`。设置会立即保存，重启后保留。
-调高时按排队顺序放行，调低时让运行中的任务继续。派工的超时包含排队时间。
-主助手排队时可以用 `/stop` 停止。上级已占用同一账号且名额已满时，派工会直接说明原因；
-Owner 无法立即处理原生审批或问题时，原卡仍交给用户。
-
-限额按本机共享配置计算，覆盖各项目的主助手轮次、MAC 派工、Owner 与偏好导入。
-同账号的 Claude Code 和 DSH 共用 DeepSeek 官方名额，火山方舟单独计数。
-Pi 使用配置中的 `provider`。其他设备、独立启动的 CLI 和助手内部自行发起的请求不在统计内。
-MAC 不会从云端同步套餐，`off` 只解除 MAC 的限制。
-
-首次启用时，在 `agent_config.json` 所在目录下创建仅服务用户可读写的
-`.mac/cloud-limits.json`，将管理员填为已核实的飞书身份对应的 `user_identity_links.human_id`。
-未配置时保持原有行为。配置示例如下。
-
-```json
-{
-  "admin_human_id": "<管理员的 human_id>",
-  "limits": {"kimi": 1},
-  "accounts": {}
-}
-```
-
-同一渠道有多个独立订阅时，可在 `accounts` 中按客户端和渠道指定账号别名。
-例如 `{"dsh:deepseek": "team", "pi:deepseek": "team"}` 让这两个客户端在 DeepSeek 官方渠道
-共用 `team` 名额，Claude Code 继续使用 `deepseek`。管理员可用 `/limit team 2` 设置该账号。
-配置仅存别名与管理员身份，请勿填写密钥或提交到 Git。
+主助手、子助手、Owner 和偏好导入直接发起请求。MAC 不再按账号或项目分配并发名额，
+旧的 `/limit` 和 `/multi 数字` 设置不再生效。服务商明确拒绝并发或返回额度不足时，
+`/agent` 会显示受影响的助手、渠道或模型。成功运行或用户主动选择助手可以解除标记。
+同一个项目仍只允许一个主会话写入，切换助手时保留项目目录。
 
 ## Project Owner 与执行后端
 

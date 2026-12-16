@@ -191,25 +191,35 @@ async def test_text_without_native_result_times_out_with_diagnostics(runtime, ca
     assert 'PRIVATE final text' not in caplog.text
 
 
-async def test_steer_waits_for_latest_input_and_native_idle(runtime):
+async def test_steer_waits_for_latest_input_and_finishes_without_idle(runtime):
     task, client = await start(runtime)
     with pytest.raises(ProjectLeadRuntimeError, match='changed'):
         await runtime.steer('old-turn', 'must not send')
     await runtime.steer(runtime.active_turn_id, 'also do this')
     client.result('first response')
     client.idle()
-    # Idle may already be in flight when the user steers. An old result and
-    # the subsequent acknowledgement must not complete the host turn.
+    # A previous result and idle cannot complete an unacknowledged steer.
+    await asyncio.sleep(0.03)
+    assert not task.done()
     client.acknowledge(1)
     await asyncio.sleep(0.01)
     assert not task.done()
     client.feed(AssistantMessage([TextBlock('combined response')], 'model'))
-    client.result('combined response')
-    await asyncio.sleep(0.03)
-    assert not task.done()
-    client.idle()
+    client.feed(SystemMessage('session_state_changed', {'state': 'running'}))
+    client.result(None, origin={'kind': 'human'}, terminal_reason='completed')
     assert (await task).final_message == 'combined response'
+    assert not client.disconnected
     assert client.inputs[1]['message']['content'] == 'also do this'
+
+
+async def test_empty_steer_result_does_not_reuse_previous_text(runtime):
+    task, client = await start(runtime)
+    client.feed(AssistantMessage([TextBlock('previous answer')], 'model'))
+    await runtime.steer(runtime.active_turn_id, 'also do this')
+    client.acknowledge(1)
+    client.result(None, origin={'kind': 'human'}, terminal_reason='completed')
+    result = await task
+    assert result.status == 'failed' and result.final_message is None
 
 
 async def test_background_result_does_not_complete_human_turn(runtime):

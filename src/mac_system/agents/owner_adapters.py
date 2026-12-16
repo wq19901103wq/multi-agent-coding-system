@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import jsonschema
 
 from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
-from mac_system.agents.ds_models import model_default
+from mac_system.agents.ds_models import is_quota_failure, model_default
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.codex_runtime import CodexAppServerThread, _turn_error_code
 from mac_system.agents.root_runtime import EventKind, ProjectLeadRuntime, TurnResult
@@ -170,6 +170,8 @@ def _turn_failure_message(result: TurnResult) -> str:
 
 
 def owner_infrastructure_failure(result: TurnResult) -> bool:
+    if result.status == "failed" and is_quota_failure(_turn_failure_message(result)):
+        return True
     return _turn_error_code(result) in {
         "serverOverloaded", "responseStreamDisconnected", "responseStreamConnectionFailed",
         "httpConnectionFailed", "unauthorized", "usageLimitExceeded", "internalServerError",

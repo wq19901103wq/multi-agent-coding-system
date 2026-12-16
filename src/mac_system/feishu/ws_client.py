@@ -18,6 +18,7 @@ import signal
 import threading
 import time
 import uuid
+from datetime import datetime
 from multiprocessing.connection import Connection
 from typing import Any, Callable, Coroutine
 
@@ -190,6 +191,36 @@ async def _deliver_wechat_choice(account: FeishuBotAccount, project_id: str, dat
         await submit_reply(ctx, project_id, data)
 
 
+async def _schedule_account_recovery(
+    account: FeishuBotAccount, project_id: str, snapshot: dict,
+) -> None:
+    from mac_system.core.auto_recovery import build_disconnected_recovery_trigger, stamp_recovery_attempt
+    from mac_system.core.root_agent import project_has_live_work
+    from mac_system.models import RootAgentSession
+    from sqlmodel import select
+
+    async with _WsHandlerContext(get_settings(), account) as ctx:
+        project = ctx.service.require_project(project_id)
+        if project.bot_account_id != account.id:
+            raise ValueError("Project is unavailable on this account")
+        session = ctx.service.session
+        row = session.exec(select(RootAgentSession).where(
+            RootAgentSession.project_id == project_id
+        )).first()
+        if (not row or row.updated_at != snapshot["session_at"]
+                or project.updated_at != snapshot["project_at"] or project_has_live_work(project_id)):
+            return
+        trigger = build_disconnected_recovery_trigger(project, row, session)
+        if not stamp_recovery_attempt(session, project, snapshot["project_at"], row=row):
+            return
+        session.commit()
+        ctx.orchestrator.schedule_root_agent(
+            project_id, trigger, visible_request="[自动恢复] 上次执行中断，正在自动续接",
+            request_origin="system_recovery",
+        )
+        logger.warning("Disconnected recovery scheduled project=%s account=%s", project_id, account.id)
+
+
 async def _schedule_account_owner_review(
     account: FeishuBotAccount, project_id: str, review_id: str
 ) -> None:
@@ -225,6 +256,8 @@ def _serve_project_messages(
                     handler = _deliver_project_message(account, project_id, content)
                 elif operation == "owner_review":
                     handler = _schedule_account_owner_review(account, project_id, content)
+                elif operation == "disconnected_recovery":
+                    handler = _schedule_account_recovery(account, project_id, content)
                 elif operation == "wechat_choice":
                     handler = _deliver_wechat_choice(account, project_id, content)
                 else:
@@ -377,6 +410,12 @@ class FeishuWebSocketClient:
 
     async def submit_project_message(self, project_id: str, content: str) -> None:
         await asyncio.to_thread(self._submit_project_message, project_id, content)
+
+    async def submit_recovery(self, project_id: str, project_at: datetime, session_at: datetime) -> None:
+        await asyncio.to_thread(
+            self._submit_project_message, project_id,
+            {"project_at": project_at, "session_at": session_at}, "disconnected_recovery",
+        )
 
     async def submit_owner_review(self, project_id: str, review_id: str) -> None:
         await asyncio.to_thread(

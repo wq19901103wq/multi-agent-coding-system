@@ -415,3 +415,9 @@ async def test_ds_model_switch_saves_for_busy_project(root_context, provider):
     assert read_ds_selection(row.next_context({}), provider) == ("volcengine", "flash")
     assert row.active_turn_id == "active"
     assert read_ds_selection(engine.service.require_project("proj-root").context, provider) == (None, None)
+
+
+def test_provider_usage_window_exhaustion():
+    from mac_system.agents.ds_models import is_quota_failure
+    assert is_quota_failure("Request rejected (429) · You have exceeded the 5-hour usage quota.")
+    assert not is_quota_failure("Request rejected (429) · Please slow down.")

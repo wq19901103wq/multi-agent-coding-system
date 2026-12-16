@@ -28,10 +28,6 @@ from mac_system.core.agent_work_items import (
     confirm_item,
     dismiss_item,
 )
-from mac_system.core.cloud_limits import (
-    DEFAULT_PROJECT_LIMIT, MAX_PROJECT_LIMIT, PROJECT_LIMIT_KEY, LimitCommandError,
-    limit_command, project_capacity,
-)
 from mac_system.core.provider_status import status_lines
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
@@ -1102,13 +1098,9 @@ async def handle_text_message(
     if not msg.attachments and _canonical_command(text) == "/reset":
         await _handle_command(ctx, msg, text)
         return
-    # A global setting must never answer a pending question or steer a turn.
+    # Retired commands must not answer a pending question or steer a turn.
     if _canonical_command(text) == "/limit":
-        if (msg.sender_type != "user" or msg.message_type != "text" or msg.parent_id
-                or msg.attachments or msg.chat_type != "p2p"):
-            await _send_card(ctx, msg.open_id, "全局并发", "请在私聊中单独发送纯文本命令。", color="orange")
-            return
-        await _handle_command(ctx, msg, text)
+        await _send_card(ctx, msg.open_id, "命令已停用", "MAC 已取消本地并发限制。可用 /agent 查看助手状态。")
         return
     await _acknowledge_message(ctx, msg.message_id)
 
@@ -1358,9 +1350,7 @@ async def _handle_command(
                     "- 私聊发送 `/agents history [页码]` 查看当前项目的任务历史，`/agents stats` 查看各助手的回执统计\n"
                     "- `/agent`：查看项目执行助手；`/agent codex`、`/agent kimi` 切换后续消息\n"
                     "- `/owner` 或 `/ow`：查看 Owner；加 `on` / `off` 可启用或关闭\n"
-                    "- `/limit`：查看各计费账号的全局并发；`/limit kimi 1`、`/limit kimi 5` 设置并发，`/limit kimi off` 关闭（仅管理员私聊，全局生效）\n"
-                    "- `/multi` 查看本项目派工模式和并发，`/multi 8` 调整并发，`/multi limit default` 恢复默认并发\n"
-                    "- `/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式和并发\n"
+                    "- `/multi` 查看本项目派工模式，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式\n"
                     "- 卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务\n"
                     "- `/new` 或 `/n`：清空当前项目对话（目录不变）\n"
                     "- `/model`：显示可点击的模型选项；也可 `/model 模型名`，`default` 恢复默认\n"
@@ -1375,18 +1365,6 @@ async def _handle_command(
                     "- `/help` 或 `/h`：显示本帮助"
                 ),
             )
-        return
-
-    if command == "/limit":
-        try:
-            body = limit_command(ctx.service, open_id, argument)
-        except LimitCommandError as exc:
-            await _send_card(ctx, open_id, "全局并发", str(exc), color="orange")
-        except Exception:
-            logger.warning("Cloud limit command failed", exc_info=True)
-            await _send_card(ctx, open_id, "全局并发", "无法读取或保存并发设置，请稍后重试。", color="orange")
-        else:
-            await _send_card(ctx, open_id, "全局并发", body, color="blue")
         return
 
     if command == "/create":
@@ -1472,9 +1450,11 @@ async def _handle_command(
             return
         row = _project_session(ctx, project)
         if (row.next_turn_settings or {}).get("provider"):
+            active = (f"本轮继续使用 {provider_names.get(row.provider, row.provider)}，"
+                      if row.active_turn_id else "")
             await _send_card(
                 ctx, open_id, "执行助手已保存",
-                f"本轮继续使用 {provider_names.get(row.provider, row.provider)}，下一轮使用 "
+                f"{active}下一轮使用 "
                 f"{provider_names.get(current, current)}。项目目录不变，旧对话历史不会迁移。",
                 color="green",
             )
@@ -1501,12 +1481,10 @@ async def _handle_command(
             await _send_card(ctx, open_id, "项目派工模式", "请先创建或切换项目。", color="orange")
             return
         usage = (
-            f"`/multi 8` 设置本项目子助手并发上限（1–{MAX_PROJECT_LIMIT}）。\n"
-            f"`/multi limit default` 只恢复默认并发（{DEFAULT_PROJECT_LIMIT}）。\n"
             "`/multi native` 回退到助手原生策略，仍可使用子 Agent。\n"
             "卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务。\n"
             "`/multi proactive` 恢复 MAC 按需派工。\n"
-            "`/multi default` 恢复默认模式和并发。"
+            "`/multi default` 恢复默认模式。"
         )
         action = argument.casefold() or "status"
         try:
@@ -1516,22 +1494,8 @@ async def _handle_command(
             return
         label = "MAC 按需派工" if mode == "proactive" else "助手原生策略"
         source = "跟随全局默认" if inherited else "项目单独设置"
-        capacity = project_capacity(ctx.service.settings, project)
         row = _project_session(ctx, project)
-        saved = row.next_context(project.context)
-        origin = "项目设置" if PROJECT_LIMIT_KEY in saved else "默认"
-        limit = saved.get(PROJECT_LIMIT_KEY, DEFAULT_PROJECT_LIMIT)
-        changes = (row.next_turn_settings or {}).get("context", {})
-        deferred = PROJECT_LIMIT_KEY in changes or "codex_multi_agent_mode" in changes
-        summary = f"子助手并发上限 **{limit}**（{origin}）"
-        usage_now = f"已占用 {capacity['running']} · 排队 {capacity['waiting']}"
-        if mode == "native":
-            summary += " · 切回 MAC 按需派工后生效"
-        if deferred:
-            active = (project.context or {}).get("codex_multi_agent_mode", "全局默认")
-            summary += f"\n\n当前会话沿用 `{active}`，MAC 并发上限 {capacity['limit']} · {usage_now}"
-        elif mode == "proactive":
-            summary += f" · {usage_now}"
+        deferred = "codex_multi_agent_mode" in (row.next_turn_settings or {}).get("context", {})
         if (project.context or {}).get("runtime_reset_required"):
             source += "，清理未确认，请用 /reset 重试"
         title = "项目派工模式" if action == "status" else (
@@ -1540,8 +1504,8 @@ async def _handle_command(
         await _send_card(
             ctx, open_id, title,
             f"**{project.name or project.id}** · {'下一轮使用' if deferred else ''}{label} `{mode}`（{source}）\n\n"
-            f"{summary}\n\n支持 MAC 派工的助手共用项目设置。运行中也可修改，本轮不受影响。"
-            "云账号并发限制仍然有效。" + (f"\n\n{usage}" if action == "status" else ""),
+            "支持 MAC 派工的助手共用项目设置。运行中也可修改，本轮不受影响。"
+            + (f"\n\n{usage}" if action == "status" else ""),
         )
         return
 

@@ -74,7 +74,7 @@ def _recovery_candidate(
     """True when the project is disconnected and past its cooldown."""
     if project.status != "active":
         return False
-    if row.active_turn_id is not None or row.status not in {"idle", "running"}:
+    if row.restart_recovery_pending or row.active_turn_id is not None or row.status not in {"idle", "running"}:
         return False
     # begin_turn starts the durable row as "running" with no native turn id
     # (root_sessions.py set_turn(turn_id=None)) and projects that same state
@@ -114,10 +114,6 @@ def _recovery_candidate(
     # the only remaining evidence that the turn never bound.
     if stale_running:
         return True
-    if str(row.last_error or "").strip() and str(
-        row.last_user_request or ""
-    ).strip():
-        return True
     window = datetime.utcnow() - timedelta(
         hours=int(config["failed_round_window_hours"])
     )
@@ -126,16 +122,16 @@ def _recovery_candidate(
     cancelled_at = _parse_iso(context.get("auto_recovery_cancelled_at"))
     if cancelled_at is not None:
         window = max(window, cancelled_at)
-    recent_failed = session.exec(
-        select(ProjectHistoryRound.id)
-        .where(
-            ProjectHistoryRound.project_id == project.id,
-            ProjectHistoryRound.report_status.in_(("failed", "missing_report")),
-            ProjectHistoryRound.started_at >= window,
-        )
+    # Do not revive an old failure after a later success, stop or delivery.
+    latest = session.exec(
+        select(ProjectHistoryRound.report_status, ProjectHistoryRound.started_at)
+        .where(ProjectHistoryRound.project_id == project.id)
+        .order_by(ProjectHistoryRound.sequence.desc())
         .limit(1)
     ).first()
-    return recent_failed is not None
+    if latest is None:
+        return bool(str(row.last_error or "").strip() and str(row.last_user_request or "").strip())
+    return latest.report_status in {"failed", "missing_report"} and latest.started_at >= window
 
 
 def list_disconnected_candidates(

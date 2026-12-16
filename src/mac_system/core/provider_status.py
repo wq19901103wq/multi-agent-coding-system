@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, select
 
 from mac_system.models import BackendStatus
@@ -34,20 +35,16 @@ def record_backend_status(
     if status not in {"ok", "quota_exhausted"}:
         raise ValueError(f"未知后端状态：{status}")
     key = backend_key(provider, channel, model)
-    row = session.get(BackendStatus, key)
-    detail = (detail or "")[:300]
-    if row is not None and row.status == status and row.detail == detail:
-        row.updated_at = datetime.utcnow()
-        session.add(row)
-        session.commit()
-        return
-    if row is None:
-        row = BackendStatus(id=key, status=status, detail=detail)
-    else:
-        row.status = status
-        row.detail = detail
-        row.updated_at = datetime.utcnow()
-    session.add(row)
+    values = dict(status=status, detail=(detail or "")[:300], updated_at=datetime.utcnow())
+    # Independent workers can observe the same rejection at the same time.
+    statement = insert(BackendStatus).values(id=key, **values)
+    session.execute(statement.on_conflict_do_update(index_elements=["id"], set_=values))
+    if status == "ok":
+        # A successful call also disproves older, less specific observations.
+        for parent in {provider, backend_key(provider, channel)} - {key}:
+            row = session.get(BackendStatus, parent)
+            if row is not None and row.status != "ok":
+                row.status, row.detail, row.updated_at = "ok", "", values["updated_at"]
     session.commit()
 
 
@@ -64,7 +61,7 @@ def unusable_backend(
     only that instance.
     """
 
-    keys = {backend_key(provider, channel, model), backend_key(provider, channel), provider}
+    keys = dict.fromkeys((backend_key(provider, channel, model), backend_key(provider, channel), provider))
     for key in keys:
         row = session.get(BackendStatus, key)
         if row is not None and row.status == "quota_exhausted":
@@ -117,7 +114,7 @@ def status_lines(session: Session, settings) -> list[str]:
             return [f"- {label(provider, channel)}：正常"]
         return [
             f"- {label(provider, channel, row.id[len(backend_key(provider, channel)) + 1:] or None)}："
-            f"额度受限（{int((now - row.updated_at).total_seconds() // 60)} 分钟前记录）"
+            f"额度受限，暂不可用（{int((now - row.updated_at).total_seconds() // 60)} 分钟前记录）"
             for row in sorted(marked, key=lambda row: row.id)
         ]
 

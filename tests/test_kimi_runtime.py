@@ -449,3 +449,14 @@ async def test_interrupt_before_prompt_cannot_write_to_kimi(wire):
     assert not hasattr(process, 'prompt_id')
     assert [e.kind for e in result.events] == ['turn/started', 'turn/completed']
     assert result.status == 'interrupted'
+
+
+@pytest.mark.asyncio
+async def test_lost_tool_result_cannot_hold_kimi_forever(wire):
+    runtime, process = wire
+    runtime.tool_timeout_seconds = 0.06
+    task = await started(runtime, process)
+    process.event('ToolCall', {'id': 'lost', 'function': {'name': 'Shell'}})
+    with pytest.raises(KimiWireError, match="tool stopped responding"):
+        await asyncio.wait_for(task, 1)
+    await runtime.close()

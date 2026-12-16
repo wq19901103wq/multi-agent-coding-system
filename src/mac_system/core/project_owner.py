@@ -21,6 +21,8 @@ from typing import Any, Callable
 
 import httpx
 from mac_system.agents import owner_adapters
+from mac_system.agents.ds_models import is_quota_failure
+from mac_system.agents.lead_adapters import backend_channel
 from mac_system.agents.owner_adapters import (
     _turn_failure_message,
     owner_infrastructure_failure, validate_owner_provider_output,
@@ -35,8 +37,8 @@ from mac_system.agents.root_runtime import (
 )
 from mac_system.agents.runtime import parse_json_output
 from mac_system.config import Settings
-from mac_system.core import cloud_limits
 from mac_system.core.project_service import ProjectService, generate_id
+from mac_system.core.provider_status import record_backend_status, unusable_backend
 from mac_system.feishu.card import build_content_card
 from mac_system.models import Project, ProjectHistoryRound
 from mac_system.utils.redaction import redact_secrets, redact_text
@@ -2474,33 +2476,35 @@ class ProjectOwner:
                         output_schema=output_schema,
                     )
 
-                # A native question may itself be holding the only slot. Leave
-                # the original card with the human when the Owner cannot enter.
-                # Local contention must never trigger infrastructure failover.
-                deadline = monotonic() + turn_timeout
-                async with cloud_limits.slot(
-                    self.settings, cloud_limits.account(self.settings, provider),
-                    deadline=deadline, wait=report_review is not None,
-                ):
-                    try:
-                        runtime = create_runtime()
-                        turn_result = await asyncio.wait_for(run_attempt(), timeout=deadline - monotonic())
-                    except (ProjectLeadRuntimeError, OSError, asyncio.TimeoutError) as exc:
-                        transport_error = exc
-                    finally:
-                        # A failed close must propagate, never start two runtimes.
-                        if runtime is not None:
-                            await runtime.close()
+                try:
+                    runtime = create_runtime()
+                    turn_result = await asyncio.wait_for(run_attempt(), timeout=turn_timeout)
+                except (ProjectLeadRuntimeError, OSError, asyncio.TimeoutError) as exc:
+                    transport_error = exc
+                finally:
+                    # Never overlap a failed runtime with its replacement.
+                    if runtime is not None:
+                        await runtime.close()
                 infrastructure_failure = transport_error is not None or (
                     turn_result is not None and owner_infrastructure_failure(turn_result)
                 )
-                if infrastructure_failure and next_candidate < len(candidates):
-                    handoff_provider = candidates[next_candidate]
-                    next_candidate += 1
+                model = getattr(runtime, "active_model", None)
+                channel = backend_channel(self.settings, provider, {})
+                if infrastructure_failure:
                     reason = redact_text(
                         (str(transport_error) or "Owner runtime timed out")
                         if transport_error is not None else _turn_failure_message(turn_result)
                     )
+                    if is_quota_failure(reason):
+                        record_backend_status(self.service.session, provider, channel,
+                                              "quota_exhausted", reason, model=model)
+                elif turn_result.status == "completed" and unusable_backend(
+                    self.service.session, provider, channel, model
+                ):
+                    record_backend_status(self.service.session, provider, channel, "ok", model=model)
+                if infrastructure_failure and next_candidate < len(candidates):
+                    handoff_provider = candidates[next_candidate]
+                    next_candidate += 1
                     handoff_id = generate_id("owner-handoff")
                     await self.service.log_event(project.id, "WARNING", "Project Owner provider handoff", {
                         "id": handoff_id, "from_provider": provider,

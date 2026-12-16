@@ -595,7 +595,9 @@ async def _drain_demand_mining() -> None:
             logger.warning("Demand-mining scan failed", exc_info=True)
 
 
-async def _drain_disconnected_recovery() -> None:
+async def _drain_disconnected_recovery(
+    ws_clients: dict[str, FeishuWebSocketClient] | None = None,
+) -> None:
     """Schedule a recovery Root turn for projects stuck disconnected.
 
     Polls every ``interval_seconds`` (default 60). A project qualifies when
@@ -614,17 +616,30 @@ async def _drain_disconnected_recovery() -> None:
             continue
         try:
             with session_scope() as session:
-                orchestrator = _build_orchestrator(session)
+                from mac_system.core.root_agent import project_has_live_work
+
                 candidates = list_disconnected_candidates(session, config)
                 scheduled = []
                 for project, row in candidates:
                     scanned_at = project.updated_at
+                    if ws_clients is not None:
+                        # Only the account process owns the native handle and
+                        # project lock. An ambiguous IPC reply is never replayed here.
+                        try:
+                            await ws_clients[project.bot_account_id].submit_recovery(
+                                project.id, scanned_at, row.updated_at,
+                            )
+                        except Exception:
+                            logger.warning("Recovery dispatch unconfirmed project=%s", project.id, exc_info=True)
+                        continue
+                    if project_has_live_work(project.id):
+                        continue
                     trigger = build_disconnected_recovery_trigger(
                         project, row, session
                     )
                     if not stamp_recovery_attempt(session, project, scanned_at, row=row):
                         continue
-                    orchestrator.schedule_root_agent(
+                    _build_orchestrator(session).schedule_root_agent(
                         project.id,
                         trigger,
                         visible_request="[自动恢复] 上次执行中断，正在自动续接",
@@ -896,7 +911,7 @@ async def lifespan(app: FastAPI):
         name="demand-mining",
     )
     auto_recovery_task = asyncio.create_task(
-        _drain_disconnected_recovery(),
+        _drain_disconnected_recovery(ws_clients if settings.feishu_transport == "websocket" else None),
         name="disconnected-recovery",
     )
     if recovery_dispatches:
