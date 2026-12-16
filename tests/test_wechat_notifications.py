@@ -372,6 +372,7 @@ async def test_owner_choice_superseded_before_delivery_is_not_sent(service, monk
 @pytest.mark.parametrize("kind", [
     "async", "conversation", "advice", "record_only", "embedded", "retry", "question_retry",
     "changed", "ambiguous", "quoted", "unbound", "approval", "feishu_first", "replaced",
+    "receipt_retry", "rebound", "changed_chat", "receipt_timeout",
 ])
 async def test_bound_wechat_number_uses_original_action_once(service, monkeypatch, kind):
     from unittest.mock import Mock
@@ -381,6 +382,7 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
     from mac_system.models import EventLog, Question
 
     account = _account(service)
+    receipts = select(NotificationOutbox).where(NotificationOutbox.intent_type == "choice_receipt")
     human = service.get_human_id("ou-owner")
     service.settings.wechat_choice_binding = binding_for(account, human if kind != "unbound" else "someone-else")
     service.session.add(ProjectUser(project_id="p", open_id="ou-owner", role="owner"))
@@ -413,6 +415,10 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
                                "ref_msg": {"svr_id": "18446744073709551614"}}],
             }]})
         requests.append(json.loads(request.content)["msg"]["item_list"][0]["text_item"]["text"])
+        if len(requests) == 2 and kind == "receipt_retry":
+            raise httpx.ConnectError("offline", request=request)
+        if len(requests) == 2 and kind == "receipt_timeout":
+            raise httpx.ReadTimeout("unknown delivery", request=request)
         if kind == "quoted":
             return httpx.Response(200, json={"message_id": 2**64 - 1 - len(requests)})
         return httpx.Response(200, json={"ret": 0})
@@ -426,6 +432,7 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
         if kind in {"approval", "unbound"}:
             assert "继续还是保留" not in requests[0]
             assert "choice" not in notice.payload
+            assert not service.session.exec(receipts).all()
             return
         assert "1. 保留" in requests[0] and "2. 继续" in requests[0]
 
@@ -491,12 +498,15 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
         bridge._send_interactive.assert_not_awaited()
         orchestrator.schedule_root_agent.assert_not_called()
         assert decision.user_override == ("保留" if kind == "feishu_first" else None)
+        assert not service.session.exec(receipts).all()
         return
     if kind == "changed":
         send.assert_not_awaited()
+        assert not service.session.exec(receipts).all()
         return
     if kind == "ambiguous":
         send.assert_not_awaited()
+        assert not service.session.exec(receipts).all()
         hint = service.session.exec(select(NotificationOutbox).where(
             NotificationOutbox.dedupe_key.startswith("wechat:guidance:"))).one()
         await retry_wechat_reminder(service, hint)
@@ -545,6 +555,46 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
             assert orchestrator.schedule_root_agent.call_args.kwargs["expected_thread_id"] == "native"
     event = service.session.exec(select(EventLog).where(EventLog.message == "User choice recorded")).one()
     assert event.meta["channel"] == "wechat"
+    receipt = service.session.exec(receipts).one()
+    assert receipt.channel == "wechat" and receipt.payload["choice_receipt"] == event.id
+    assert "继续" not in str(receipt.payload) and "choice" not in receipt.payload
+    before = len(requests)
+    if kind == "rebound":
+        service.settings.wechat_choice_binding = binding_for(account, "another-user")
+    if kind == "changed_chat":
+        project = service.require_project("p")
+        project.feishu_chat_id = "other-chat"
+        service.session.commit()
+    await retry_wechat_reminder(service, receipt)
+    await retry_wechat_reminder(service, receipt)
+    if kind in {"rebound", "changed_chat"}:
+        assert receipt.status == "terminal_failed" and len(requests) == before
+        return
+    if kind == "receipt_timeout":
+        assert receipt.status == "terminal_failed" and len(requests) == before + 1
+        return
+    assert receipt.status == "sent"
+    assert len(requests) == before + (2 if kind == "receipt_retry" else 1)
+    expected = "已记录选项 2「继续」，不会启动任务" if kind == "record_only" else "已提交选项 2「继续」"
+    assert requests[-1] == f"MAC · Demo\n✅ {expected}"
+    send.assert_awaited_once()
+
+
+def test_choice_receipt_rolls_back_with_uncommitted_answer(service):
+    decision = owner_choice(service)
+    original = queue_wechat_reminder(service, project_id="p", event_key="decision:choice", decision_id=decision.id)
+    original.status = "sent"
+    original.payload = {**original.payload, "choice": "a" * 64}
+    service.session.commit()
+    service.update_project_decision(
+        decision.id, status="resolved_by_user", user_override="private option",
+        user_choice_actor="ou-owner", choice_channel="wechat", commit=False,
+    )
+    receipts = select(NotificationOutbox).where(NotificationOutbox.intent_type == "choice_receipt")
+    assert service.session.exec(receipts).one().status == "pending"
+    service.session.rollback()
+    assert decision.status == "requires_user"
+    assert not service.session.exec(receipts).all()
 
 
 @pytest.mark.asyncio

@@ -255,7 +255,13 @@ async def retry_wechat_reminder(
             claimed.payload = {**payload, "context_rejected": True}
             raise ValueError("WeChat conversation context is unavailable")
         client_id = "mac-" + hashlib.sha256(claimed.id.encode()).hexdigest()[:32]
-        if payload.get("guidance"):
+        if claimed.intent_type == "choice_receipt":
+            from mac_system.core.wechat_choices import receipt_text
+            text = receipt_text(service, account, claimed)
+            if not text:
+                service.finish_notification(claimed.id, error="Choice receipt superseded", retryable=False)
+                return
+        elif payload.get("guidance"):
             from mac_system.core.wechat_choices import guidance_text
             text = guidance_text(service, account, payload["guidance"], now=datetime.utcnow())
             if not text:

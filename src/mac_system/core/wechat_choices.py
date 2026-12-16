@@ -18,7 +18,7 @@ from mac_system.core.wechat_inbox import StaleLoginError, inbox_lock, last_conta
 from mac_system.core.wechat_notifications import _account, _pending_card
 from mac_system.database import session_scope
 from mac_system.feishu.models import ButtonAction
-from mac_system.models import NotificationOutbox, ProcessedEvent, ProjectUser
+from mac_system.models import EventLog, NotificationOutbox, ProcessedEvent, ProjectUser
 from mac_system.utils.redaction import redact_text
 
 logger = logging.getLogger(__name__)
@@ -40,8 +40,7 @@ class Choice:
     question_id: str | None
 
 
-def choice_for(service, account, notice) -> Choice | None:
-    """Rebuild the exact displayed choice at send, receipt and claim time."""
+def _bound_owner(service, account, notice):
     if not notice.project_id or notice.recipient_id != account["userId"]:
         return None
     p = service.get_project(notice.project_id)
@@ -59,6 +58,15 @@ def choice_for(service, account, notice) -> Choice | None:
     binding = binding_for(account, local.get_human_id(actor))
     if not service.settings.wechat_notifications_enabled or binding != service.settings.wechat_choice_binding:
         return None
+    return p, actor, binding
+
+
+def choice_for(service, account, notice) -> Choice | None:
+    """Rebuild the exact displayed choice at send, receipt and claim time."""
+    owner = _bound_owner(service, account, notice)
+    if not owner:
+        return None
+    p, actor, binding = owner
     interaction_id = notice.payload.get("interaction_id")
     decision_id = notice.payload.get("decision_id")
     question_id = None
@@ -194,6 +202,67 @@ async def submit_reply(ctx, project_id: str, data: dict) -> None:
         extras={"interaction_id": interaction, "question_id": choice.question_id},
         chat_id=project.feishu_chat_id, chat_type="p2p", message_id=choice.message_id,
     ))
+
+
+def _choice_key(meta):
+    if meta.get("decision_id"):
+        return f"decision:{meta['decision_id']}"
+    return f"interaction:{meta['interaction_id']}"
+
+
+def queue_choice_receipt(service, event: EventLog) -> None:
+    """Only a recorded WeChat answer to an actual sent choice gets a receipt."""
+    if event.meta.get("skipped") or not event.meta.get("choice"):
+        return
+    key = _choice_key(event.meta)
+    original = service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key == f"wechat:{key}",
+        NotificationOutbox.project_id == event.project_id,
+        NotificationOutbox.channel == "wechat", NotificationOutbox.status == "sent",
+    )).first()
+    if not original or not original.payload.get("choice"):
+        return
+    project = service.require_project(event.project_id)
+    service.enqueue_notification(
+        channel="wechat", dedupe_key=f"wechat:receipt:{key}", project_id=event.project_id,
+        recipient_id=original.recipient_id, recipient_type="ilink_user_id", intent_type="choice_receipt",
+        payload={"choice_receipt": event.id, "origin": original.id,
+                 "binding": _receipt_binding(service, project)}, commit=False,
+    )
+
+
+def _receipt_binding(service, project):
+    scope = [service.settings.wechat_choice_binding, project.bot_account_id, project.feishu_chat_id]
+    return hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+
+
+def receipt_text(service, account, notice):
+    """Resolve the private label only after rechecking the original account and owner."""
+    owner = _bound_owner(service, account, notice)
+    if not owner:
+        return None
+    project, actor, _ = owner
+    if notice.payload.get("binding") != _receipt_binding(service, project):
+        return None
+    event = service.session.get(EventLog, notice.payload["choice_receipt"])
+    original = service.session.get(NotificationOutbox, notice.payload["origin"])
+    if (not event or event.project_id != project.id or event.message != "User choice recorded"
+            or event.meta.get("channel") != "wechat" or event.meta.get("responded_by") != actor
+            or not original or original.channel != "wechat" or original.dedupe_key != f"wechat:{_choice_key(event.meta)}"
+            or original.project_id != project.id or original.recipient_id != notice.recipient_id
+            or original.bot_account_id != notice.bot_account_id or original.status != "sent"
+            or not original.payload.get("choice")):
+        return None
+    meta = event.meta
+    label = str(meta["choice"]).strip()
+    labels = [str(option["label"]).strip() for option in meta["options"]]
+    number = f" {labels.index(label) + 1}" if label in labels else ""
+    recorded = meta.get("choice_action") == "record_only"
+    status = "已记录" if recorded else "已提交"
+    text = f"MAC · {project.name or project.id}\n✅ {status}选项{number}「{label}」"
+    if recorded:
+        text += "，不会启动任务"
+    return text if len(text.encode()) <= 1800 and redact_text(text) == text else None
 
 
 def guidance_text(service, account, payload, *, now):

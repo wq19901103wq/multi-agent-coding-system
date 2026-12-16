@@ -1017,7 +1017,7 @@ class ProjectService:
             row.user_override = user_override
             row.overridden_at = _now()
             if user_choice_actor:
-                self.session.add(
+                self._record_user_choice(
                     EventLog(
                         project_id=row.project_id,
                         level="INFO",
@@ -3316,6 +3316,15 @@ class ProjectService:
             .order_by(QuestionAnswer.responded_at.desc())
         ).first()
 
+    def _record_user_choice(self, event: EventLog) -> None:
+        """Commit the receipt intent with the winning answer, before any external I/O."""
+        self.session.add(event)
+        if event.meta.get("channel") == "wechat":
+            from mac_system.core.wechat_choices import queue_choice_receipt
+
+            self.session.flush([event])
+            queue_choice_receipt(self, event)
+
     async def submit_question_answer(
         self,
         question_db_id: str,
@@ -3356,7 +3365,7 @@ class ProjectService:
         if answer_source == "user":
             interaction = self.get_question_interaction(question.interaction_id)
             if interaction is not None:
-                self.session.add(
+                self._record_user_choice(
                     EventLog(
                         project_id=interaction.project_id,
                         level="INFO",
