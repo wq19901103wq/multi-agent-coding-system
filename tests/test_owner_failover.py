@@ -25,6 +25,7 @@ def owner_takeover(owner_context):
     control = {'error': AppServerProtocolError('connection failed'), 'stage': 'run',
                'close_error': False, 'backup_error': False, 'invalid': False}
     decision = dict(outcome='defer', decision='', rationale='缺少用户依据',
+                    importance='unknown', wrong_choice_cost='unknown',
                     impact='保留原问题', reversible=False, confidence='low', answers=[])
 
     class Runtime:
@@ -73,6 +74,7 @@ def owner_multi_provider(owner_context):
     calls = []
     failing = {'codex', 'claude_code'}
     decision = dict(outcome='defer', decision='', rationale='缺少用户依据',
+                    importance='unknown', wrong_choice_cost='unknown',
                     impact='保留原问题', reversible=False, confidence='low', answers=[])
 
     class Runtime:
