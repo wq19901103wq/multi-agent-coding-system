@@ -7983,19 +7983,10 @@ def test_delegation_guard_denies_without_any_turn_anywhere(root_context):
         engine._delegation_catalog(project.id, ToolContext("thread", "turn", "c", "list_agents"), scope)
 
 
-def test_delegation_guard_denies_when_no_handle_after_reset(root_context):
-    """A duplicated reset left the durable row bound but the handle is gone."""
-    session, engine, project, scope = _guard_fixture(root_context)
-    engine.store.set_native_thread(project.id, "thread")
-    engine.store.set_turn(project.id, "turn", status="running")
-    with pytest.raises(ValueError, match="delegation is not active"):
-        engine._delegation_catalog(project.id, ToolContext("thread", "turn", "c", "list_agents"), scope)
-
-
 def test_delegation_guard_accepts_durable_pair_without_live_handle(root_context):
     session, engine, project, scope = _guard_fixture(root_context)
     engine.store.set_native_thread(project.id, "thread")
-    engine.store.set_turn(project.id, "turn", status="running")
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
     assert engine._delegation_catalog(project.id, ToolContext("thread", "turn", "c", "list_agents"), scope) == {}
 
 
@@ -8006,7 +7997,7 @@ def test_delegation_guard_covers_durable_and_live_pairs_across_turn_advance(root
 
     session, engine, project, scope = _guard_fixture(root_context)
     engine.store.set_native_thread(project.id, "thread")
-    engine.store.set_turn(project.id, "old-turn", status="running")
+    engine.store.set_turn(project.id, turn_id="old-turn", status="running")
     handle = _live_handle(engine, thread_id="thread", turn_id="new-turn")
     with root_agent_module._ROOT_THREADS_GUARD:
         root_agent_module._ROOT_THREADS[project.id] = handle
