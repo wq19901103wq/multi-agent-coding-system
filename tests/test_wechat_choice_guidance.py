@@ -1,14 +1,16 @@
 """Offline routing and guidance checks; no provider requests."""
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlmodel import select
 
-from tests.test_wechat_notifications import service  # noqa: F401
+from tests.test_wechat_notifications import fake_api, owner_choice, service, user_waiting  # noqa: F401
 from mac_system.core import wechat_choices as choices
 from mac_system.core.wechat_notifications import _account, retry_wechat_reminder
-from mac_system.models import NotificationOutbox
+from mac_system.models import NotificationOutbox, ProjectUser
 
 
 def setup_choices(service, monkeypatch):
@@ -62,6 +64,74 @@ async def test_quote_picks_older_project_and_never_falls_back_to_newer(service, 
     await choices.route_reply(service, account, dispatch, "conflict", created, "#222222 1", "101")
     dispatch.assert_awaited_once()
     assert "引用" in choices.guidance_text(service, account, hints(service)[0].payload["guidance"], now=now)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["answered", "decision", "withdrawn", "changed_owner"])
+async def test_quote_of_closed_card_only_reports_that_card(service, monkeypatch, kind):
+    account = _account(service)
+    service.settings.wechat_choice_binding = choices.binding_for(account, service.get_human_id("ou-owner"))
+    service.session.add(ProjectUser(project_id="p", open_id="ou-owner", role="owner"))
+    form = user_waiting(service)
+    form.stage = "async_user_input"
+    form.status = "pending" if kind == "withdrawn" else "answered"
+    form.answered_at = datetime.utcnow() - timedelta(minutes=9)
+    decision = owner_choice(service, status="resolved_by_user" if kind == "decision" else "requires_user")
+    target = {"decision_id": decision.id} if kind == "decision" else {"interaction_id": form.id}
+    original = service.enqueue_notification(
+        channel="wechat", dedupe_key="original-closed", project_id="p", recipient_id=account["userId"],
+        recipient_type="ilink_user_id", intent_type="reminder", payload={**target, "choice": "1" * 64},
+    )
+    original.provider_message_id = "18446744073709551615"
+    original.status = "sent"
+    original.updated_at = datetime.utcnow() - timedelta(minutes=10)
+    service.session.commit()
+    dispatch = AsyncMock()
+    created = int(datetime.now(timezone.utc).timestamp() * 1000)
+    for _ in range(2):
+        await choices.route_reply(service, account, dispatch, "same", created, "2", original.provider_message_id)
+    dispatch.assert_not_awaited()
+    hint, = hints(service)
+    assert hint.payload["guidance"]["target"] == original.id
+    assert original.provider_message_id not in str(hint.payload)
+    assert "private" not in str(hint.payload)
+    if kind == "changed_owner":
+        service.settings.wechat_choice_binding = choices.binding_for(account, "another-user")
+    sent = []
+
+    def respond(request):
+        sent.append(json.loads(request.content)["msg"]["item_list"][0]["text_item"]["text"])
+        return httpx.Response(200, json={"ret": 0})
+
+    fake_api(monkeypatch, respond)
+    await retry_wechat_reminder(service, hint)
+    if kind == "changed_owner":
+        assert not sent and hint.status == "terminal_failed"
+        return
+    assert hint.status == "sent" and len(sent) == 1
+    assert ("已失效" if kind == "withdrawn" else "已作答") in sent[0]
+    assert "请引用" not in sent[0] and "private" not in sent[0]
+    assert form.status == ("pending" if kind == "withdrawn" else "answered")
+    assert not service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.intent_type == "choice_receipt")).all()
+
+
+@pytest.mark.asyncio
+async def test_quote_of_guidance_or_missing_reference_cannot_select_another_choice(service, monkeypatch):
+    account, now, rows, valid = setup_choices(service, monkeypatch)
+    created = int(now.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    valid.remove(rows[0].id)
+    rows[0].payload = {"guidance": {"notices": []}}
+    service.session.commit()
+    dispatch = AsyncMock()
+    for msg, ref in (("tip", "101"), ("unknown", "999"), ("missing", "")):
+        await choices.route_reply(service, account, dispatch, msg, created, "1", ref)
+    dispatch.assert_not_awaited()
+    reasons = {row.payload["guidance"]["quote_error"]: choices.guidance_text(
+        service, account, row.payload["guidance"], now=now) for row in hints(service)}
+    assert "不是选择题" in reasons["not_choice"]
+    assert "无法确认" in reasons["missing_id"] and "无法确认" in reasons["unknown_id"]
+    assert all("#222222" not in s for s in reasons.values())
 
 
 @pytest.mark.asyncio

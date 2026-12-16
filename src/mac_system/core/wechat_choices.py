@@ -142,6 +142,11 @@ def _recent(service, account, now):
     ).order_by(NotificationOutbox.updated_at.desc())).all()
 
 
+def _quoted_notice(notices, quoted_id):
+    matches = [n for n in notices if quoted_id and n.provider_message_id == quoted_id]
+    return matches[0] if len(matches) == 1 else None
+
+
 def match_reply(service, account, created_ms: int, text: str, *, now: datetime,
                 quoted_id: str | None = None):
     parsed = re.fullmatch(r"(?:#?([0-9a-fA-F]{6})\s+)?([1-9])", text.strip())
@@ -155,9 +160,10 @@ def match_reply(service, account, created_ms: int, text: str, *, now: datetime,
     if quoted_id is not None:
         # Bind before filtering pending choices. A stale or ambiguous quote must
         # not be reinterpreted as a reply to whichever question is still open.
-        notices = [n for n in notices if quoted_id and n.provider_message_id == quoted_id]
-        if len(notices) != 1:
+        target = _quoted_notice(notices, quoted_id)
+        if target is None:
             return None
+        notices = [target]
     matches = []
     latest = None
     for notice in notices:
@@ -265,6 +271,43 @@ def receipt_text(service, account, notice):
     return text if len(text.encode()) <= 1800 and redact_text(text) == text else None
 
 
+def _quoted_guidance(service, account, target, binding):
+    """Explain the referenced form only, even when it is no longer actionable."""
+    owner = _bound_owner(service, account, target)
+    if not owner or binding != _receipt_binding(service, owner[0]):
+        return None
+    sent = target.updated_at.replace(tzinfo=timezone.utc).astimezone()
+    subject = f"你引用的 {sent:%H:%M} 这道题"
+    interaction_id = target.payload.get("interaction_id")
+    decision_id = target.payload.get("decision_id")
+    if interaction_id:
+        form = service.get_question_interaction(interaction_id)
+        if not form or form.project_id != target.project_id:
+            return None
+        answered = form.status == "answered"
+        answered_at = form.answered_at
+        if form.status == "resolving":
+            return f"{subject}正在处理，未重复提交。"
+        if not answered and form.selected_options:
+            return f"{subject}已在飞书暂存选项。请在飞书确认提交，本次微信回复未提交。"
+    elif decision_id:
+        decision = service.get_project_decision(decision_id)
+        if not decision or decision.project_id != target.project_id:
+            return None
+        answered = decision.status == "resolved_by_user"
+        answered_at = decision.overridden_at
+    else:
+        return None
+    if answered:
+        stamp = answered_at.replace(tzinfo=timezone.utc).astimezone() if answered_at else None
+        when = f"（{stamp:%H:%M}）" if stamp else ""
+        return f"{subject}已作答{when}，原选择不变，无需再次提交。"
+    choice = choice_for(service, account, target)
+    if not choice or choice.digest != target.payload["choice"]:
+        return f"{subject}已失效或内容有变，本次回复未提交。请查看飞书中的最新状态。"
+    return f"{subject}未提交。请引用原题，只回复 1 到 {len(choice.keys)} 之间的选项数字。"
+
+
 def guidance_text(service, account, payload, *, now):
     """Rebuild references without copying prompts, options or answers."""
     if not service.settings.wechat_choice_binding or payload.get("account") != binding_for(account, ""):
@@ -272,13 +315,23 @@ def guidance_text(service, account, payload, *, now):
     incoming = datetime.utcfromtimestamp(payload["created_ms"] / 1000)
     if not now - timedelta(hours=24) <= incoming <= now + timedelta(seconds=30):
         return None
+    notices = _recent(service, account, now)
+    if payload.get("target"):
+        target = next((n for n in notices if n.id == payload["target"]), None)
+        if not target or not target.payload.get("choice") or target.updated_at >= incoming:
+            return None
+        return _quoted_guidance(service, account, target, payload.get("binding"))
     lines = []
-    for notice in _recent(service, account, now):
+    for notice in notices:
         if notice.id not in payload["notices"] or notice.updated_at >= incoming:
             continue
         choice = choice_for(service, account, notice)
         if not choice or choice.digest != notice.payload.get("choice"):
             continue
+        if payload.get("quote_error") == "not_choice":
+            return "你引用的消息不是选择题，本次未提交。请引用带有选项的原题，再回复数字。"
+        if payload.get("quote_error"):
+            return "收到数字，但无法确认引用的是哪道题，本次未提交。请在飞书原卡确认。"
         code = choice.digest[:6].upper()
         replies = " / ".join(f"#{code} {n}" for n in range(1, len(choice.keys) + 1))
         sent = notice.updated_at.replace(tzinfo=timezone.utc).astimezone()
@@ -289,19 +342,32 @@ def guidance_text(service, account, payload, *, now):
         lines.append(line)
     if not lines:
         return None
-    return ("这次选择未提交。请长按要回答的原题，点「引用」后只回复选项数字。\n"
+    return ("这次选择未提交。未找到可匹配的引用或题号，请引用原题并只回复选项数字。\n"
             "如果无法引用，也可按原题发送时间复制对应的回复。\n" + "\n".join(lines))
 
 
-def queue_reply_guidance(service, account, created_ms, *, now):
+def queue_reply_guidance(service, account, created_ms, *, now, quoted_id=None):
+    recent = _recent(service, account, now)
     payload = {
         "account": binding_for(account, ""), "created_ms": created_ms,
-        "notices": [n.id for n in _recent(service, account, now) if n.payload.get("choice")],
+        "notices": [n.id for n in recent if n.payload.get("choice")],
     }
+    if quoted_id is not None:
+        target = _quoted_notice(recent, quoted_id)
+        if target and target.payload.get("choice"):
+            project = service.get_project(target.project_id)
+            if not project:
+                return
+            payload["target"] = target.id
+            payload["binding"] = _receipt_binding(service, project)
+            payload["notices"] = [target.id]
+        else:
+            payload["quote_error"] = "not_choice" if target else ("unknown_id" if quoted_id else "missing_id")
     if not guidance_text(service, account, payload, now=now):
         return
     bucket = int(now.replace(tzinfo=timezone.utc).timestamp()) // 60
-    hint_key = hashlib.sha256(json.dumps(payload["notices"]).encode()).hexdigest()
+    scope = [payload.get("target"), payload.get("quote_error"), payload["notices"]]
+    hint_key = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
     service.enqueue_notification(
         channel="wechat", dedupe_key=f"wechat:guidance:{payload['account']}:{hint_key}:{bucket}",
         recipient_id=account["userId"], recipient_type="ilink_user_id", intent_type="reminder",
@@ -331,7 +397,7 @@ async def route_reply(service, account, dispatch, message_id, created_ms, text, 
         event_id=key, event_type="wechat_choice",
     ).on_conflict_do_nothing())
     if claimed.rowcount and not found:
-        queue_reply_guidance(service, account, created_ms, now=now)
+        queue_reply_guidance(service, account, created_ms, now=now, quoted_id=quoted_id)
     service.session.commit()
 
 

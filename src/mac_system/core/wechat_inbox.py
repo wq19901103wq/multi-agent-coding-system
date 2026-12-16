@@ -99,9 +99,16 @@ def _quoted_id(ref) -> str:
     if not isinstance(ref, dict):
         return ""
     original = ref.get("message_item")
-    ids = [_message_id(obj[key]) for obj, key in ((ref, "svr_id"), (original, "msg_id"))
-           if isinstance(obj, dict) and key in obj]
-    return ids[0] if len(set(ids)) == 1 else ""
+    ids = set()
+    for obj, key in ((ref, "svr_id"), (original, "msg_id")):
+        value = obj.get(key) if isinstance(obj, dict) else None
+        if isinstance(value, str):
+            value = value.strip()
+        # An unused optional field may be empty alongside a valid ID.
+        # A malformed non-empty ID or two different IDs remain ambiguous.
+        if value is not None and value != "":
+            ids.add(_message_id(value))
+    return ids.pop() if len(ids) == 1 else ""
 
 
 def _text(message, account):
