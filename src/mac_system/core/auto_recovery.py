@@ -1,27 +1,24 @@
 """Disconnected-project auto recovery.
 
-A project can silently stop making progress: the native thread is stuck
-(``already has an active writer``), a round failed and no one picked it up,
-or a queued human request never reached ``begin_turn``.  None of the
-disabled demand layers drives it, so this drain scans for such projects and
-schedules one ``system_recovery`` Root turn per cooldown window.
+The scanner handles unsubmitted requests and abandoned startup. A terminal
+failure is never permission to submit another turn. Interrupted service
+restarts have their own continuation on the original thread.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from sqlalchemy import func, update
 from sqlmodel import Session, select
 
 from mac_system.core.project_service import ProjectService
-from mac_system.models import Project, ProjectHistoryRound, RootAgentSession
+from mac_system.models import Project, RootAgentSession
 
 _DEFAULT_INTERVAL_SECONDS = 60
 _DEFAULT_COOLDOWN_SECONDS = 1_800
 _DEFAULT_MAX_PER_SCAN = 3
-_DEFAULT_FAILED_ROUND_WINDOW_HOURS = 6
 # A session left "running" by begin_turn without a native turn id is stuck:
 # nothing can steer it and the scan below previously never picked it up.
 _DEFAULT_STALE_RUNNING_GRACE_SECONDS = 900
@@ -41,9 +38,6 @@ def auto_recovery_config(agent_config: dict) -> dict:
             block.get("cooldown_seconds", _DEFAULT_COOLDOWN_SECONDS)
         ),
         "max_per_scan": int(block.get("max_per_scan", _DEFAULT_MAX_PER_SCAN)),
-        "failed_round_window_hours": int(
-            block.get("failed_round_window_hours", _DEFAULT_FAILED_ROUND_WINDOW_HOURS)
-        ),
         "stale_running_grace_seconds": int(
             block.get(
                 "stale_running_grace_seconds",
@@ -66,7 +60,6 @@ def _parse_iso(value: str | None) -> datetime | None:
 
 
 def _recovery_candidate(
-    session: Session,
     project: Project,
     row: RootAgentSession,
     config: dict,
@@ -107,31 +100,7 @@ def _recovery_candidate(
         elapsed = (datetime.utcnow() - last_attempt).total_seconds()
         if elapsed < int(config["cooldown_seconds"]):
             return False
-    if context.get(QUEUED_REQUEST_KEY):
-        return True
-    # A real begin_turn consumes the queued stamp and clears last_error, so a
-    # stuck running row carries none of the older signals: its staleness is
-    # the only remaining evidence that the turn never bound.
-    if stale_running:
-        return True
-    window = datetime.utcnow() - timedelta(
-        hours=int(config["failed_round_window_hours"])
-    )
-    # A new request can be recovered, but a pre-cancellation failure must
-    # never be the reason to replay it.
-    cancelled_at = _parse_iso(context.get("auto_recovery_cancelled_at"))
-    if cancelled_at is not None:
-        window = max(window, cancelled_at)
-    # Do not revive an old failure after a later success, stop or delivery.
-    latest = session.exec(
-        select(ProjectHistoryRound.report_status, ProjectHistoryRound.started_at)
-        .where(ProjectHistoryRound.project_id == project.id)
-        .order_by(ProjectHistoryRound.sequence.desc())
-        .limit(1)
-    ).first()
-    if latest is None:
-        return bool(str(row.last_error or "").strip() and str(row.last_user_request or "").strip())
-    return latest.report_status in {"failed", "missing_report"} and latest.started_at >= window
+    return bool(context.get(QUEUED_REQUEST_KEY) or stale_running)
 
 
 def list_disconnected_candidates(
@@ -147,7 +116,7 @@ def list_disconnected_candidates(
         ).first()
         if row is None:
             continue
-        if not _recovery_candidate(session, project, row, config):
+        if not _recovery_candidate(project, row, config):
             continue
         candidates.append((project, row))
         if len(candidates) >= int(config["max_per_scan"]):

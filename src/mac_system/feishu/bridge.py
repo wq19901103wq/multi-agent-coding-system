@@ -411,6 +411,8 @@ class FeishuBridge:
         receive_id: str,
         card: dict[str, Any],
         receive_id_type: str = "open_id",
+        *,
+        delivery_uuid: str | None = None,
     ) -> str:
         """Send an interactive card. Returns message_id."""
         data = await self._request(
@@ -421,6 +423,7 @@ class FeishuBridge:
                 "receive_id": receive_id,
                 "msg_type": "interactive",
                 "content": json.dumps(card, ensure_ascii=False),
+                **({"uuid": delivery_uuid} if delivery_uuid else {}),
             },
         )
         return data["data"]["message_id"]

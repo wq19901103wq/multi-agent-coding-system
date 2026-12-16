@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
-from datetime import datetime
+from datetime import datetime, timedelta
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from sqlalchemy import func
@@ -13,6 +14,7 @@ from sqlmodel import select, update
 from mac_system.core.project_service import ProjectService
 from mac_system.core.project_files import rewrite_card_project_file_links
 from mac_system.core.wechat_notifications import notify_original_card, queue_wechat_reminder
+from mac_system.feishu.bridge import FeishuBridge
 from mac_system.models import CardProjection, NotificationOutbox, ProjectOwnerReview
 
 
@@ -155,7 +157,12 @@ async def deliver_card(
             record_delivery(notification.provider_message_id)
         return notification.provider_message_id
 
-    claimed = service.claim_notification(notification.id)
+    # Feishu deduplicates message UUIDs for one hour. Bind a stable UUID to
+    # the outbox row before the first POST, including across a process restart.
+    post_options = {}
+    if isinstance(bridge, FeishuBridge):
+        post_options["delivery_uuid"] = str(uuid5(NAMESPACE_URL, notification.id))
+    claimed = service.claim_notification(notification.id, **post_options)
     if claimed is None:
         # Another handler owns an in-flight claim. Do not issue a second POST.
         return notification.provider_message_id
@@ -168,7 +175,7 @@ async def deliver_card(
                     message_id = update_message_id
                 else:
                     message_id = await bridge._send_interactive(
-                        recipient_id, card, receive_id_type=recipient_type
+                        recipient_id, card, receive_id_type=recipient_type, **post_options
                     )
                 break
             except httpx.HTTPStatusError as exc:
@@ -177,7 +184,7 @@ async def deliver_card(
                     # switch cannot be PATCHed in place. Publish the latest state
                     # at the newest timeline position instead of freezing the card.
                     message_id = await bridge._send_interactive(
-                        recipient_id, card, receive_id_type=recipient_type
+                        recipient_id, card, receive_id_type=recipient_type, **post_options
                     )
                     break
                 # Feishu occasionally returns a transient 400/429 while a
@@ -253,6 +260,11 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
     """Replay one persisted outbox intent through the normal idempotent boundary."""
     payload = dict(notification.payload or {})
     if notification.status in ("failed", "pending"):
+        if (payload.get("delivery_uuid") and not payload.get("update_message_id")
+                and notification.created_at < datetime.utcnow() - timedelta(minutes=55)):
+            service.finish_notification(notification.id, error="Feishu deduplication window elapsed",
+                                        retryable=False)
+            return None
         subject_id = payload.get("subject_id")
         if (notification.project_id and payload.get("projection_key")
                 and (payload.get("subject_type"), payload.get("lifecycle_status")) in {

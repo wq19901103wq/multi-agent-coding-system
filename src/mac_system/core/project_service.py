@@ -3723,7 +3723,12 @@ class ProjectService:
             self.session.commit()
         return row
 
-    def claim_notification(self, notification_id: str) -> NotificationOutbox | None:
+    def claim_notification(
+        self, notification_id: str, *, delivery_uuid: str | None = None
+    ) -> NotificationOutbox | None:
+        extra = {}
+        if delivery_uuid:
+            extra["payload"] = func.json_set(NotificationOutbox.payload, "$.delivery_uuid", delivery_uuid)
         result = self.session.exec(
             update(NotificationOutbox)
             .where(
@@ -3735,6 +3740,7 @@ class ProjectService:
                 attempt_count=NotificationOutbox.attempt_count + 1,
                 last_error=None,
                 updated_at=_now(),
+                **extra,
             )
         )
         self.session.commit()
@@ -3822,13 +3828,8 @@ class ProjectService:
     ) -> dict[str, int]:
         """Close delivery claims orphaned by restart or an expired send.
 
-        A PATCH against a known Feishu message is safe to retry.  A POST that
-        may already have reached Feishu is deliberately not replayed because
-        the provider offers no idempotency key and doing so can create a
-        duplicate card.  Both outcomes leave an explicit durable status rather
-        than an immortal ``sending`` row.  With no age threshold this is the
-        startup recovery path; the live outbox uses the same semantics for a
-        claim whose sender never returned.
+        Retry a known PATCH or a Feishu POST with a persisted UUID. Older
+        unkeyed POSTs remain ambiguous and must never be sent a second time.
         """
 
         recovered = 0
@@ -3862,7 +3863,7 @@ class ProjectService:
                     payload["update_message_id"] = update_message_id
                     row.payload = payload
             row.updated_at = _now() - timedelta(seconds=10)
-            if update_message_id:
+            if update_message_id or (row.channel == "feishu" and payload.get("delivery_uuid")):
                 row.status = "failed"
                 row.last_error = (
                     f"{recovery_reason} during a retryable card update"

@@ -58,7 +58,11 @@ def build_codex(settings, agent_config, context: ProjectLeadRuntimeContext) -> P
     return CodexAppServerThread(
         codex_bin=settings.codex_bin,
         silence_timeout_seconds=settings.project_lead_silence_timeout_seconds,
-        continuation_max_attempts=settings.codex_continuation_max_attempts,
+        # With takeover enabled, one brief continuation is enough. Don't
+        # spend the whole standalone retry budget before the backup starts.
+        continuation_max_attempts=(min(1, settings.codex_continuation_max_attempts)
+                                   if settings.project_lead_failover_provider
+                                   else settings.codex_continuation_max_attempts),
         continuation_wait_budget_seconds=(
             settings.codex_continuation_wait_budget_seconds
         ),

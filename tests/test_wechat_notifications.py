@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
@@ -806,3 +807,32 @@ async def test_delayed_status_never_reopens_finished_card(service, subject, phas
     bridge = AsyncMock()
     await retry_notification(service, bridge, notice)
     assert notice.status == "cancelled" and not bridge.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [True, False])
+async def test_lost_send_ack_reuses_feishu_uuid(service, expired):
+    from mac_system.feishu.bridge import FeishuBridge
+    bridge = FeishuBridge("test", "test")
+    bridge._request = AsyncMock(side_effect=[asyncio.CancelledError(), {"data": {"message_id": "om-1"}}])
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await deliver_card(service, bridge, dedupe_key="one-send", project_id="p",
+                               recipient_id="oc-demo", recipient_type="chat_id", intent_type="report",
+                               card={"body": {}}, subject_type="root_turn")
+        row = service.session.exec(select(NotificationOutbox)).one()
+        assert row.status == "sending"
+        uuid = bridge._request.call_args.kwargs["json_data"]["uuid"]
+        assert row.payload["delivery_uuid"] == uuid
+        if expired:
+            row.created_at = datetime.utcnow() - timedelta(hours=2)
+            service.session.commit()
+        service.recover_inflight_notifications()
+        await retry_notification(service, bridge, row)
+        if expired:
+            assert row.status == "terminal_failed" and bridge._request.await_count == 1
+        else:
+            assert row.status == "sent" and bridge._request.await_count == 2
+            assert bridge._request.call_args.kwargs["json_data"]["uuid"] == uuid
+    finally:
+        await bridge.close()

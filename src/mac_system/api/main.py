@@ -602,11 +602,10 @@ async def _drain_disconnected_recovery(
 
     Polls every ``interval_seconds`` (default 60). A project qualifies when
     it is active and idle with no running turn, past the per-project
-    cooldown, and shows a disconnect signal: a queued human request that
-    never ran, a recent failed/missing_report round, or a last turn that
-    errored while a user request is still parked.  Scheduled turns use
-    ``request_origin="system_recovery"`` so recovery semantics apply and
-    the queued-request stamp is consumed by ``begin_turn``.
+    cooldown, and either has an unsubmitted request or never bound a native
+    turn. Terminal failures and completed turns stay closed. Scheduled turns
+    use ``request_origin="system_recovery"`` so the queued-request stamp is
+    consumed by ``begin_turn``.
     """
 
     while True:

@@ -10271,9 +10271,9 @@ async def test_queued_human_request_waits_for_delivered_report_review(root_conte
 def test_recovery_never_replays_failure_behind_newer_terminal_result(root_context):
     from mac_system.core.auto_recovery import auto_recovery_config, list_disconnected_candidates
     session, engine = root_context
-    for status in ("failed", "interrupted"):
+    for status in ("failed", "missing_report", "interrupted"):
         engine.store.begin_turn("proj-root", user_request="work")
         engine.store.finish_active_history_round("proj-root", status=status)
         engine.store.set_turn("proj-root", turn_id=None, status="idle", error="old")
         projects = list_disconnected_candidates(session, auto_recovery_config({}))
-        assert bool(projects) == (status == "failed")
+        assert not projects

@@ -1592,7 +1592,8 @@ class RootAgentEngine:
                 # request for recovery instead of deferring the switch forever.
                 if (idle and row.status == "running" and not row.active_turn_id
                         and not row.restart_recovery_pending and not project_has_live_work(project_id)):
-                    self.store.finish_active_history_round(project_id, status="missing_report", commit=False)
+                    project.context = {**(project.context or {}), "queued_user_request_ts": _now().isoformat()}
+                    self.store.finish_active_history_round(project_id, status="interrupted", commit=False)
                     self.store.set_turn(project_id, turn_id=None, status="idle")
                 pending = dict(row.next_turn_settings or {})
                 current = project.context or {}

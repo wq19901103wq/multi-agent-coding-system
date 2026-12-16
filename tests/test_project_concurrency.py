@@ -149,3 +149,15 @@ async def test_agent_switch_does_not_wait_for_an_abandoned_start(root_context, t
     assert row.provider == "codex" and not row.next_turn_settings
     assert row.status == "idle" and not row.active_turn_id
     assert row.last_user_request == "finish existing work"
+    assert project.context.get("queued_user_request_ts")
+
+
+@pytest.mark.parametrize("fallback,configured,expected", [("", 8, 8), ("kimi_code", 8, 1), ("kimi_code", 0, 0)])
+def test_codex_continuation_budget_accounts_for_takeover(tmp_path, fallback, configured, expected):
+    from mac_system.agents.codex_adapter import build_codex
+    from mac_system.agents.root_runtime import ProjectLeadRuntimeContext
+    from mac_system.config import Settings
+    settings = Settings(_env_file=None, PROJECT_LEAD_FAILOVER_PROVIDER=fallback,
+                        CODEX_CONTINUATION_MAX_ATTEMPTS=configured)
+    client = build_codex(settings, {}, ProjectLeadRuntimeContext(tmp_path, ()))
+    assert client.continuation_max_attempts == expected
