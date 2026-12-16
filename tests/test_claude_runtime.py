@@ -276,6 +276,26 @@ async def test_interrupt_and_closed_transport(runtime):
     assert client.disconnected
 
 
+@pytest.mark.parametrize("reason", ["aborted_tools", "aborted_streaming"])
+async def test_interrupt_without_idle_rejects_late_permissions(runtime, reason):
+    task, client = await start(runtime)
+    client.feed(AssistantMessage([ToolUseBlock("op", "Bash", {})], "model"))
+    runtime.server_request_handler = lambda request: pytest.fail("late approval card")
+
+    async def abort():
+        denied = await runtime._permission("Bash", {}, SimpleNamespace(tool_use_id="op"))
+        assert isinstance(denied, PermissionResultDeny) and denied.interrupt
+        client.result("", terminal_reason=reason)
+
+    client.interrupt = abort
+    assert await asyncio.wait_for(runtime.interrupt(runtime.active_turn_id), 1)
+    assert (await task).status == "interrupted"
+    next_task, client = await start(runtime)
+    client.result("next")
+    client.idle()
+    assert (await next_task).final_message == "next"
+
+
 async def test_native_questions_permissions_and_live_tool_bindings(runtime):
     observed = []
     decision = 'accept'

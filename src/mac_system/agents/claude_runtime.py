@@ -32,6 +32,7 @@ from mac_system.agents.root_runtime import (
 logger = logging.getLogger(__name__)
 
 _IDLE_GRACE_SECONDS = 2
+_ABORTED = {"aborted_streaming", "aborted_tools"}
 
 
 def claude_runtime_env(settings) -> dict[str, str]:
@@ -341,7 +342,10 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                         # Recheck after the wait because steer may have queued
                         # a new input while the grace period was running.
                         idle_grace_elapsed = message is None and can_finish_without_idle()
-                        if (result is None or not (native_idle or idle_grace_elapsed)
+                        # The SDK's cancellation result is terminal even when
+                        # the interrupted tool never emits a separate idle.
+                        aborted = result is not None and result.terminal_reason in _ABORTED
+                        if (result is None or not (native_idle or idle_grace_elapsed or aborted)
                                 or (self._pending_inputs and not self._interrupted)):
                             continue
                         if idle_grace_elapsed:
@@ -350,8 +354,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                                 "(session=%s turn=%s last_session_state=%s)",
                                 self.thread_id, turn_id, last_state,
                             )
-                        interrupted = self._interrupted or result.terminal_reason in {
-                            "aborted_streaming", "aborted_tools"}
+                        interrupted = self._interrupted or aborted
                         final = result_text
                         status = ("interrupted" if interrupted else "completed"
                                   if not result.is_error and result.subtype == "success" and final
@@ -387,6 +390,8 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                     self._terminal.set()
 
     async def _permission(self, name, arguments, context):
+        if self._interrupted or self._closed:
+            return PermissionResultDeny(message="Turn stopped", interrupt=True)
         if name in {f"mcp__mac__{key}" for key in self.tools}:
             return PermissionResultAllow()
         if self.server_request_handler is None or self.active_turn_id is None:

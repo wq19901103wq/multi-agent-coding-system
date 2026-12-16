@@ -200,6 +200,24 @@ async def test_reset_signals_group_once_per_stage_and_checks_survivors(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("live", [False, True])
+async def test_group_signal_denied_after_exit_requires_no_live_writers(monkeypatch, live):
+    process = Mock(pid=12001, returncode=0, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(psutil, "Process", Mock(return_value=Mock(children=Mock(return_value=[]))))
+    member = Mock(pid=12002, status=Mock(return_value=psutil.STATUS_RUNNING if live else psutil.STATUS_ZOMBIE))
+    monkeypatch.setattr(psutil, "process_iter", Mock(return_value=[member]))
+    monkeypatch.setattr(process_lifecycle.os, "getpgid", Mock(return_value=process.pid))
+    monkeypatch.setattr(process_lifecycle.os, "killpg", Mock(side_effect=[None, PermissionError()]))
+    monkeypatch.setattr(process_lifecycle.asyncio, "sleep", AsyncMock())
+    if live:
+        with pytest.raises(RuntimeError, match="live writers"):
+            await process_lifecycle.stop_process_tree(process, isolated_group=True)
+    else:
+        await process_lifecycle.stop_process_tree(process, isolated_group=True)
+    member.status.assert_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["codex", "kimi"])
 async def test_reset_kills_real_wedged_provider_group_only(root_context, provider):
     session, engine = root_context
