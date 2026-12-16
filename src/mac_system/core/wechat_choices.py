@@ -119,7 +119,7 @@ def choice_for(service, account, notice) -> Choice | None:
     for n, (label, option) in enumerate(zip(labels, options), 1):
         detail = option.get("description")
         lines.append(f"{n}. {label}" + (f"（{detail}）" if detail else ""))
-    lines.append(f"只有本题待答时可直接回数字。多题请带题号，如 #{code} 1。")
+    lines.append("长按这条消息，点「引用」后回复选项数字。只有这一题时，也可以直接回数字。")
     text = "\n".join(lines)
     if len(text.encode()) > 1800 or redact_text(text) != text:
         return None
@@ -134,7 +134,8 @@ def _recent(service, account, now):
     ).order_by(NotificationOutbox.updated_at.desc())).all()
 
 
-def match_reply(service, account, created_ms: int, text: str, *, now: datetime):
+def match_reply(service, account, created_ms: int, text: str, *, now: datetime,
+                quoted_id: str | None = None):
     parsed = re.fullmatch(r"(?:#?([0-9a-fA-F]{6})\s+)?([1-9])", text.strip())
     if not parsed:
         return None
@@ -142,9 +143,16 @@ def match_reply(service, account, created_ms: int, text: str, *, now: datetime):
     incoming = datetime.utcfromtimestamp(created_ms / 1000)
     if incoming > now + timedelta(seconds=30) or incoming < now - timedelta(hours=24):
         return None
+    notices = _recent(service, account, now)
+    if quoted_id is not None:
+        # Bind before filtering pending choices. A stale or ambiguous quote must
+        # not be reinterpreted as a reply to whichever question is still open.
+        notices = [n for n in notices if quoted_id and n.provider_message_id == quoted_id]
+        if len(notices) != 1:
+            return None
     matches = []
     latest = None
-    for notice in _recent(service, account, now):
+    for notice in notices:
         digest = notice.payload.get("choice")
         if not digest:
             continue
@@ -168,7 +176,8 @@ async def submit_reply(ctx, project_id: str, data: dict) -> None:
 
     service = ctx.service
     account = _account(service)
-    found = match_reply(service, account, data["created_ms"], data["number"], now=datetime.utcnow())
+    found = match_reply(service, account, data["created_ms"], data["number"],
+                        now=datetime.utcnow(), quoted_id=data.get("quoted_id"))
     if not found:
         return
     notice, choice, index = found
@@ -211,7 +220,8 @@ def guidance_text(service, account, payload, *, now):
         lines.append(line)
     if not lines:
         return None
-    return "这次选择未提交。请对照原题的发送时间和题号，复制下方对应的「#题号 数字」回复。\n" + "\n".join(lines)
+    return ("这次选择未提交。请长按要回答的原题，点「引用」后只回复选项数字。\n"
+            "如果无法引用，也可按原题发送时间复制对应的回复。\n" + "\n".join(lines))
 
 
 def queue_reply_guidance(service, account, created_ms, *, now):
@@ -230,7 +240,7 @@ def queue_reply_guidance(service, account, created_ms, *, now):
     )
 
 
-async def route_reply(service, account, dispatch, message_id, created_ms, text):
+async def route_reply(service, account, dispatch, message_id, created_ms, text, quoted_id=None):
     # Ordinary conversation never becomes a command and is never persisted.
     if not re.fullmatch(r"(?:#?[0-9a-fA-F]{6}\s+)?[0-9]{1,3}", text.strip()):
         return
@@ -240,11 +250,11 @@ async def route_reply(service, account, dispatch, message_id, created_ms, text):
     if service.session.get(ProcessedEvent, key):
         return
     now = datetime.utcnow()
-    found = match_reply(service, account, created_ms, text, now=now)
+    found = match_reply(service, account, created_ms, text, now=now, quoted_id=quoted_id)
     if found:
         notice, choice, _ = found
         data = {"notice_id": notice.id, "created_ms": created_ms, "number": text.strip(),
-                "digest": choice.digest}
+                "digest": choice.digest, "quoted_id": quoted_id}
         await dispatch(notice.bot_account_id, notice.project_id, data)
     # The inbox cursor may replay a failed dispatch. Only acknowledge after
     # dispatch, or atomically with guidance so ambiguity cannot later vanish.
@@ -307,9 +317,9 @@ async def _monitor_choices(settings, ws_clients):
                 service = ProjectService(session)
                 account = _account(service)
 
-                async def reply(message_id, created_ms, text):
+                async def reply(message_id, created_ms, text, quoted_id=None):
                     if binding_for(_account(service), "") == binding_for(account, ""):
-                        await route_reply(service, account, dispatch, message_id, created_ms, text)
+                        await route_reply(service, account, dispatch, message_id, created_ms, text, quoted_id)
 
                 await receive_choices(service, reply)
                 queue_window_warning(service, account, now_ms=int(time() * 1000))

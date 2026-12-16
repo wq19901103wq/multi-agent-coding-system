@@ -371,7 +371,7 @@ async def test_owner_choice_superseded_before_delivery_is_not_sent(service, monk
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", [
     "async", "conversation", "advice", "record_only", "embedded", "retry", "question_retry",
-    "changed", "ambiguous", "unbound", "approval", "feishu_first", "replaced",
+    "changed", "ambiguous", "quoted", "unbound", "approval", "feishu_first", "replaced",
 ])
 async def test_bound_wechat_number_uses_original_action_once(service, monkeypatch, kind):
     from unittest.mock import Mock
@@ -405,7 +405,16 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
     requests = []
 
     def respond(request):
+        if request.url.path.endswith("/getupdates"):
+            return httpx.Response(200, json={"msgs": [{
+                "from_user_id": account["userId"], "to_user_id": account["botId"],
+                "message_type": 1, "message_id": 3, "create_time_ms": now,
+                "item_list": [{"type": 1, "text_item": {"text": "2"},
+                               "ref_msg": {"svr_id": "18446744073709551614"}}],
+            }]})
         requests.append(json.loads(request.content)["msg"]["item_list"][0]["text_item"]["text"])
+        if kind == "quoted":
+            return httpx.Response(200, json={"message_id": 2**64 - 1 - len(requests)})
         return httpx.Response(200, json={"ret": 0})
 
     fake_api(monkeypatch, respond)
@@ -420,7 +429,7 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
             return
         assert "1. 保留" in requests[0] and "2. 继续" in requests[0]
 
-    if owner or kind == "ambiguous":
+    if owner or kind in {"ambiguous", "quoted"}:
         decision = owner_choice(service)
         decision.options = opts
         decision.card_message_id = "om-decision"
@@ -464,10 +473,18 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
 
     send = AsyncMock(side_effect=dispatch)
     now = int(datetime.now(timezone.utc).timestamp() * 1000) + 100
-    await route_reply(service, account, send, "1", now - 5000, "2")
-    await route_reply(service, account, send, "2", now, "9")
-    send.assert_not_awaited()
-    await route_reply(service, account, send, "3", now, "2")
+    if kind == "quoted":
+        from functools import partial
+        from mac_system.core.wechat_inbox import receive_choices
+
+        assert "引用" in requests[0]
+        await receive_choices(service, partial(route_reply, service, account, send))
+        assert decision.status == "requires_user"
+    else:
+        await route_reply(service, account, send, "1", now - 5000, "2")
+        await route_reply(service, account, send, "2", now, "9")
+        send.assert_not_awaited()
+        await route_reply(service, account, send, "3", now, "2")
     if kind in {"feishu_first", "replaced"}:
         send.assert_awaited_once()
         bridge.update_card.assert_not_awaited()

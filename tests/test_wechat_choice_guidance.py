@@ -23,6 +23,7 @@ def setup_choices(service, monkeypatch):
             intent_type="reminder", payload={"choice": str(n) * 64},
         )
         row.status = "sent"
+        row.provider_message_id = str(100 + n)
         row.updated_at = now - timedelta(minutes=3-n)
         service.session.add(row)
         rows.append(row)
@@ -41,6 +42,26 @@ def setup_choices(service, monkeypatch):
 def hints(service):
     return service.session.exec(select(NotificationOutbox).where(
         NotificationOutbox.dedupe_key.startswith("wechat:guidance:"))).all()
+
+
+@pytest.mark.asyncio
+async def test_quote_picks_older_project_and_never_falls_back_to_newer(service, monkeypatch):
+    account, now, rows, valid = setup_choices(service, monkeypatch)
+    created = int(now.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    dispatch = AsyncMock()
+    await choices.route_reply(service, account, dispatch, "first", created, "2", "101")
+    await choices.route_reply(service, account, dispatch, "first", created, "2", "101")
+    dispatch.assert_awaited_once()
+    _, project, data = dispatch.await_args.args
+    assert project == "p" and data["notice_id"] == rows[0].id and data["quoted_id"] == "101"
+    assert not hints(service)
+    valid.remove(rows[0].id)
+    assert choices.match_reply(service, account, created, "2", now=now)[0].id == rows[1].id
+    for i, ref in enumerate(("101", "999", "")):
+        await choices.route_reply(service, account, dispatch, str(i), created, "2", ref)
+    await choices.route_reply(service, account, dispatch, "conflict", created, "#222222 1", "101")
+    dispatch.assert_awaited_once()
+    assert "引用" in choices.guidance_text(service, account, hints(service)[0].payload["guidance"], now=now)
 
 
 @pytest.mark.asyncio

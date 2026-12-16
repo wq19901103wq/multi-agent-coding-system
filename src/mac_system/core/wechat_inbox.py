@@ -82,6 +82,28 @@ def last_contact_ms(service, account: dict) -> int:
     return int(_read(_path(service, account)).get("context_time") or 0)
 
 
+def _message_id(value) -> str:
+    """Keep iLink's uint64 IDs lossless. An empty ID cannot identify a message."""
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str) and len(value) <= 20 and value.isascii() and value.isdecimal():
+        number = int(value)
+    else:
+        return ""
+    return str(number) if 0 < number < 2**64 else ""
+
+
+def _quoted_id(ref) -> str:
+    # New clients send only svr_id. Older clients can include the original
+    # message item. Never infer the target from a preview or quoted prose.
+    if not isinstance(ref, dict):
+        return ""
+    original = ref.get("message_item")
+    ids = [_message_id(obj[key]) for obj, key in ((ref, "svr_id"), (original, "msg_id"))
+           if isinstance(obj, dict) and key in obj]
+    return ids[0] if len(set(ids)) == 1 else ""
+
+
 def _text(message, account):
     if not isinstance(message, dict):
         return None
@@ -93,18 +115,9 @@ def _text(message, account):
             or message.get("to_user_id") != account["botId"]
             or message.get("delete_time_ms") not in (None, 0)):
         return None
-    identifier = message.get("message_id")
-    if type(identifier) is int:
-        number = identifier
-    elif isinstance(identifier, str) and identifier.isascii() and identifier.isdecimal():
-        # Bound conversion before parsing untrusted decimal strings.
-        if len(identifier) > 20:
-            return None
-        number = int(identifier)
-    else:
-        return None
+    identifier = _message_id(message.get("message_id"))
     created = message.get("create_time_ms")
-    if not 0 < number < 2**64 or type(created) is not int or created <= 0:
+    if not identifier or type(created) is not int or created <= 0:
         return None
     items = message.get("item_list")
     if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
@@ -117,7 +130,11 @@ def _text(message, account):
     content = item.get("text_item")
     if not isinstance(content, dict) or not isinstance(content.get("text"), str):
         return None
-    return str(identifier), created, content["text"]
+    reply = (identifier, created, content["text"])
+    # Preserve an unusable reference as "" so it can never become a bare digit.
+    if "ref_msg" in item:
+        return (*reply, _quoted_id(item["ref_msg"]))
+    return reply
 
 
 async def receive_choices(service: ProjectService, on_reply) -> None:

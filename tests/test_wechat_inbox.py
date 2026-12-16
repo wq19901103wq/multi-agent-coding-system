@@ -109,6 +109,20 @@ async def test_omitted_finish_and_decimal_id(setup, monkeypatch):
     callback.assert_awaited_once_with("123", 100, "hello")
 
 
+@pytest.mark.parametrize("ref,expected", [
+    ({"svr_id": 18446744073709551615, "partial_text": {}}, "18446744073709551615"),
+    ({"message_item": {"msg_id": "123", "text_item": {"text": "private"}}}, "123"),
+    ({"svr_id": "123", "message_item": {"msg_id": 123}}, "123"),
+    ({"svr_id": "123", "message_item": {"msg_id": "456"}}, ""),
+    ({"title": "MAC · project #ABCDEF"}, ""), ({"svr_id": True}, ""),
+    ({"svr_id": 2**64}, ""), (None, ""),
+])
+def test_quoted_number_keeps_only_the_reference_id(setup, ref, expected):
+    _, account = setup
+    row = message(message_id=7, item_list=[{"type": 1, "text_item": {"text": "2"}, "ref_msg": ref}])
+    assert inbox._text(row, account) == ("7", 100, "2", expected)
+
+
 @pytest.mark.asyncio
 async def test_callback_failure_replays_batch(setup, monkeypatch):
     service, account = setup
