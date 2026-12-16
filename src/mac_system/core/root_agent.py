@@ -25,6 +25,7 @@ from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
 
+from sqlalchemy import text
 from sqlalchemy import func, update
 from sqlmodel import Session, select
 import jsonschema
@@ -33,6 +34,8 @@ from mac_system.agents.root_runtime import (
     EventKind,
     AgentEvent,
     DynamicTool,
+    NativeApprovalHandler,
+    NativeApprovalReply,
     ProjectLeadRuntime,
     ProjectLeadRuntimeContext,
     ProjectLeadRuntimeError,
@@ -118,6 +121,7 @@ from mac_system.feishu.card import (
     build_question_batch_card,
 )
 from mac_system.models import (
+    CardProjection,
     ASYNC_USER_INPUT_STAGE,
     AgentSession,
     AgentTurnRecord,
@@ -155,10 +159,10 @@ class _RootHandle:
     provider: str
     engine: "RootAgentEngine | None" = None
     closing: bool = False
+    close_result: ConcurrentFuture[bool] | None = None
     shutdown_round_id: str | None = None
     stop_round_id: str | None = None
     multi_agent_mode: str | None = None
-    queue_stop: asyncio.Event | None = None
 
 
 @dataclass
@@ -199,7 +203,6 @@ class _TurnTiming:
     history_round_id: str | None = None
     dispatch_recovery: _DispatchRecovery | None = None
     provider: str | None = None
-    cloud_account: str | None = None
     receipts: NativeReceipts = field(default_factory=NativeReceipts)
 
     def mark_once(self, field_name: str) -> None:
@@ -260,6 +263,8 @@ class _TurnTiming:
 
 _ROOT_THREADS: dict[str, _RootHandle] = {}
 _ROOT_THREADS_GUARD = threading.Lock()
+_ROOT_STOPS: dict[str, ConcurrentFuture[tuple[bool, tuple[str, ...]]]] = {}
+_ROOT_HANDOFF_STARTS: dict[str, str] = {}
 # Serialize short command edits across Feishu loops, never wait for a whole turn.
 _SETTINGS_LOCKS = ProjectLockManager()
 _PENDING_USER_REQUESTS: dict[str, _PendingUserRequest] = {}
@@ -275,6 +280,9 @@ _PROJECT_RESETTING: set[str] = set()
 _PROJECT_NATIVE_RESET: set[str] = set()
 _PROJECT_RESET_TASKS: dict[str, asyncio.Task[Any]] = {}
 _RESET_WAIT_SECONDS = 30.0
+# Interruption and cleanup share a deadline shorter than shutdown's native
+# handoff wait, so provider close cannot get stuck behind an explicit stop.
+_STOP_PROVIDER_SECONDS = 15.0
 
 
 class ProjectResetError(ProjectLeadRuntimeError):
@@ -283,6 +291,14 @@ class ProjectResetError(ProjectLeadRuntimeError):
 
 class ProjectThreadChangedError(ProjectLeadRuntimeError):
     """An answer can only be delivered to the Codex thread that asked."""
+
+
+class BackgroundTerminalCleanupError(ProjectLeadRuntimeError):
+    """The turn stopped, but stopping its background terminals failed."""
+
+    def __init__(self, expired_card_ids: tuple[str, ...]) -> None:
+        super().__init__("Stopped the turn but could not confirm background terminal cleanup")
+        self.expired_card_ids = expired_card_ids
 
 
 @asynccontextmanager
@@ -812,21 +828,6 @@ def _compact_text(value: Any, *, limit: int = 4_000) -> str | None:
     return f"{value[:half]}\n... [output compacted] ...\n{value[-half:]}"
 
 
-_CAPACITY_GUIDANCE = (
-    "Honor the user's named assignee. Otherwise prefer a suitable agent with free capacity. "
-    "Busy accounts queue within the timeout. A busy account held by a parent cannot wait."
-)
-
-_WORKER_MODEL_FIELD = {
-    "type": "string", "minLength": 1,
-    "description": (
-        "Optional exact ID from this assignee's profile.models. Use profile.model by default. "
-        "Honor the user's choice. Choose the alternative only if the task benefits from it. "
-        "Same-assignee retries retain the prior model when omitted."
-    ),
-}
-
-
 def _provider_selection_guidance(
     profiles: dict[str, dict[str, Any]],
     metrics: dict[str, dict[str, float | int]],
@@ -910,7 +911,6 @@ class _DispatchScope:
     deadline: float | None = None
     verify_shell: bool = False
     read_files: bool = False
-    cloud_accounts: tuple[str, ...] = ()
 
 
 def _recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
@@ -1714,63 +1714,102 @@ class RootAgentEngine:
         )
         lock = await get_default_lock_manager().acquire(project_id)
         async with lock:
-            self.session.expire_all()
-            # The recovery scanner and the Feishu account run in different
-            # processes. A locally queued recovery may predate the reset.
-            context = self.service.require_project(project_id).context or {}
-            if context.get("runtime_reset_required"):
-                raise ProjectResetError("清理尚未确认，请先重新执行 /reset。")
-            if request_origin == "system_recovery" and (
-                context.get("auto_recovery_paused")
-                or (scheduled_at and scheduled_at.isoformat() <= context.get("auto_recovery_cancelled_at", ""))
-            ):
-                return
-            interrupted = None
-            if recovery_thread_id is not None:
-                recovery = self.store.get_restart_recovery(project_id)
-                if recovery is None or recovery[0] != recovery_thread_id:
-                    return
-            elif request_origin in {"human", "human_aligned"}:
-                # A human message can win the lock before the scheduled restart.
-                # Resume once on the original thread with that message included.
-                # The later startup job sees the consumed marker and exits.
-                interrupted = self.store.get_restart_recovery(project_id)
-                if interrupted:
-                    recovery_thread_id, previous_request, _, previous_parent = interrupted
-                    history = latest_project_human_context(
-                        self.service, project_id, parent_decision_id=previous_parent,
-                    )
-                    trigger = (
-                        build_restart_recovery_trigger(previous_request, history)
-                        + "\n\n用户最新消息（优先于上面的恢复请求）：\n" + trigger
-                    )
-            # A recovery continues the interrupted work. A fresh turn consumes
-            # saved settings before checking any reply bound to the old thread.
-            if recovery_thread_id is None and request_origin != "system_recovery":
-                async with await _SETTINGS_LOCKS.acquire(project_id):
+            while True:
+                with _ROOT_THREADS_GUARD:
+                    stop = _ROOT_STOPS.get(project_id)
+                if stop is not None:
+                    try:
+                        await asyncio.shield(asyncio.wrap_future(stop))
+                    except Exception:
+                        # The stop callers receive the error. Queued input can
+                        # proceed once the stop has released the turn boundary.
+                        pass
+                    continue
+                # Closing a cached runtime may await a stop. Never do that
+                # under _ROOT_THREADS_GUARD. Recheck before beginning work.
+                if recovery_thread_id is None and request_origin != "system_recovery":
+                    async with await _SETTINGS_LOCKS.acquire(project_id):
+                        self.session.expire_all()
+                        if project_id in _PROJECT_RESETTING or (project.context or {}).get("runtime_reset_required"):
+                            raise ProjectResetError("清理尚未确认，请先重新执行 /reset。")
+                        await self._apply_turn_settings(project, self.store.settings_view(project))
+                with _ROOT_THREADS_GUARD:
+                    if project_id in _ROOT_STOPS:
+                        continue
                     self.session.expire_all()
-                    await self._apply_turn_settings(project, self.store.settings_view(project))
-            if expected_thread_id and request_origin == "project_owner" and parent_decision_id:
-                decision = self.service.get_project_decision(parent_decision_id)
-                if not decision or decision.project_id != project_id or decision.status != "applied":
-                    return
-                if (not self.service.is_project_owner_enabled(project_id)
-                        or project.status != "active"
-                        or not self.store.matches_async_card_thread(project_id, expected_thread_id)
-                        or _newer_external_human_round(self.service, project_id, after=decision.created_at)):
-                    self.service.update_project_decision(
-                        decision.id, status="superseded", execution_status="superseded",
-                    )
-                    return
-            if expected_thread_id and not self.store.matches_async_card_thread(
-                project_id, expected_thread_id
-            ):
-                raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
+                    # The recovery scanner and the Feishu account run in different
+                    # processes. A locally queued recovery may predate the reset.
+                    context = self.service.require_project(project_id).context or {}
+                    if context.get("runtime_reset_required"):
+                        raise ProjectResetError("清理尚未确认，请先重新执行 /reset。")
+                    if request_origin == "system_recovery" and (
+                        context.get("auto_recovery_paused")
+                        or (scheduled_at and scheduled_at.isoformat() <= context.get("auto_recovery_cancelled_at", ""))
+                    ):
+                        return
+                    interrupted = None
+                    if recovery_thread_id is not None:
+                        recovery = self.store.get_restart_recovery(project_id)
+                        if recovery is None or recovery[0] != recovery_thread_id:
+                            return
+                    elif request_origin in {"human", "human_aligned"}:
+                        # A human message can win the lock before the scheduled restart.
+                        # Resume once on the original thread with that message included.
+                        # The later startup job sees the consumed marker and exits.
+                        interrupted = self.store.get_restart_recovery(project_id)
+                        if interrupted:
+                            recovery_thread_id, previous_request, _, previous_parent = interrupted
+                            history = latest_project_human_context(
+                                self.service, project_id, parent_decision_id=previous_parent,
+                            )
+                            trigger = (
+                                build_restart_recovery_trigger(previous_request, history)
+                                + "\n\n用户最新消息（优先于上面的恢复请求）：\n" + trigger
+                            )
+                    if expected_thread_id and request_origin == "project_owner" and parent_decision_id:
+                        decision = self.service.get_project_decision(parent_decision_id)
+                        if not decision or decision.project_id != project_id or decision.status != "applied":
+                            return
+                        if (not self.service.is_project_owner_enabled(project_id)
+                                or project.status != "active"
+                                or not self.store.matches_async_card_thread(project_id, expected_thread_id)
+                                or _newer_external_human_round(self.service, project_id, after=decision.created_at)):
+                            self.service.update_project_decision(
+                                decision.id, status="superseded", execution_status="superseded",
+                            )
+                            return
+                    if expected_thread_id and not self.store.matches_async_card_thread(
+                        project_id, expected_thread_id
+                    ):
+                        raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
+                    if interrupted:
+                        begun = self.store.begin_turn(
+                            project_id, user_request=previous_request, request_origin="system_recovery",
+                            parent_decision_id=previous_parent,
+                        )
+                        self.store.append_history_instruction(
+                            project_id, current_user_request, actor_open_id=actor_open_id,
+                            origin=request_origin, reply_context=reply_context,
+                        )
+                    else:
+                        begun = self.store.begin_turn(
+                            project_id,
+                            user_request=current_user_request,
+                            actor_open_id=actor_open_id,
+                            request_origin=request_origin,
+                            parent_decision_id=parent_decision_id,
+                            reply_context=reply_context,
+                        )
+                    break
             run_started = monotonic()
             request_scheduled_at = scheduled_monotonic or run_started
             self._turn_timings[project_id] = _TurnTiming(
                 scheduled=request_scheduled_at,
                 run_started=run_started,
+                history_round_id=begun.active_history_round_id,
+                dispatch_recovery=(_DispatchRecovery(recovery_thread_id, begun.active_history_round_id)
+                                   if recovery_thread_id and begun.active_history_round_id else None),
+                provider=begun.provider,
             )
             project = self.service.require_project(project_id)
             root: ProjectLeadRuntime | None = None
@@ -1803,29 +1842,6 @@ class RootAgentEngine:
                             "选择的全部结果边界。它们共同生效，不得只保留最后一项：]\n"
                             f"{settled_text}"
                         )
-                if interrupted:
-                    begun = self.store.begin_turn(
-                        project_id, user_request=previous_request, request_origin="system_recovery",
-                        parent_decision_id=previous_parent,
-                    )
-                    self.store.append_history_instruction(
-                        project_id, current_user_request, actor_open_id=actor_open_id,
-                        origin=request_origin, reply_context=reply_context,
-                    )
-                else:
-                    begun = self.store.begin_turn(
-                        project_id,
-                        user_request=current_user_request,
-                        actor_open_id=actor_open_id,
-                        request_origin=request_origin,
-                        parent_decision_id=parent_decision_id,
-                        reply_context=reply_context,
-                    )
-                timing = self._turn_timings[project_id]
-                timing.history_round_id = begun.active_history_round_id
-                if recovery_thread_id and begun.active_history_round_id:
-                    timing.dispatch_recovery = _DispatchRecovery(recovery_thread_id, begun.active_history_round_id)
-                timing.provider = begun.provider
                 current = monotonic()
                 provider_name = self.lead_runtime_registry.display_name(begun.provider)
                 progress_state = _ProgressState(
@@ -1864,6 +1880,8 @@ class RootAgentEngine:
                         handle.shutdown_round_id
                         if handle is not None and handle.runtime is root
                         and handle.shutdown_round_id != handle.stop_round_id
+                        # A manual stop can still be awaiting the native acknowledgement.
+                        and project_id not in _ROOT_STOPS
                         else None
                     )
                     restart_queued = False
@@ -1891,8 +1909,6 @@ class RootAgentEngine:
                 )
                 self.store.set_turn(project_id, turn_id=None, status="idle")
                 native_turn_completed = True
-                if shutdown_round_id is not None:
-                    handle.shutdown_round_id = None
                 handoff.set()
                 await self._stop_progress_heartbeat(heartbeat)
                 heartbeat = None
@@ -2161,47 +2177,150 @@ class RootAgentEngine:
 
     async def interrupt(self, project_id: str) -> bool:
         """Stop the current provider work without ending its persistent thread."""
+        interrupted, _ = await self.stop_turn(project_id)
+        return interrupted
 
-        row = self.store.ensure(project_id)
-        turn_id = row.active_turn_id
+    async def stop_turn(self, project_id: str) -> tuple[bool, tuple[str, ...]]:
+        """Return the stop result and obsolete card IDs from the same boundary."""
         with _ROOT_THREADS_GUARD:
-            handle = _ROOT_THREADS.get(project_id)
-            if handle is not None:
-                handle.stop_round_id = row.active_history_round_id
-        if handle is None:
-            if not row.restart_recovery_pending:
-                return False
-            self.store.finish_active_history_round(project_id, status="interrupted")
-            self.store.set_turn(
-                project_id, turn_id=None, status="idle", restart_recovery_pending=False
-            )
-            return True
+            stop = _ROOT_STOPS.get(project_id)
+            if stop is None:
+                self.session.expire_all()
+                row = self.store.ensure(project_id)
+                turn_id = row.active_turn_id
+                round_id = row.active_history_round_id
+                handle = _ROOT_THREADS.get(project_id)
+                close_result = handle.close_result if handle is not None else None
+                shutdown_round_id = handle.shutdown_round_id if handle is not None else None
+                handoff_start = (
+                    round_id is not None
+                    and _ROOT_HANDOFF_STARTS.get(project_id) == round_id
+                    and (handle is None or handle.provider == "kimi_code")
+                )
+                if handoff_start or handle is None or not (
+                    round_id or turn_id or shutdown_round_id or handle.runtime.active_turn_id
+                ):
+                    card_ids = self._expire_stopped_interactions(self.service, project_id)
+                    if not (handoff_start or row.restart_recovery_pending):
+                        self.session.commit()
+                        return False, card_ids
+                    if handle is not None:
+                        handle.stop_round_id = handle.shutdown_round_id
+                    self.store.finish_provider_handoff(project_id, "interrupted", commit=False)
+                    self.store.finish_active_history_round(
+                        project_id, status="interrupted", commit=False
+                    )
+                    self.store.set_turn(
+                        project_id, turn_id=None, status="idle", restart_recovery_pending=False
+                    )
+                    return True, card_ids
+                if close_result is None and not handle.loop.is_running():
+                    raise RuntimeError("执行线程不可用，无法确认已停止。")
+                round_id = round_id or shutdown_round_id
+                stop = _ROOT_STOPS[project_id] = ConcurrentFuture()
+                start_stop = True
+            else:
+                start_stop = False
+        if not start_stop:
+            return await asyncio.shield(asyncio.wrap_future(stop))
 
-        async def stop_provider_work() -> bool:
-            if handle.queue_stop is not None:
-                handle.queue_stop.set()
-                return True
-            interrupted = await handle.runtime.interrupt(turn_id)
-            if interrupted:
-                await handle.runtime.clean_background_terminals()
-            return interrupted
+        async def stop_provider_work() -> tuple[bool, tuple[str, ...]]:
+            interrupted = False
+            cleanup_error = None
+            if close_result is not None:
+                if not await asyncio.shield(asyncio.wrap_future(close_result)):
+                    raise RuntimeError("执行进程退出尚未确认。")
+            else:
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + _STOP_PROVIDER_SECONDS
+                interrupted = await asyncio.wait_for(
+                    handle.runtime.interrupt(turn_id), timeout=_STOP_PROVIDER_SECONDS
+                )
+                if interrupted:
+                    try:
+                        await asyncio.wait_for(
+                            handle.runtime.clean_background_terminals(),
+                            timeout=deadline - loop.time(),
+                        )
+                    except Exception as exc:
+                        cleanup_error = exc
+            with _ROOT_THREADS_GUARD, Session(self.bind) as session:
+                store = RootSessionStore(session)
+                row = store.ensure(project_id)
+                same_active_round = (
+                    row.active_history_round_id == round_id
+                    if round_id is not None
+                    else turn_id is not None and row.active_turn_id == turn_id
+                )
+                same_interrupted_round = False
+                if round_id is not None and row.active_history_round_id is None and row.status == "idle":
+                    latest = session.exec(
+                        select(ProjectHistoryRound)
+                        .where(ProjectHistoryRound.project_id == project_id)
+                        .order_by(ProjectHistoryRound.sequence.desc())
+                        .limit(1)
+                    ).first()
+                    same_interrupted_round = (
+                        latest is not None and latest.id == round_id
+                        and latest.report_status == "interrupted"
+                    )
+                same_round = same_active_round or same_interrupted_round
+                stopped = same_round and (
+                    interrupted or row.restart_recovery_pending or close_result is not None
+                )
+                if same_round or (round_id is None and turn_id is None):
+                    card_ids = self._expire_stopped_interactions(
+                        ProjectService(session), project_id
+                    )
+                else:
+                    card_ids = ()
+                if stopped:
+                    store.finish_provider_handoff(project_id, "interrupted", commit=False)
+                    store.finish_active_history_round(
+                        project_id, status="interrupted", commit=False
+                    )
+                    store.set_turn(
+                        project_id, turn_id=None, status="idle", restart_recovery_pending=False
+                    )
+                    handle.stop_round_id = round_id
+                else:
+                    session.commit()
+            if cleanup_error is not None:
+                raise BackgroundTerminalCleanupError(card_ids) from cleanup_error
+            return interrupted or stopped, card_ids
+
+        def finish_stop(done):
+            with _ROOT_THREADS_GUARD:
+                _ROOT_STOPS.pop(project_id, None)
+            try:
+                stop.set_result(done.result())
+            except Exception as exc:
+                stop.set_exception(exc)
+            except asyncio.CancelledError:
+                stop.set_exception(RuntimeError("停止请求被取消，无法确认已停止。"))
 
         current = asyncio.get_running_loop()
-        if handle.loop is current:
-            interrupted = await stop_provider_work()
-        elif handle.loop.is_running():
-            pending = asyncio.run_coroutine_threadsafe(stop_provider_work(), handle.loop)
-            interrupted = await asyncio.wrap_future(pending)
-        else:
-            return False
-        if interrupted:
-            # Persist the explicit stop before Feishu acknowledges it, even
-            # if shutdown reached the same native terminal boundary first.
-            self.store.finish_active_history_round(project_id, status="interrupted")
-            self.store.set_turn(
-                project_id, turn_id=None, status="idle", restart_recovery_pending=False
-            )
-        return interrupted
+        operation = stop_provider_work()
+        try:
+            if close_result is not None or handle.loop is current:
+                pending = asyncio.create_task(operation)
+            else:
+                pending = asyncio.run_coroutine_threadsafe(operation, handle.loop)
+        except RuntimeError as exc:
+            operation.close()
+            pending = ConcurrentFuture()
+            pending.set_exception(exc)
+        pending.add_done_callback(finish_stop)
+        return await asyncio.shield(asyncio.wrap_future(stop))
+
+    @staticmethod
+    def _expire_stopped_interactions(
+        service: ProjectService, project_id: str
+    ) -> tuple[str, ...]:
+        interactions = service.expire_pending_question_interactions(
+            project_id, resolution_source="turn_stopped", commit=False
+        )
+        return tuple(item.card_message_id for item in interactions if item.card_message_id)
 
     def _fence_native(self, project_id: str, witness: dict | None = None) -> None:
         # Update only the control keys. The running turn has a separate
@@ -2476,17 +2595,28 @@ class RootAgentEngine:
             await self._maybe_restore_quota_failover(project)
         pinned_provider = (project.context or {}).get("execution_provider")
         durable = self.store.ensure(project.id)
+        round_id = durable.active_history_round_id
         handoff = {} if pinned_thread_id else (durable.provider_handoff or {})
         if handoff.get("to_provider") != durable.provider:
             handoff = {}
-        if handoff.get("status") == "pending":
-            await self._publish_handoff(project, handoff)
-            trigger = handoff["public_context"] + "\n\n当前续接请求：\n" + trigger
 
         channel_retried = False
 
-        async def execute(text):
+        def handoff_round_is_active():
+            row = self.store.ensure(project.id)
+            self.session.refresh(row)
+            return round_id is None or row.active_history_round_id == round_id
+
+        def interrupted_handoff():
+            row = self.store.ensure(project.id)
+            return None, TurnResult(row.native_thread_id or "", "", "interrupted", None, ())
+
+        async def execute(text, *, starting_handoff=False):
             nonlocal channel_retried
+            if starting_handoff:
+                with _ROOT_THREADS_GUARD:
+                    if not handoff_round_is_active():
+                        return interrupted_handoff()
             provider = self.store.ensure(project.id).provider
             provider_name = self.lead_runtime_registry.display_name(provider)
             if progress_state.root_provider_name != provider_name:
@@ -2499,9 +2629,16 @@ class RootAgentEngine:
                 progress_state.root_provider_name = provider_name
                 progress_state.executor = f"{provider_name} Root"
                 _start_progress_big_step(progress_state, "故障后接续任务", executor=progress_state.executor)
-            root = await self._root_thread(
-                project, expected_thread_id=pinned_thread_id
-            )
+            try:
+                root = await self._root_thread(
+                    project, expected_thread_id=pinned_thread_id
+                )
+            except (ProjectLeadRuntimeError, OSError):
+                if starting_handoff:
+                    with _ROOT_THREADS_GUARD:
+                        if not handoff_round_is_active():
+                            return interrupted_handoff()
+                raise
             if recovery_thread_id and root.thread_id != recovery_thread_id:
                 raise ProjectThreadChangedError("重启前的会话已切换，未启动续跑。")
             if expected_thread_id and (
@@ -2537,35 +2674,19 @@ class RootAgentEngine:
                     if quota_switch:
                         channel_retried = True
                         self._update_progress(project.id, label=switch_label, detail="")
-                        return await execute(text)
+                        return await execute(text, starting_handoff=starting_handoff)
+            if starting_handoff:
+                with _ROOT_THREADS_GUARD:
+                    if not handoff_round_is_active():
+                        return interrupted_handoff()
+                    _ROOT_HANDOFF_STARTS.pop(project.id, None)
             runtime_error: ProjectLeadRuntimeError | None = None
             recovery = timing.dispatch_recovery
-            account = cloud_limits.account(self.settings, provider, project_context=project.context)
-            stop = asyncio.Event()
-            with _ROOT_THREADS_GUARD:
-                handle = _ROOT_THREADS.get(project.id)
-
-            async def waiting():
-                if handle is not None:
-                    handle.queue_stop = stop
-                self._update_progress(project.id, label=f"正在等待 {account} 并发名额")
-                self._queue_progress_snapshot(project.id, event_identity=generate_id("cloud-wait"))
-
             try:
-                async with cloud_limits.slot(self.settings, account, on_wait=waiting, stop=stop):
-                    if handle is not None and handle.queue_stop is stop:
-                        handle.queue_stop = None
-                        self._update_progress(project.id, label="主助手正在处理本轮消息")
-                    timing.cloud_account = account
-                    result = await root.run_turn(text + recovery.prompt if recovery else text)
-            except cloud_limits.QueueStopped:
-                result = TurnResult(root.thread_id, "", "interrupted", None, ())
+                result = await root.run_turn(text + recovery.prompt if recovery else text)
             except ProjectLeadRuntimeError as exc:
                 runtime_error, result = exc, None
             finally:
-                timing.cloud_account = None
-                if handle is not None and handle.queue_stop is stop:
-                    handle.queue_stop = None
                 if recovery:
                     timing.dispatch_recovery = None
                     await recovery.close()
@@ -2612,6 +2733,64 @@ class RootAgentEngine:
                     record_backend_status(self.session, *observed, "ok")
             return root, result
 
+        async def run_handoff(text, *, pending=None, reason=None, quota_override=False):
+            with _ROOT_THREADS_GUARD:
+                if not handoff_round_is_active():
+                    return interrupted_handoff()
+                if round_id is not None:
+                    _ROOT_HANDOFF_STARTS[project.id] = round_id
+                handle = _ROOT_THREADS.get(project.id)
+            try:
+                if pending is None:
+                    # Confirm that the previous runtime and its writers have
+                    # exited before persisting or starting a replacement.
+                    if handle is not None:
+                        await self._release_root(project.id, handle.runtime)
+                    handoff_reason = redact_text(reason or "Codex provider unavailable")
+                    if quota_override:
+                        handoff_reason += "\n该失败为额度/配额耗尽；配额恢复后会自动切回原助手，无需手动操作。"
+                    while True:
+                        with _ROOT_THREADS_GUARD:
+                            stop = _ROOT_STOPS.get(project.id)
+                            if stop is None:
+                                if not handoff_round_is_active():
+                                    return interrupted_handoff()
+                                row = self.store.prepare_provider_handoff(
+                                    project.id, provider=HANDOFF_TARGET, thread_id=str(uuid4()),
+                                    reason=handoff_reason[:1200], public_context=text,
+                                )
+                                pending = dict(row.provider_handoff)
+                                break
+                        try:
+                            await asyncio.shield(asyncio.wrap_future(stop))
+                        except Exception:
+                            # The stop caller receives the failure separately.
+                            pass
+                    if quota_override:
+                        await self._persist_quota_failover(
+                            project, pinned_provider or HANDOFF_SOURCE, reason or ""
+                        )
+                    await self._flush_progress_snapshots(project.id)
+                with _ROOT_THREADS_GUARD:
+                    if not handoff_round_is_active():
+                        return interrupted_handoff()
+                    notice = self._stage_handoff_notice(project, pending)
+                if notice is not None:
+                    await retry_notification(self.service, self.feishu_bridge, notice)
+                root, result = await execute(text, starting_handoff=True)
+                with _ROOT_THREADS_GUARD:
+                    self.session.refresh(self.store.ensure(project.id))
+                    self.store.finish_provider_handoff(project.id, result.status)
+                return root, result
+            finally:
+                with _ROOT_THREADS_GUARD:
+                    _ROOT_HANDOFF_STARTS.pop(project.id, None)
+
+        if handoff.get("status") == "pending":
+            return await run_handoff(
+                handoff["public_context"] + "\n\n当前续接请求：\n" + trigger, pending=handoff
+            )
+
         reason = None
         quota_override = False
         try:
@@ -2638,37 +2817,15 @@ class RootAgentEngine:
                         and eligible):
                     reason = failure_detail or "Codex provider unavailable"
                 else:
-                    if handoff.get("status") == "pending":
-                        self.store.finish_provider_handoff(project.id, result.status)
                     return root, result
             else:
-                if handoff.get("status") == "pending":
-                    self.store.finish_provider_handoff(project.id, result.status)
                 return root, result
 
-        # Closing includes the provider process tree. Failure to confirm that
-        # its writers stopped aborts takeover, never starts concurrent writers.
-        public = self._handoff_public_context(project, trigger)
-        with _ROOT_THREADS_GUARD:
-            handle = _ROOT_THREADS.get(project.id)
-        if handle is not None:
-            await self._release_root(project.id, handle.runtime)
-        handoff_reason = redact_text(reason or "Codex provider unavailable")
-        if quota_override:
-            handoff_reason += "\n该失败为额度/配额耗尽；配额恢复后会自动切回原助手，无需手动操作。"
-        durable = self.store.prepare_provider_handoff(
-            project.id, provider=HANDOFF_TARGET, thread_id=str(uuid4()),
-            reason=handoff_reason[:1200], public_context=public,
+        return await run_handoff(
+            self._handoff_public_context(project, trigger),
+            reason=reason,
+            quota_override=quota_override,
         )
-        if quota_override:
-            await self._persist_quota_failover(
-                project, pinned_provider or HANDOFF_SOURCE, reason or "")
-        await self._flush_progress_snapshots(project.id)
-        await self._publish_handoff(project, durable.provider_handoff)
-        self._update_progress(project.id, label="Codex 故障，Kimi 正在接续任务", detail="")
-        root, result = await execute(public)
-        self.store.finish_provider_handoff(project.id, result.status)
-        return root, result
 
     def _can_failover(self, project_id, *, quota_override: bool = False):
         row = self.store.ensure(project_id)
@@ -2819,20 +2976,26 @@ class RootAgentEngine:
             + "\n当前请求：\n" + trigger
         )
 
-    async def _publish_handoff(self, project, handoff):
+    def _stage_handoff_notice(self, project, handoff) -> NotificationOutbox | None:
+        """Persist the notice while the handoff can still be stopped atomically."""
         if self.feishu_bridge is None or not project.feishu_chat_id:
-            return
+            return None
         key = f"provider-handoff:{handoff['id']}"
-        await deliver_card(
-            self.service, self.feishu_bridge, dedupe_key=key,
+        return self.service.enqueue_notification(
+            dedupe_key=key,
             recipient_id=project.feishu_chat_id, recipient_type="chat_id", intent_type="report",
-            card=build_content_card(
-                f"[{self._project_display_name(project)}] 助手自动接管",
-                "Codex 未能恢复，旧执行已停止。已切换到 Kimi，正在接续本项目的公开进度。"
-                "\n已有工作和原会话记录已保留；接管结果会另行汇报。\n\n原因："
-                + handoff["reason"], color="orange",
-            ), project_id=project.id, projection_key=key, subject_type="root_agent",
-            subject_id=project.id, lifecycle_status="running", resulting_state="running",
+            project_id=project.id,
+            payload={
+                "card": build_content_card(
+                    f"[{self._project_display_name(project)}] 助手自动接管",
+                    "Codex 未能恢复，旧执行已停止。项目已切换到 Kimi，已有工作和原会话记录已保留。"
+                    "\n\n原因：" + handoff["reason"], color="orange",
+                ),
+                "projection_key": key,
+                "subject_type": "root_agent",
+                "subject_id": project.id,
+                "lifecycle_status": "published",
+            },
         )
 
     def _backend_observation(self, project, provider: str) -> tuple[str, str | None]:
@@ -3122,7 +3285,12 @@ class RootAgentEngine:
             cwd=Path(project.workspace_path),
             tools=tuple(extension_tools),
             event_handler=lambda event: self._on_event(project.id, event),
-            server_request_handler=lambda request: self._on_server_request(project.id, request),
+            server_request_handler=NativeApprovalHandler(
+                on_request=lambda request: self._on_server_request(project.id, request),
+                on_approval=lambda request, reply: self._request_native_approval(
+                    project.id, request, reply=reply,
+                ),
+            ),
             lead_model=selected_model(provider, project.context),
             multi_agent_mode=mode,
         )
@@ -3234,7 +3402,6 @@ class RootAgentEngine:
             "timeout_seconds",
         ]
         external_agent_properties = {
-            "model": _WORKER_MODEL_FIELD,
             "provider": {
                 "type": "string",
                 "description": (
@@ -3539,10 +3706,6 @@ class RootAgentEngine:
             ],
         }
 
-    def _worker_capacity(self, provider, profile):
-        account = cloud_limits.account(self.settings, provider, profile=profile)
-        return cloud_limits.capacity(self.settings, account)
-
     async def _list_external_agents(
         self,
         project: Project,
@@ -3564,7 +3727,6 @@ class RootAgentEngine:
                 {
                     "id": provider,
                     "profile": dict(profiles.get(provider) or {}),
-                    "capacity": self._worker_capacity(provider, profiles.get(provider)),
                     "recent_metrics": dict(metrics.get(provider) or {}),
                 }
                 for provider in providers
@@ -3572,7 +3734,7 @@ class RootAgentEngine:
             "configured_timeout_limit_seconds": max(
                 10, self.settings.agent_timeout_seconds
             ),
-            "selection_guidance": _provider_selection_guidance(profiles, metrics) + " " + _CAPACITY_GUIDANCE,
+            "selection_guidance": _provider_selection_guidance(profiles, metrics),
         }
 
     def _list_open_work_items(
@@ -3747,7 +3909,6 @@ class RootAgentEngine:
             },
         }
         required = list(fields)
-        fields["model"] = _WORKER_MODEL_FIELD
         fields["requires"] = {
             "type": "array", "items": text, "uniqueItems": True,
             "description": "List local tools for the work and its checks. Include shell to run commands or tests. "
@@ -3802,7 +3963,6 @@ class RootAgentEngine:
                 "agents": [
                     {"id": name, "access": catalog[name], "tools": list(self.runtime.delegation_tools_for(name)),
                      "profile": profiles.get(name, {}),
-                     "capacity": self._worker_capacity(name, profiles.get(name)),
                      **({"read_files": "Require read_files to read UTF-8 files by path in a private Git snapshot."}
                         if self.runtime.uses_mcp_reader(name) else {}),
                      **({"shell": "Require shell for offline checks in a private Git snapshot. "
@@ -3817,7 +3977,6 @@ class RootAgentEngine:
                 "remaining_tasks_in_batch": current.budget.remaining,
                 "project_capacity": cloud_limits.project_capacity(self.settings, project),
                 "max_tasks_per_call": batch_size,
-                "selection_guidance": _CAPACITY_GUIDANCE,
                 "permitted_write_paths": current.write_paths,
                 **notices(context),
             }
@@ -3887,7 +4046,6 @@ class RootAgentEngine:
             return [
                 {"assignee": item["provider"], **{k: item.get(k) for k in (
                     "task_name", "success", "message", "message_truncated", "error", "patch")},
-                 **({"model": item["model"]} if item.get("model") else {}),
                  **({"delivery": item["delivery"], "execution_success": True,
                      "empty_files": item.get("empty_files", [])} if item.get("delivery") else {}),
                  **({"patch_base": item.get("patch_base")} if item.get("patch") else {})}
@@ -3982,8 +4140,6 @@ class RootAgentEngine:
                 # Cancelling the poll must never cancel the work.
                 await asyncio.wait({task}, timeout=wait_seconds)
             reply = {"task_name": name}
-            if job.call.get("model"):
-                reply["model"] = job.call["model"]
             if not task.done():
                 reply["status"] = "cancelling" if job.cancelling else "running"
                 state = self._progress.get(project.id)
@@ -4160,7 +4316,6 @@ class RootAgentEngine:
                 if task["access"] not in catalog.get(task["assignee"], ()):
                     raise ValueError("Assignee or access unavailable. Refresh list_agents.")
                 inherited_tools = []
-                requested_model = task.get("model")
                 if previous := task.get("retry_of"):
                     prior = jobs.get((*owner, previous))
                     if (action != "start" or prior is None or prior.cancelling
@@ -4169,15 +4324,11 @@ class RootAgentEngine:
                             or (await inspect_job(prior, current, "status", 0))["status"] != "failed"):
                         raise ValueError("retry_of must reference your failed job with the same access and files")
                     inherited_tools = prior.call["requires"]
-                    if requested_model is None and prior.call["provider"] == task["assignee"]:
-                        requested_model = prior.call.get("model")
-                model = self.runtime.resolve_worker_model(task["assignee"], requested_model)
                 requires = task.get("requires", inherited_tools)
                 if requires and not set(requires).issubset(self.runtime.delegation_tools_for(task["assignee"])):
                     raise ValueError("Assignee lacks required tools. Supply the inputs or report the limitation.")
                 calls.append({
                     "provider": task["assignee"], "selection_reason": task["reason"],
-                    **({"model": model} if model else {}),
                     "write_paths": paths, "claim_id": uuid4().hex,
                     "requires": requires,
                     **({"retry_of": previous} if previous else {}),
@@ -4251,7 +4402,6 @@ class RootAgentEngine:
                             task_name=call["task_name"], provider=call["provider"], access=call["access"],
                             objective=call["message"], status="pending", result={
                                 "selection_reason": redact_text(call["selection_reason"])[:300],
-                                **({"model": call["model"]} if call.get("model") else {}),
                                 "parent_agent_id": current.parent_id, "write_paths": call["write_paths"],
                                 "timeout_seconds": call["timeout_seconds"], "batch_id": current.budget.batch_id,
                                 **({"retry_of": call["retry_of"]} if call.get("retry_of") else {}),
@@ -4264,9 +4414,7 @@ class RootAgentEngine:
                 for index, (call, claim) in enumerate(zip(calls, claims)):
                     schedule(call, context, current, claim, index)
                 rollback.pop_all()
-            return {"tasks": [{"task_name": call["task_name"], "status": "running",
-                               **({"model": call["model"]} if call.get("model") else {})}
-                              for call in calls]}
+            return {"tasks": [{"task_name": name, "status": "running"} for name in names]}
 
         if recovery:
             # Only the original caller can collect these jobs. Each restarted
@@ -4298,8 +4446,6 @@ class RootAgentEngine:
                                 message=row.objective, selection_reason=data["selection_reason"],
                                 write_paths=data["write_paths"], timeout_seconds=data["timeout_seconds"],
                                 requires=saved.get("requires", []), claim_id=uuid4().hex, reservation=row.id)
-                    if data.get("model"):
-                        call["model"] = data["model"]
                     error = data.get("error") or row.latest_message
                     if (row.status == "failed" and data.get("interrupted") and not saved["attempt"]
                             and not data.get("cancelled") and not data.get("execution_success")
@@ -4309,7 +4455,6 @@ class RootAgentEngine:
                             catalog = self._delegation_catalog(project.id, context, current)
                             if row.access not in catalog.get(row.provider, ()):
                                 raise ValueError("原执行者或权限已不可用")
-                            self.runtime.resolve_worker_model(row.provider, call.get("model"))
                             if call["requires"] and not set(call["requires"]).issubset(
                                     self.runtime.delegation_tools_for(row.provider)):
                                 raise ValueError("原执行者已不支持任务所需的工具")
@@ -4579,7 +4724,6 @@ class RootAgentEngine:
         async def execute(tool_call_id: str) -> dict[str, Any]:
             nonlocal owned_id, timeout_limit, resume_note
             provider = str(arguments["provider"])
-            model = self.runtime.resolve_worker_model(provider, arguments.get("model"))
             if delegated:
                 catalog = self._delegation_catalog(project.id, context, delegated)
                 if arguments["access"] not in catalog.get(provider, ()):
@@ -4615,7 +4759,6 @@ class RootAgentEngine:
                 agent = tool_session.get(AgentSession, arguments["reservation"])
                 if (not agent or agent.status != "pending" or agent.project_id != project.id
                         or agent.task_name != task_name or agent.provider != provider
-                        or agent.result.get("model") != arguments.get("model")
                         or agent.access != access or agent.objective != message
                         or agent.result.get("cancelled")
                         or agent.result["parent_agent_id"] != delegated.parent_id
@@ -4638,12 +4781,10 @@ class RootAgentEngine:
             lineage = ({"parent_agent_id": delegated.parent_id, "write_paths": arguments["write_paths"],
                         "batch_id": delegated.budget.batch_id}
                        if delegated else {})
-            if model:
-                lineage["model"] = model
             resume = agent.result.get("resume")
-            deadline = monotonic() + timeout_seconds
             effective_limit = timeout_seconds
             if delegated:
+                deadline = monotonic() + timeout_seconds
                 if resume:
                     deadline = min(deadline, monotonic() + resume["expires"] - time())
                 if delegated.deadline is not None:
@@ -4668,7 +4809,6 @@ class RootAgentEngine:
                 selection_reason,
                 initial_activity,
                 step_status="running",
-                selected_model=model,
                 retry_of=previous,
                 task_name=task_name,
                 resume_note=resume_note,
@@ -4711,32 +4851,24 @@ class RootAgentEngine:
             try:
                 workspace = Path(project.workspace_path)
                 instruction = ""
-                options = {"model": model} if model else {}
-                profile = self.runtime.provider_profiles().get(provider)
-                account = cloud_limits.account(self.settings, provider, profile=profile)
+                options = {}
                 timing = self._turn_timings.get(project.id)
-                ancestors = delegated.cloud_accounts if delegated else ()
-                if not ancestors and timing and timing.cloud_account:
-                    ancestors = (timing.cloud_account,)
 
-                async def waiting(label=account):
+                async def waiting():
                     await self._project_external_agent_activity(
                         project.id, agent.id, provider, selection_reason,
-                        f"{display} 正在等待 {label} 并发名额", step_status="running", task_name=task_name,
+                        f"{display} 正在等待项目并发名额", step_status="running", task_name=task_name,
                     )
 
                 async with AsyncExitStack() as stack:
                     if delegated:
                         queue_ms = await stack.enter_async_context(cloud_limits.project_slot(
                             self.settings, project, nested=delegated.parent_id is not None,
-                            deadline=deadline, on_wait=lambda: waiting("项目"),
+                            deadline=deadline, on_wait=waiting,
                         ))
                         lineage.update(project_queue_ms=queue_ms,
                                        project_limit=cloud_limits.project_limit(project),
                                        history_round_id=timing.history_round_id if timing else None)
-                    await stack.enter_async_context(cloud_limits.slot(
-                        self.settings, account, ancestors=ancestors, deadline=deadline, on_wait=waiting,
-                    ))
                     if delegated:
                         from mac_system.agents import verification_shell
                         from mac_system.agents.local_mcp import worker_mcp
@@ -4765,7 +4897,6 @@ class RootAgentEngine:
                             objectives=(*delegated.objectives, " ".join(message.split())),
                             write_paths=paths, snapshot=snapshot, deadline=deadline, verify_shell=verify,
                             read_files=read_files,
-                            cloud_accounts=(*ancestors, account) if account else ancestors,
                         )
                         instruction = _DELEGATION_ROUTE + _DELEGATION_VALUE + (
                             "Do the assigned analysis or review yourself. Never forward it even rephrased. "
@@ -4819,7 +4950,8 @@ class RootAgentEngine:
                         progress_callback=on_progress,
                         **options,
                     )
-                    result = await asyncio.wait_for(execution, timeout=deadline - monotonic())
+                    result = (await asyncio.wait_for(execution, timeout=deadline - monotonic())
+                              if delegated else await execution)
                     if delegated and paths and result.success:
                         patch = await snapshot.patch()
                         patch_base = snapshot.base
@@ -4948,7 +5080,6 @@ class RootAgentEngine:
             await self._flush_progress_snapshots(project.id)
             return {
                 **delivery,
-                **({"model": model} if model else {}),
                 "success": result.success and not delivery,
                 "provider": provider,
                 "selection_reason": selection_reason,
@@ -5012,8 +5143,6 @@ class RootAgentEngine:
         ]
         if len(task_names) != len(agents) or len(set(task_names)) != len(task_names):
             raise ValueError("Each parallel external agent needs a unique task_name")
-        for item in agents:
-            self.runtime.resolve_worker_model(item["provider"], item.get("model"))
 
         # Keep the committed call ID available without holding a connection
         # while the batch awaits its workers.
@@ -5044,7 +5173,6 @@ class RootAgentEngine:
                         {
                             "success": False,
                             "provider": str(agent_arguments.get("provider") or ""),
-                            **({"model": agent_arguments["model"]} if agent_arguments.get("model") else {}),
                             "task_name": str(agent_arguments.get("task_name") or ""),
                             "error": _compact_text(
                                 redact_text(str(raw_result)), limit=4_000
@@ -5376,27 +5504,32 @@ class RootAgentEngine:
         if state is None or state.projection_suspended:
             return False
         state.projection_suspended = True
-        self._pending_progress_delivery.pop(project_id, None)
-        delivery_task = self._progress_delivery_tasks.get(project_id)
-        if delivery_task is not None:
-            await delivery_task
-        state.suspended_started_monotonic = monotonic()
-        projection_key = _progress_projection_key(project_id, state)
-        projection = self.service.get_card_projection(projection_key)
-        if projection is not None:
-            self.service.upsert_card_projection(
-                projection_key=projection.projection_key,
-                subject_type=projection.subject_type,
-                subject_id=projection.subject_id,
-                card_kind=projection.card_kind,
-                provider_message_id=projection.provider_message_id,
-                project_id=projection.project_id,
-                conversation_id=projection.conversation_id,
-                lifecycle_status="archived_for_interaction",
-                selected_action=projection.selected_action,
-                resolved_by=projection.resolved_by,
-                resulting_state="waiting_user",
-            )
+        try:
+            self._pending_progress_delivery.pop(project_id, None)
+            delivery_task = self._progress_delivery_tasks.get(project_id)
+            if delivery_task is not None:
+                await asyncio.shield(delivery_task)
+            state.suspended_started_monotonic = monotonic()
+            projection_key = _progress_projection_key(project_id, state)
+            projection = self.service.get_card_projection(projection_key)
+            if projection is not None:
+                self.service.upsert_card_projection(
+                    projection_key=projection.projection_key,
+                    subject_type=projection.subject_type,
+                    subject_id=projection.subject_id,
+                    card_kind=projection.card_kind,
+                    provider_message_id=projection.provider_message_id,
+                    project_id=projection.project_id,
+                    conversation_id=projection.conversation_id,
+                    lifecycle_status="archived_for_interaction",
+                    selected_action=projection.selected_action,
+                    resolved_by=projection.resolved_by,
+                    resulting_state="waiting_user",
+                )
+        except (Exception, asyncio.CancelledError):
+            if self._progress.get(project_id) is state:
+                self._resume_progress_after_interaction(project_id)
+            raise
         return True
 
     async def _rotate_progress_for_timeline_event(self, project_id: str) -> bool:
@@ -5505,7 +5638,6 @@ class RootAgentEngine:
         retry_of: str | None = None,
         timeout_limit: int | None = None,
         resume_note: str | None = None,
-        selected_model: str | None = None,
     ) -> None:
         """Update the shared progress card from actual external CLI events."""
         def task_label(name: str) -> str:
@@ -5535,10 +5667,9 @@ class RootAgentEngine:
         if state is not None:
             display = worker_display(provider)
             profile = self.runtime.provider_profiles().get(provider, {})
+            model = worker_model(provider, profile, self.settings)
             execution_key = f"external:{agent_id}"
-            existing = state.agent_executions.get(execution_key)
-            model = selected_model or (existing and existing.model) or worker_model(provider, profile, self.settings)
-            is_new_execution = existing is None
+            is_new_execution = execution_key not in state.agent_executions
             running_before = any(
                 execution.status == "running"
                 for execution in state.agent_executions.values()
@@ -7499,7 +7630,7 @@ class RootAgentEngine:
             await deliver_card(
                 self.service,
                 self.feishu_bridge,
-                dedupe_key=f"root-native-approval-escalated:{project.id}:{request_key}",
+                dedupe_key=f"root-native-approval-escalated:{request_key}",
                 recipient_id=project.feishu_chat_id,
                 recipient_type="chat_id",
                 intent_type="question",
@@ -7611,120 +7742,197 @@ class RootAgentEngine:
     async def _apply_automatic_native_approval(
         self,
         project: Project,
-        request_key: str,
+        interaction: QuestionInteraction,
         questions: list[dict[str, Any]],
         response_builder: Callable[[dict[str, str]], dict[str, Any]],
         request: ApprovalRequest,
-    ) -> dict[str, Any]:
+        reply: NativeApprovalReply,
+        grant: dict[str, str],
+        card_message_id: str,
+        *, project_turn_id: str | None,
+    ) -> bool:
         question = questions[0]
         question_id = question["question_id"]
         options = question["options"]
-        responses = {
-            option["key"]: response_builder({question_id: option["key"]})
-            for option in options
-        }
-        choice = request.automatic(responses) if request.automatic else None
-        if choice is None:
-            raise RuntimeError("Native approval has no supported one-time response")
-
-        chat_id = project.feishu_chat_id
-        if self.feishu_bridge is not None and chat_id:
-            await self._rotate_progress_for_timeline_event(project.id)
-        existing = self.service.get_project_decision_by_request_item_id(
-            project.id, request_key
-        )
-        if existing is not None and existing.status == "applied":
-            return dict(existing.answer_payload or {})
+        if request.authorization is None or request.matches_grant is None:
+            return False
+        for option in options:
+            choice = option["key"]
+            response = response_builder({question_id: choice})
+            if request.matches_grant(response):
+                break
+        else:
+            return False
 
         source = "approval_policy"
-        response = responses[choice]
-        note, resulting_state = request.resolution(
-            response, actor="已按项目设置自动处理"
+        note = "✅ 已按项目设置自动处理，审批响应已写入本机执行进程的输入管道"
+        turn_id = request.turn_id or project_turn_id
+        authority_refs = [grant["authority_ref"]]
+        project_id = project.id
+        interaction_id = interaction.id
+        request_key = interaction.request_item_id
+        decision_fields = dict(
+            request_item_id=request_key, native_turn_id=turn_id,
+            question=question["question"], options=options, decision=choice,
+            rationale="私聊项目和用户身份匹配已登记的授权，" + (
+                "仅授予本轮请求的权限。" if "scope" in response else "仅允许本次操作。"
+            ),
+            reversible=False, confidence="high", answer_payload=response,
+            context_refs=[interaction_id], authority_refs=authority_refs,
+            actor_model=None, actor_usage=None, decision_type="approval",
         )
-        turn_id = request.turn_id or self.store.ensure(project.id).active_turn_id
-        authority_ref = (project.approval_config or {}).get("authority_ref")
-        authority_refs = [authority_ref] if isinstance(authority_ref, str) else []
-        try:
-            interaction = await self.service.create_question_interaction(
-                project.id, None, 1, "ACTIVE", "root_agent", "native_approval",
-                request_key, questions, request_item_id=request_key,
-                requested_to=source, escalated_to_user=False, commit=False,
-            )
-            (stored_question,) = self.service.get_questions_for_interaction(interaction.id)
-            await self.service.submit_question_answer(
-                stored_question.id, choice, choice, False, source,
-                answer_source=source, source_refs=authority_refs, commit=False,
-            )
-            await self.service.resolve_question_interaction(
-                interaction.id, resolution_source=source, commit=False,
-            )
-            self.service.create_project_decision(
-                project.id, request_item_id=request_key, native_turn_id=turn_id,
-                question=question["question"], options=options, decision=choice,
-                rationale="按项目已启用的自动审批设置答复原生请求。",
-                impact=note, reversible=False, confidence="high",
-                answer_payload=response, context_refs=[interaction.id],
-                authority_refs=authority_refs, actor_model=None, actor_usage=None,
-                decision_type="approval", commit=False,
-            )
-            if self.feishu_bridge is not None and chat_id:
+        decision = None
+        receipt = None
+
+        def original_card_is_pending() -> bool:
+            return self.session.exec(
+                select(NotificationOutbox.id)
+                .join(CardProjection, CardProjection.project_id == NotificationOutbox.project_id)
+                .where(
+                    NotificationOutbox.dedupe_key == f"root-native-approval:{request_key}",
+                    NotificationOutbox.project_id == project_id,
+                    NotificationOutbox.status == "sent",
+                    NotificationOutbox.provider_message_id == card_message_id,
+                    NotificationOutbox.recipient_id == grant["chat_id"],
+                    NotificationOutbox.bot_account_id == grant["bot_account_id"],
+                    CardProjection.projection_key == f"question:{interaction_id}",
+                    CardProjection.provider_message_id == card_message_id,
+                    CardProjection.lifecycle_status == "pending",
+                )
+            ).first() is not None
+
+        def submit(write_to_transport: Callable[[], None]) -> bool:
+            nonlocal decision
+            try:
+                if (
+                    not self.service.claim_question_interaction(
+                        interaction_id, resolution_source=source, commit=False,
+                    )
+                    or request.authorization(self.service, project_id) != grant
+                    or not original_card_is_pending()
+                ):
+                    self.session.rollback()
+                    return False
+                decision = self.service.create_project_decision(
+                    project_id, **decision_fields, impact="", status="send_uncertain",
+                    commit=False,
+                )
+                # Commit the claim and audit before the pipe can receive bytes.
+                self.session.commit()
+
+                # Recheck after reacquiring the write lock. Keep the lock
+                # through enqueueing bytes, then release it before awaiting drain.
+                self.session.exec(text("BEGIN IMMEDIATE"))
+                claim = self.service.get_question_interaction(interaction_id)
+                owns_claim = (
+                    claim is not None
+                    and claim.project_id == project_id
+                    and claim.request_item_id == request_key
+                    and claim.status == "resolving"
+                    and claim.resolution_source == source
+                )
+                if (
+                    not owns_claim
+                    or claim.card_message_id != card_message_id
+                    or request.authorization(self.service, project_id) != grant
+                    or not original_card_is_pending()
+                    or not reply.is_pending()
+                ):
+                    if owns_claim:
+                        claim.status = "pending"
+                        claim.resolution_source = None
+                    decision.status = "not_sent"
+                    self.session.commit()
+                    return False
+
+                write_to_transport()
+                self.session.commit()
+                return True
+            except Exception:
+                self.session.rollback()
+                raise
+
+        def confirm() -> None:
+            nonlocal receipt
+            assert decision is not None
+            try:
+                (stored_question,) = self.service.get_questions_for_interaction(interaction_id)
+                self.service.record_question_answer(
+                    stored_question.id, choice, choice, False, source,
+                    answer_source=source, source_refs=authority_refs, commit=False,
+                )
+                if not self.service.complete_question_interaction_claim(
+                    interaction_id, claimed_by=source, resolution_source=source, commit=False,
+                ):
+                    raise RuntimeError("Automatic approval reservation was lost")
+                decision.status = "applied"
+                decision.impact = note
+                self.session.add(decision)
+                interaction.requested_to = source
+                interaction.escalated_to_user = False
+                self.session.add(interaction)
                 card = build_question_batch_card(
-                    interaction.id, interaction.id, questions,
+                    interaction_id, interaction_id, questions,
                     self._approval_provider(project.id), "native_approval",
                     state="ROOT_AGENT_WAITING_USER",
                     project_name=self._project_display_name(project),
-                    chat_id=chat_id, chat_type=project.feishu_chat_type,
+                    chat_id=grant["chat_id"], chat_type="p2p",
                     submitted_answers={question_id: choice}, resolution_note=note,
                 )
                 receipt = self.service.enqueue_notification(
-                    dedupe_key=f"root-native-approval-auto:{project.id}:{request_key}",
-                    recipient_id=chat_id, recipient_type="chat_id",
-                    intent_type="question", project_id=project.id,
+                    dedupe_key=f"root-native-approval-auto:{project_id}:{request_key}",
+                    recipient_id=grant["chat_id"], recipient_type="chat_id",
+                    bot_account_id=grant["bot_account_id"],
+                    intent_type="question", project_id=project_id,
                     payload={
                         "card": card,
-                        "projection_key": f"question:{interaction.id}",
+                        "projection_key": f"question:{interaction_id}",
                         "subject_type": "question_interaction",
-                        "subject_id": interaction.id,
+                        "subject_id": interaction_id,
                         "lifecycle_status": "answered",
                         "selected_action": choice,
                         "resolved_by": source,
-                        "resulting_state": resulting_state,
+                        "resulting_state": "running",
                     },
+                    commit=False,
                 )
-            else:
                 self.session.commit()
-                return response
-        except Exception:
-            self.session.rollback()
-            raise
+            except Exception:
+                self.session.rollback()
+                raise
 
+        if not await reply.send(response, submit, confirm):
+            return False
+
+        durable = self.store.ensure(project_id)
+        if durable.active_turn_id == project_turn_id and durable.status in {"owner_reviewing", "waiting_user"}:
+            self.store.set_turn(project_id, turn_id=project_turn_id, status="running")
         try:
             await retry_notification(self.service, self.feishu_bridge, receipt)
         except Exception:
             logger.warning("Automatic approval receipt delivery failed", exc_info=True)
-        return response
+        return True
 
     async def _request_native_approval(
-        self, project_id: str, request: ApprovalRequest,
-    ) -> dict[str, Any]:
-        """Use the same policy, receipt and delivery path for every adapter."""
+        self,
+        project_id: str,
+        request: ApprovalRequest,
+        *,
+        reply: NativeApprovalReply | None = None,
+    ) -> dict[str, Any] | None:
+        """Each live operation gets its own card, authorization check and transport receipt."""
         project = self.service.require_project(project_id)
-        request_key = request.request_key
-        if not request_key:
+        if not request.request_key:
             raise RuntimeError("Native approval request is incomplete")
-        existing = self.service.get_project_decision_by_request_item_id(project.id, request_key)
-        if existing is not None and existing.status == "applied":
-            return dict(existing.answer_payload or {})
+        request_key = f"{request.request_key}:{uuid4().hex}"
         changes = self._native_file_changes(project_id, request.file_scope) if request.file_scope else None
         questions, response_builder = request.describe(self._approval_provider(project.id), changes)
         questions = [{**question, "request_kind": "approval"} for question in questions]
-
-        if (project.approval_config or {}).get("mode") == "auto" and request.automatic is not None:
-            return await self._apply_automatic_native_approval(
-                project, request_key, questions, response_builder, request,
-            )
+        grant = (request.authorization(self.service, project_id)
+                 if reply is not None and request.authorization is not None else None)
         owner_first = bool(
-            self.feishu_bridge is not None
+            request.owner_eligible
+            and self.feishu_bridge is not None
             and project.feishu_chat_id
             and self.service.is_project_owner_enabled(project.id)
         )
@@ -7751,39 +7959,42 @@ class RootAgentEngine:
             future,
             response_builder,
         )
+        interaction_id = interaction.id
         with _PENDING_USER_REQUESTS_GUARD:
-            _PENDING_USER_REQUESTS[interaction.id] = pending
-        durable = self.store.ensure(project.id)
-        self.store.set_turn(
-            project.id,
-            turn_id=durable.active_turn_id,
-            status="owner_reviewing" if owner_first else "waiting_user",
-            reason=questions[0]["question"],
-        )
-
+            _PENDING_USER_REQUESTS[interaction_id] = pending
+        # Native child approvals name their own turn, not the project MCP binding.
+        request_turn_id = self.store.ensure(project_id).active_turn_id
         card_delivered = False
         progress_suspended = False
-        if self.feishu_bridge is not None and project.feishu_chat_id:
-            progress_suspended = await self._suspend_progress_for_interaction(
-                project.id
+        progress_state = self._progress.get(project_id)
+        try:
+            self.store.set_turn(
+                project.id,
+                turn_id=request_turn_id,
+                status="owner_reviewing" if owner_first else "waiting_user",
+                reason=questions[0]["question"],
             )
-            card = build_question_batch_card(
-                interaction.id,
-                interaction.id,
-                questions,
-                self._approval_provider(project.id),
-                "native_approval",
-                state="ROOT_AGENT_WAITING_USER",
-                project_name=self._project_display_name(project),
-                chat_id=project.feishu_chat_id,
-                chat_type=project.feishu_chat_type,
-                owner_reviewing=owner_first,
-            )
-            try:
-                await self._deliver_native_interaction_card(
+
+            if self.feishu_bridge is not None and project.feishu_chat_id:
+                progress_suspended = await self._suspend_progress_for_interaction(
+                    project.id
+                )
+                card = build_question_batch_card(
+                    interaction.id,
+                    interaction.id,
+                    questions,
+                    self._approval_provider(project.id),
+                    "native_approval",
+                    state="ROOT_AGENT_WAITING_USER",
+                    project_name=self._project_display_name(project),
+                    chat_id=project.feishu_chat_id,
+                    chat_type=project.feishu_chat_type,
+                    owner_reviewing=owner_first,
+                )
+                card_message_id = await self._deliver_native_interaction_card(
                     interaction=interaction,
                     delivery={
-                        "dedupe_key": f"root-native-approval:{project.id}:{request_key}",
+                        "dedupe_key": f"root-native-approval:{request_key}",
                         "recipient_id": project.feishu_chat_id,
                         "recipient_type": "chat_id",
                         "intent_type": "question",
@@ -7798,32 +8009,27 @@ class RootAgentEngine:
                         ),
                     },
                 )
-            except (Exception, asyncio.CancelledError):
-                if progress_suspended:
-                    self._resume_progress_after_interaction(project.id)
-                    progress_suspended = False
-                if interaction.status == "pending":
-                    interaction.status = "expired"
-                    interaction.resolution_source = "card_delivery_interrupted"
-                    self.session.add(interaction)
-                    self.session.commit()
-                with _PENDING_USER_REQUESTS_GUARD:
-                    if _PENDING_USER_REQUESTS.get(interaction.id) is pending:
-                        _PENDING_USER_REQUESTS.pop(interaction.id, None)
-                raise
-            else:
                 card_delivered = True
                 if owner_first:
                     self.store.set_turn(
                         project.id,
-                        turn_id=durable.active_turn_id,
+                        turn_id=request_turn_id,
                         status="owner_reviewing",
                         reason=f"AI Project Owner 正在审阅：{questions[0]['question']}",
                     )
 
-        try:
             if future.done():
                 return await future
+            if card_delivered and reply is not None:
+                if grant is not None and await self._apply_automatic_native_approval(
+                    project, interaction, questions, response_builder, request, reply,
+                    grant, card_message_id, project_turn_id=request_turn_id,
+                ):
+                    return None
+                if not reply.is_pending():
+                    return None
+                if future.done():
+                    return await future
             if card_delivered and owner_first:
                 try:
                     owner_result = await self._project_owner_decide(project, questions)
@@ -7839,16 +8045,15 @@ class RootAgentEngine:
                         approval=request,
                     )
                     if owner_response is not None:
-                        durable = self.store.ensure(project.id)
                         self.store.set_turn(
                             project.id,
-                            turn_id=durable.active_turn_id,
+                            turn_id=request_turn_id,
                             status="running",
                         )
                         return owner_response
                     self.store.set_turn(
                         project.id,
-                        turn_id=durable.active_turn_id,
+                        turn_id=request_turn_id,
                         status="waiting_user",
                         reason=questions[0]["question"],
                     )
@@ -7862,7 +8067,7 @@ class RootAgentEngine:
                 except Exception:
                     self.store.set_turn(
                         project.id,
-                        turn_id=durable.active_turn_id,
+                        turn_id=request_turn_id,
                         status="waiting_user",
                         reason=questions[0]["question"],
                     )
@@ -7886,19 +8091,33 @@ class RootAgentEngine:
                 )
             return await future
         finally:
-            if progress_suspended:
-                current_interaction = self.service.get_question_interaction(
-                    interaction.id
-                )
-                if (
-                    current_interaction is not None
-                    and current_interaction.status != "pending"
-                ):
-                    self._resume_progress_after_interaction(project.id)
             with _PENDING_USER_REQUESTS_GUARD:
-                current = _PENDING_USER_REQUESTS.get(interaction.id)
-                if current is pending:
-                    _PENDING_USER_REQUESTS.pop(interaction.id, None)
+                if _PENDING_USER_REQUESTS.get(interaction_id) is pending:
+                    _PENDING_USER_REQUESTS.pop(interaction_id, None)
+                other_pending = any(
+                    request.project_id == project_id
+                    for request in _PENDING_USER_REQUESTS.values()
+                )
+            if not future.done():
+                future.cancel()
+            try:
+                expired = self.service.expire_native_approval(
+                    interaction_id,
+                    request_key,
+                    resolution_source=(
+                        "native_request_closed" if card_delivered else "card_delivery_interrupted"
+                    ),
+                )
+                if expired and not other_pending:
+                    durable = self.store.ensure(project_id)
+                    if (
+                        durable.active_turn_id == request_turn_id
+                        and durable.status in {"owner_reviewing", "waiting_user"}
+                    ):
+                        self.store.set_turn(project_id, turn_id=request_turn_id, status="running")
+            finally:
+                if progress_suspended and self._progress.get(project_id) is progress_state:
+                    self._resume_progress_after_interaction(project_id)
 
     async def _request_user_input(
         self, project_id: str, request: UserInputRequest
@@ -8507,21 +8726,50 @@ class RootAgentEngine:
     async def _release_root(project_id: str, root: ProjectLeadRuntime) -> None:
         # Keep ownership until shutdown is confirmed. A failed close must not
         # allow a subsequent request to create a second writer.
+        while True:
+            with _ROOT_THREADS_GUARD:
+                handle = _ROOT_THREADS.get(project_id)
+                if handle is None or handle.runtime is not root:
+                    handle = None
+                    break
+                existing_close = handle.close_result
+                stop = _ROOT_STOPS.get(project_id)
+                if existing_close is None and stop is None:
+                    handle.closing = True
+                    handle.close_result = ConcurrentFuture()
+                    break
+            if existing_close is not None:
+                if await asyncio.shield(asyncio.wrap_future(existing_close)):
+                    return
+                raise RuntimeError("Cannot confirm previous provider stopped")
+            try:
+                await asyncio.shield(asyncio.wrap_future(stop))
+            except Exception:
+                # The command caller receives its failure separately.
+                pass
+        try:
+            if handle is None or handle.loop is asyncio.get_running_loop():
+                await root.close()
+            elif handle.loop.is_running():
+                pending = asyncio.run_coroutine_threadsafe(root.close(), handle.loop)
+                await asyncio.wrap_future(pending)
+            else:
+                raise RuntimeError("Cannot confirm previous provider stopped: its event loop is unavailable")
+        except BaseException:
+            if handle is not None:
+                with _ROOT_THREADS_GUARD:
+                    handle.close_result.set_result(False)
+                    handle.close_result = None
+            raise
         with _ROOT_THREADS_GUARD:
-            handle = _ROOT_THREADS.get(project_id)
-            if handle is not None and handle.runtime is root:
-                handle.closing = True
-        if handle is None or handle.loop is asyncio.get_running_loop():
-            await root.close()
-        elif handle.loop.is_running():
-            pending = asyncio.run_coroutine_threadsafe(root.close(), handle.loop)
-            await asyncio.wrap_future(pending)
-        else:
-            raise RuntimeError("Cannot confirm previous provider stopped: its event loop is unavailable")
-        with _ROOT_THREADS_GUARD:
-            handle = _ROOT_THREADS.get(project_id)
-            if handle is not None and handle.runtime is root and project_id not in _PROJECT_RESETTING:
-                _ROOT_THREADS.pop(project_id, None)
+            if handle is not None:
+                handle.close_result.set_result(True)
+                if (
+                    _ROOT_THREADS.get(project_id) is handle
+                    and handle.shutdown_round_id is None
+                    and project_id not in _PROJECT_RESETTING
+                ):
+                    _ROOT_THREADS.pop(project_id, None)
 
     @staticmethod
     def _project_display_name(project: Project) -> str:
@@ -8554,7 +8802,12 @@ def resolve_root_user_input(
         return False
     with _PENDING_USER_REQUESTS_GUARD:
         pending = _PENDING_USER_REQUESTS.get(interaction.id)
-    if pending is None or pending.project_id != interaction.project_id or pending.item_id != item_id:
+    if (
+        pending is None
+        or pending.project_id != interaction.project_id
+        or pending.item_id != item_id
+        or pending.interaction_id != interaction.id
+    ):
         return False
 
     selected: dict[str, str] = {}
@@ -8663,9 +8916,15 @@ async def close_root_threads() -> None:
                         project_id,
                         exc_info=True,
                     )
-            if handle.queue_stop is not None:
-                handle.queue_stop.set()
-            elif turn_id:
+            with _ROOT_THREADS_GUARD:
+                stop = _ROOT_STOPS.get(project_id)
+            if stop is not None:
+                try:
+                    await asyncio.shield(asyncio.wrap_future(stop))
+                except Exception:
+                    logger.warning("Explicit Root stop failed during shutdown: %s", project_id)
+                turn_id = handle.runtime.active_turn_id
+            if turn_id and handle.close_result is None:
                 await handle.runtime.interrupt(turn_id)
             if handoff is not None:
                 # The provider reader can clear active_turn_id before the
@@ -8735,40 +8994,40 @@ async def close_root_threads() -> None:
             logger.warning("Could not join Root host tasks before shutdown", exc_info=result)
 
     for project_id, handle in handles:
-        with _ROOT_THREADS_GUARD:
-            history_round_id = handle.shutdown_round_id
-            stop_round_id = handle.stop_round_id
-        if handle.engine is None or not history_round_id or history_round_id == stop_round_id:
-            continue
         try:
-            with Session(handle.engine.bind) as session:
-                if RootSessionStore(session).mark_shutdown_interrupted_for_recovery(
-                    project_id, history_round_id
+            with _ROOT_THREADS_GUARD:
+                still_owned = _ROOT_THREADS.get(project_id) is handle
+            if still_owned:
+                await RootAgentEngine._release_root(project_id, handle.runtime)
+        except Exception:
+            logger.warning("Failed to close root Agent thread", exc_info=True)
+        try:
+            with _ROOT_THREADS_GUARD:
+                history_round_id = handle.shutdown_round_id
+                if (
+                    handle.engine is not None and history_round_id
+                    and history_round_id != handle.stop_round_id
                 ):
-                    logger.warning(
-                        "Queued gracefully interrupted Root turn for restart recovery: %s",
-                        project_id,
-                    )
+                    with Session(handle.engine.bind) as session:
+                        RootSessionStore(session).mark_shutdown_interrupted_for_recovery(
+                            project_id, history_round_id
+                        )
         except Exception:
             logger.warning(
                 "Could not queue interrupted Root turn for restart recovery: %s",
                 project_id,
                 exc_info=True,
             )
-
-    with _ROOT_THREADS_GUARD:
-        _ROOT_THREADS.clear()
-    for _, handle in handles:
-        try:
-            if handle.loop is current:
-                await handle.runtime.close()
-            elif handle.loop.is_running():
-                pending = asyncio.run_coroutine_threadsafe(
-                    handle.runtime.close(), handle.loop
-                )
-                await asyncio.wrap_future(pending)
-        except Exception:
-            logger.warning("Failed to close root Agent thread", exc_info=True)
+        finally:
+            with _ROOT_THREADS_GUARD:
+                if _ROOT_THREADS.get(project_id) is handle:
+                    _ROOT_THREADS.pop(project_id, None)
+                stop = _ROOT_STOPS.get(project_id)
+            if stop is not None:
+                try:
+                    await asyncio.shield(asyncio.wrap_future(stop))
+                except Exception:
+                    logger.warning("Explicit Root stop failed during provider close: %s", project_id)
 
     with _PENDING_USER_REQUESTS_GUARD:
         pending_requests = list(_PENDING_USER_REQUESTS.values())

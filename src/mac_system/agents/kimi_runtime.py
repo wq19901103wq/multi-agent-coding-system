@@ -88,6 +88,7 @@ class KimiWireThread(ProjectLeadRuntime):
         self._closing = False
         self._sequence = 0
         self._prompt_id = None
+        self._prompt_start: asyncio.Event | None = None
         self._inbound = asyncio.Queue()
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
@@ -155,10 +156,17 @@ class KimiWireThread(ProjectLeadRuntime):
 
     async def _write(self, message):
         async with self._write_lock:
+            if message.get("method") == "prompt" and self._prompt_start is not None:
+                if self._prompt_start.is_set():
+                    return False
+                # No await before stdin.write. Interrupts after the write
+                # must cancel the provider's turn instead.
+                self._prompt_start = None
             if self._process is None or self._process.returncode is not None:
                 raise KimiWireError("Kimi process is not running")
             self._process.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
             await self._process.stdin.drain()
+            return True
 
     async def _request(self, method, params=None):
         request_id = self._next_id()
@@ -221,12 +229,21 @@ class KimiWireThread(ProjectLeadRuntime):
         if output_schema is not None:
             raise KimiWireError("Kimi Wire does not support native output schemas")
         async with self._turn_lock:
-            if (self._process is None or self._process.returncode is not None
-                    or (self._reader is not None and self._reader.done())):
-                # Recover only before submitting a new request. resume_thread
-                # stops the old writers and keeps the native session; never
-                # replay a prompt that may already have executed tools.
-                await self.resume_thread(self.thread_id or str(uuid4()))
+            start_cancelled = self._prompt_start = asyncio.Event()
+            try:
+                if (self._process is None or self._process.returncode is not None
+                        or (self._reader is not None and self._reader.done())):
+                    # Reconnect before submitting a new request, without
+                    # replaying a prompt that may have executed tools.
+                    await self.resume_thread(self.thread_id or str(uuid4()))
+            except Exception:
+                if not start_cancelled.is_set():
+                    raise
+            finally:
+                self._prompt_start = None
+            if start_cancelled.is_set():
+                return TurnResult(self.thread_id or "", "", "interrupted", None, ())
+            self._prompt_start = start_cancelled
             self.active_turn_id = str(uuid4())
             turn_id = self.active_turn_id
             self._terminal.clear()
@@ -244,8 +261,11 @@ class KimiWireThread(ProjectLeadRuntime):
             self._prompt_id = self._next_id()
             try:
                 await self.report_turn(events)
-                await self._write({"id": self._prompt_id, "method": "prompt",
-                                   "params": {"user_input": text}})
+                prompt = {"id": self._prompt_id, "method": "prompt",
+                          "params": {"user_input": text}}
+                if start_cancelled.is_set() or not await self._write(prompt):
+                    await self.report_turn(events, terminal={"id": turn_id, "status": "interrupted"})
+                    return TurnResult(self.thread_id, turn_id, "interrupted", None, tuple(events))
                 while True:
                     try:
                         message = await asyncio.wait_for(
@@ -332,6 +352,7 @@ class KimiWireThread(ProjectLeadRuntime):
                             requests.remove(task)
                             task.result()
             finally:
+                self._prompt_start = None
                 self.active_turn_id = None
                 if self._mcp:
                     await self._mcp.cancel_and_wait()
@@ -409,10 +430,13 @@ class KimiWireThread(ProjectLeadRuntime):
         await self._request("steer", {"user_input": text})
 
     async def interrupt(self, turn_id=None):
+        if self.active_turn_id and turn_id is not None and turn_id != self.active_turn_id:
+            raise KimiWireError("Kimi turn changed before interrupt")
+        if self._prompt_start is not None:
+            self._prompt_start.set()
+            return True
         if not self.active_turn_id:
             return True
-        if turn_id is not None and turn_id != self.active_turn_id:
-            raise KimiWireError("Kimi turn changed before interrupt")
         await self._request("cancel")
         try:
             await asyncio.wait_for(self._terminal.wait(), self.request_timeout_seconds)

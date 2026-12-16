@@ -8,6 +8,7 @@ from mac_system.config import get_settings
 
 # Import models so SQLModel.metadata is populated for migrations and create_all.
 import mac_system.models  # noqa: F401
+from mac_system.models import FeishuCallbackGate
 
 _settings = get_settings()
 _is_sqlite = _settings.database_url.startswith("sqlite")
@@ -177,6 +178,9 @@ def _run_migrations(engine) -> None:
 
 def init_db() -> None:
     _run_migrations(_engine)
+    with session_scope() as session:
+        if session.get(FeishuCallbackGate, 1) is None:
+            session.add(FeishuCallbackGate())
 
 
 def get_session() -> Generator[Session, None, None]:

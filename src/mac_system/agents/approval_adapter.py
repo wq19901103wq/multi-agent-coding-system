@@ -40,6 +40,9 @@ class ApprovalRequest:
     resolution: Callable[..., tuple[str, str]]
     automatic: Callable[[dict[str, dict]], str | None] | None = None
     file_scope: tuple[str, str, str] | None = None
+    authorization: Callable[[Any, str], dict[str, str] | None] | None = None
+    matches_grant: Callable[[dict[str, Any]], bool] | None = None
+    owner_eligible: bool = True
 
 
 def command_labels(provider_name: str) -> dict[str, tuple[str, str]]:

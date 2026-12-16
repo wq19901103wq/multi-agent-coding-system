@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from multiprocessing.connection import Connection
-from typing import Any
+from typing import Any, Callable, Coroutine
 
 from mac_system.agents.orchestrator import AgentOrchestrator
 from mac_system.agents.runtime import build_agent_runtime
@@ -31,6 +31,18 @@ from mac_system.feishu.accounts import (
     create_feishu_bridge,
     get_feishu_bot_account,
 )
+from mac_system.feishu.callback_inbox import (
+    Callback,
+    FeishuCallbacksPaused,
+    admit_callback,
+    begin_callback,
+    callback_receipt_id,
+    claim_callback,
+    complete_callback,
+    fail_callback,
+    queued_callback_ids,
+    record_callback_processed,
+)
 from datetime import datetime, timezone
 
 from mac_system.feishu.handlers import (
@@ -38,6 +50,7 @@ from mac_system.feishu.handlers import (
     _deliver_to_root,
     _is_emergency_request,
     handle_card_action,
+    handle_question_selection_callback,
     handle_text_message,
 )
 from mac_system.feishu import ws_status
@@ -322,6 +335,8 @@ class FeishuWebSocketClient:
         self._message_connection: Connection | None = None
         self._message_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._scheduled_callbacks: set[str] = set()
+        self._scheduled_callback_lock = threading.Lock()
         # Opportunistically serialize ordinary turns from the same user.  A
         # turn may launch a multi-minute Agent run, so later turns must be
         # allowed through when this lock is already busy; durable interaction
@@ -437,57 +452,60 @@ class FeishuWebSocketClient:
         asyncio.set_event_loop(loop)
         lark.ws.client.loop = loop
 
-        def _run_handler_in_thread(coro: Any) -> None:
-            """Run an async handler in its own thread/loop so the WS loop stays free."""
-            def runner() -> None:
-                handler_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(handler_loop)
-                try:
-                    handler_loop.run_until_complete(coro)
-                finally:
-                    handler_loop.close()
-
-            threading.Thread(target=runner, daemon=True).start()
-
         def on_message(event: P2ImMessageReceiveV1) -> None:
             msg = _parse_text_message(event)
             event_id = event.header.event_id if event.header else None
-            logger.info(
-                "[Feishu WS:%s] received text message open_id=%s text=%s",
-                self.account.id,
-                msg.open_id,
-                msg.text,
-            )
-            _run_handler_in_thread(self._handle_message(msg, event_id))
+            receipt_id = callback_receipt_id(msg, event_id)
+            with session_scope() as session:
+                admission = admit_callback(
+                    session, self.account.id, event_id, msg, background=True
+                )
+            if admission == "queued":
+                self._start_queued_callback(receipt_id)
+            elif admission in {"busy", "uncertain"}:
+                raise RuntimeError("Feishu message has an unfinished receipt")
 
         def on_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerResponse:
             action = _parse_button_action(event)
             event_id = event.header.event_id if event.header else None
-            logger.info(
-                "[Feishu WS:%s] received card action open_id=%s approval_id=%s action=%s",
-                self.account.id,
-                action.open_id,
-                action.approval_id,
-                action.action,
-            )
-            # Option selection should update the card in-place and not show a toast.
-            # Run synchronously so we can return the updated card in the response.
-            if action.action == "select_question_option":
-                coro = self._handle_card_action(action, event_id)
-                try:
-                    card = self._run_sync(coro)
-                except Exception:
-                    logger.exception("Failed to handle select_question_option")
-                    return P2CardActionTriggerResponse()
-                if card:
-                    return P2CardActionTriggerResponse({"card": {"type": "raw", "data": card}})
+            try:
+                receipt_id = callback_receipt_id(action, event_id)
+            except ValueError:
+                return P2CardActionTriggerResponse(
+                    {"toast": {"type": "error", "content": "飞书未提供操作标识，这次操作未接收。"}}
+                )
+            synchronous = action.action == "select_question_option"
+            claim_id = uuid.uuid4().hex
+            try:
+                with session_scope() as session:
+                    admission = admit_callback(
+                        session, self.account.id, event_id, action,
+                        background=not synchronous, claim_id=claim_id,
+                    )
+                if synchronous and admission in {"claimed", "duplicate"}:
+                    # Preserve the in-place update in the original card callback.
+                    response = self._run_sync(
+                        lambda: self._process_question_selection(
+                            action, receipt_id, event_id,
+                            claim_id if admission == "claimed" else None,
+                        )
+                    )
+                    return P2CardActionTriggerResponse(response)
+            except FeishuCallbacksPaused:
+                return P2CardActionTriggerResponse(
+                    {"toast": {"type": "warning", "content": "服务维护中，这次操作未接收，请稍后重试。"}}
+                )
+            except (Exception, asyncio.CancelledError):
+                self._fail_callback(receipt_id, claim_id)
+                raise
+            if admission in {"busy", "uncertain"}:
+                return P2CardActionTriggerResponse(
+                    {"toast": {"type": "warning", "content": "这次操作尚未确认完成，请查看项目状态。"}}
+                )
+            if admission == "queued":
+                self._start_queued_callback(receipt_id)
+            if synchronous or action.action == "conversation_clarification":
                 return P2CardActionTriggerResponse()
-
-            if action.action == "conversation_clarification":
-                _run_handler_in_thread(self._handle_card_action(action, event_id))
-                return P2CardActionTriggerResponse()
-
-            _run_handler_in_thread(self._handle_card_action(action, event_id))
             return P2CardActionTriggerResponse(
                 {"toast": {"type": "success", "content": "已收到"}}
             )
@@ -517,6 +535,8 @@ class FeishuWebSocketClient:
         cli.on_reconnecting = _on_reconnecting
         cli.on_reconnected = _on_reconnected
 
+        self._resume_queued_callbacks()
+
         status_poller = threading.Thread(
             target=self._poll_connection_status,
             args=(cli,),
@@ -537,6 +557,84 @@ class FeishuWebSocketClient:
                 break
             logger.warning("Feishu WS disconnected, retrying in 5s...")
             time.sleep(5)
+
+    def _resume_queued_callbacks(self) -> None:
+        try:
+            with session_scope() as session:
+                event_ids = queued_callback_ids(session, self.account.id)
+        except Exception:
+            logger.exception("Feishu callback scan failed account=%s", self.account.id)
+            return
+        for event_id in event_ids:
+            self._start_queued_callback(event_id)
+
+    def _start_queued_callback(self, receipt_id: str) -> None:
+        with self._scheduled_callback_lock:
+            if receipt_id in self._scheduled_callbacks:
+                return
+            self._scheduled_callbacks.add(receipt_id)
+
+        def runner() -> None:
+            claim_id = uuid.uuid4().hex
+            try:
+                with session_scope() as session:
+                    claimed = claim_callback(session, self.account.id, receipt_id, claim_id)
+                if claimed is not None:
+                    callback, event_id = claimed
+                    asyncio.run(self._process_callback(callback, receipt_id, event_id, claim_id))
+            except (Exception, asyncio.CancelledError):
+                self._fail_callback(receipt_id, claim_id)
+                logger.exception("Feishu callback unfinished account=%s", self.account.id)
+            finally:
+                with self._scheduled_callback_lock:
+                    self._scheduled_callbacks.discard(receipt_id)
+
+        try:
+            threading.Thread(target=runner, daemon=True).start()
+        except Exception:
+            with self._scheduled_callback_lock:
+                self._scheduled_callbacks.discard(receipt_id)
+            logger.exception("Feishu callback dispatch failed account=%s", self.account.id)
+
+    def _fail_callback(self, receipt_id: str, claim_id: str) -> None:
+        try:
+            with session_scope() as session:
+                fail_callback(session, self.account.id, receipt_id, claim_id)
+        except Exception:
+            logger.exception("Feishu callback cleanup failed account=%s", self.account.id)
+
+    async def _process_callback(
+        self, callback: Callback, receipt_id: str, event_id: str | None, claim_id: str,
+    ) -> None:
+        audit_id = event_id or receipt_id
+        claim = (receipt_id, claim_id)
+        if isinstance(callback, TextMessage):
+            handled = await self._handle_message(callback, audit_id, claim=claim)
+        else:
+            await self._handle_card_action(callback, audit_id, claim=claim)
+            handled = True
+        with session_scope() as session:
+            if not handled:
+                if not begin_callback(
+                    session, self.account.id, receipt_id, claim_id, commit=False,
+                ):
+                    raise RuntimeError("Feishu callback claim is unavailable")
+                service = ProjectService(session, bot_account_id=self.account.id)
+                record_callback_processed(service, callback, audit_id, commit=False)
+            complete_callback(session, self.account.id, receipt_id, claim_id)
+
+    def _begin_claim(self, service: ProjectService, claim: tuple[str, str]) -> None:
+        if not begin_callback(service.session, self.account.id, *claim):
+            raise RuntimeError("Feishu callback claim is unavailable")
+
+    async def _process_question_selection(
+        self, action: ButtonAction, receipt_id: str, event_id: str | None, claim_id: str | None,
+    ) -> dict[str, Any] | None:
+        with session_scope() as session:
+            service = ProjectService(session, bot_account_id=self.account.id)
+            return handle_question_selection_callback(
+                service, action, receipt_id, event_id, claim_id,
+            )
 
     def _poll_connection_status(self, cli: Any) -> None:
         """Publish WS connection state for /health and notice long offline windows.
@@ -580,6 +678,7 @@ class FeishuWebSocketClient:
                 )
             except Exception:
                 logger.warning("Failed to write WS status", exc_info=True)
+            self._resume_queued_callbacks()
             self._stop_event.wait(5)
 
     def _notify_offline_window(
@@ -686,7 +785,10 @@ class FeishuWebSocketClient:
         except Exception:
             logger.exception("Failed to persist Feishu event log")
 
-    async def _handle_message(self, msg: TextMessage, event_id: str | None = None) -> None:
+    async def _handle_message(
+        self, msg: TextMessage, event_id: str | None = None, *,
+        claim: tuple[str, str] | None = None,
+    ) -> bool:
         # A cancellation command must always be able to interrupt a long-running
         # handler.  Ordinary turns take the per-user lock only when it is free:
         # once a prior turn launches an Agent, later status questions,
@@ -726,7 +828,7 @@ class FeishuWebSocketClient:
                         "[Feishu WS] ignoring group message without @bot (bot_open_id=%s)",
                         bot_open_id,
                     )
-                    return
+                    return False
                 msg.is_at_bot = bool(mentioned_by_list or mentioned_by_text)
                 msg.text = _strip_mention_placeholders(msg.text)
                 msg.is_command = msg.text.startswith("/")
@@ -753,7 +855,7 @@ class FeishuWebSocketClient:
                     feishu_created_at=msg.created_at,
                     status="received",
                 )
-                if event_id and ctx.service.is_event_processed(event_id):
+                if claim is None and event_id and ctx.service.is_event_processed(event_id):
                     logger.info("[Feishu WS] skipping duplicate message event_id=%s", event_id)
                     self._log_feishu_event(
                         service,
@@ -768,27 +870,33 @@ class FeishuWebSocketClient:
                         feishu_created_at=msg.created_at,
                         status="duplicate",
                     )
-                    return
-                if event_id and service:
+                    return False
+                if claim is not None:
+                    self._begin_claim(ctx.service, claim)
+                elif event_id and service:
                     service.mark_event_processed(event_id, "message")
                 await handle_text_message(ctx, msg)
-                self._log_feishu_event(
-                    service,
-                    open_id=msg.open_id,
-                    chat_id=msg.chat_id,
-                    chat_type=msg.chat_type,
-                    event_type="message",
-                    event_id=event_id,
-                    message_id=msg.message_id,
-                    text=msg.text,
-                    action=None,
-                    feishu_created_at=msg.created_at,
-                    status="processed",
-                )
+                if claim is not None:
+                    record_callback_processed(ctx.service, msg, event_id or claim[0])
+                else:
+                    self._log_feishu_event(
+                        service,
+                        open_id=msg.open_id,
+                        chat_id=msg.chat_id,
+                        chat_type=msg.chat_type,
+                        event_type="message",
+                        event_id=event_id,
+                        message_id=msg.message_id,
+                        text=msg.text,
+                        action=None,
+                        feishu_created_at=msg.created_at,
+                        status="processed",
+                    )
                 if msg.created_at and service:
                     self._update_event_watermark(
                         service, msg.chat_id or msg.open_id, msg.open_id, msg.created_at
                     )
+                return True
         except Exception as exc:
             logger.exception("Failed to handle Feishu text message")
             self._log_feishu_event(
@@ -805,11 +913,17 @@ class FeishuWebSocketClient:
                 status="error",
                 detail=str(exc)[:500],
             )
+            if claim is not None:
+                raise
+            return False
         finally:
             if lock_acquired and lock:
                 lock.release()
 
-    async def _handle_card_action(self, action: ButtonAction, event_id: str | None = None) -> dict[str, Any] | None:
+    async def _handle_card_action(
+        self, action: ButtonAction, event_id: str | None = None, *,
+        claim: tuple[str, str] | None = None,
+    ) -> dict[str, Any] | None:
         # Card actions are idempotently claimed by their Approval/Interaction
         # records.  They must not hold the per-user text-message lock: a
         # confirmation can launch a multi-minute Agent tick, during which the
@@ -840,7 +954,7 @@ class FeishuWebSocketClient:
                     status="received",
                     detail=audit_detail,
                 )
-                if event_id and ctx.service.is_event_processed(event_id):
+                if claim is None and event_id and ctx.service.is_event_processed(event_id):
                     logger.info("[Feishu WS] skipping duplicate card event_id=%s", event_id)
                     self._log_feishu_event(
                         service,
@@ -857,23 +971,28 @@ class FeishuWebSocketClient:
                         detail=audit_detail,
                     )
                     return None
-                if event_id and service:
+                if claim is not None:
+                    self._begin_claim(ctx.service, claim)
+                elif event_id and service:
                     service.mark_event_processed(event_id, "card")
                 result = await handle_card_action(ctx, action)
-                self._log_feishu_event(
-                    service,
-                    open_id=action.open_id,
-                    chat_id=action.chat_id,
-                    chat_type=action.chat_type,
-                    event_type="card",
-                    event_id=event_id,
-                    message_id=action.message_id,
-                    text=None,
-                    action=action.action,
-                    feishu_created_at=action.created_at,
-                    status="processed",
-                    detail=audit_detail,
-                )
+                if claim is not None:
+                    record_callback_processed(ctx.service, action, event_id or claim[0])
+                else:
+                    self._log_feishu_event(
+                        service,
+                        open_id=action.open_id,
+                        chat_id=action.chat_id,
+                        chat_type=action.chat_type,
+                        event_type="card",
+                        event_id=event_id,
+                        message_id=action.message_id,
+                        text=None,
+                        action=action.action,
+                        feishu_created_at=action.created_at,
+                        status="processed",
+                        detail=audit_detail,
+                    )
                 if action.created_at and service:
                     self._update_event_watermark(
                         service, action.chat_id or action.open_id, action.open_id, action.created_at
@@ -895,28 +1014,21 @@ class FeishuWebSocketClient:
                 status="error",
                 detail=str(exc)[:500],
             )
+            if claim is not None:
+                raise
             return None
         finally:
             if lock:
                 lock.release()
 
-    def _run_sync(self, coro: Any) -> Any:
+    def _run_sync(self, callback: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
         """Run an async coroutine synchronously in a fresh event loop/thread.
 
         Used for card actions that must return a response (e.g. card update).
         """
 
-        def runner() -> Any:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                return loop.run_until_complete(coro)
-            finally:
-                loop.close()
-
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(runner)
+            future = executor.submit(lambda: asyncio.run(callback()))
             return future.result(timeout=10.0)
 
     def _handler_context(self, msg: TextMessage | None = None) -> Any:

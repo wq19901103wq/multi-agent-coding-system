@@ -15,7 +15,8 @@ import logging
 import os
 import random
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from pathlib import Path
@@ -26,10 +27,25 @@ from mac_system.agents.codex_approvals import codex_request
 from mac_system.agents.process_lifecycle import stop_process_tree
 from mac_system.agents.proxy_recovery import recover_dead_proxy_nodes
 from mac_system.agents.root_runtime import (
+    NativeApprovalReply, NativeApprovalHandler,
     AgentEvent, DynamicTool, EventHandler, EventKind, JsonObject, ProjectLeadRuntime,
     ProjectLeadRuntimeError, ServerRequestHandler, ToolContext, TurnResult,
     _DELEGATION_GUIDANCE, _isolated_project_process_env,
 )
+
+_NATIVE_APPROVAL_METHODS = frozenset({
+    "item/commandExecution/requestApproval",
+    "item/fileChange/requestApproval",
+    "item/permissions/requestApproval",
+})
+
+
+@dataclass
+class _LiveApprovalRequest:
+    message: JsonObject
+    task: asyncio.Task[None] | None = None
+    write_started: bool = False
+
 
 logger = logging.getLogger(__name__)
 _APP_SERVER_STREAM_LIMIT = 16 * 1024 * 1024
@@ -462,6 +478,8 @@ class CodexAppServerThread(ProjectLeadRuntime):
         # separate queues and racing two ``get`` tasks can drop one message
         # when both become ready in the same loop iteration.
         self._inbound: asyncio.Queue[JsonObject] = asyncio.Queue()
+        self._live_approval_requests: dict[int | str, _LiveApprovalRequest] = {}
+        self._seen_approval_requests: dict[int | str, str] = {}
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
         self._turn_lock = asyncio.Lock()
@@ -620,6 +638,8 @@ class CodexAppServerThread(ProjectLeadRuntime):
             await self._close()
 
     async def _close(self) -> None:
+        self._discard_approval_requests()
+        self._seen_approval_requests.clear()
         if self._native_proxy_recovery_task is not None:
             self._native_proxy_recovery_task.cancel()
         process = self._process
@@ -1081,6 +1101,11 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 params = params if isinstance(params, dict) else {}
 
                 if "id" in message:
+                    approval = None
+                    if self._tracks_native_approval(method, params):
+                        approval = self._live_approval_requests.get(message["id"])
+                        if approval is None or approval.message is not message:
+                            continue
                     if self._native_proxy_recovery_task is not None:
                         self._native_proxy_recovery_task.cancel()
                     request_thread_id = str(
@@ -1102,9 +1127,13 @@ class CodexAppServerThread(ProjectLeadRuntime):
                     # coding-agent runs, otherwise nominally parallel tool calls
                     # become serialized in MAC's transport layer.
                     task = asyncio.create_task(
-                        self._answer_server_request(message["id"], method, params),
+                        self._answer_live_approval(approval)
+                        if approval is not None
+                        else self._answer_server_request(message["id"], method, params),
                         name=f"mac-codex-server-request-{message['id']}",
                     )
+                    if approval is not None:
+                        approval.task = task
                     request_tasks.add(task)
                     task.add_done_callback(request_tasks.discard)
                     continue
@@ -1227,6 +1256,116 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 task.cancel()
             if pending_requests:
                 await asyncio.gather(*pending_requests, return_exceptions=True)
+
+    def _tracks_native_approval(self, method: str, params: Any) -> bool:
+        return (
+            method in _NATIVE_APPROVAL_METHODS
+            and isinstance(self.server_request_handler, NativeApprovalHandler)
+            and isinstance(params, dict)
+            and bool(self.thread_id)
+            and params.get("threadId") == self.thread_id
+            and isinstance(params.get("turnId"), str)
+            and bool(params["turnId"])
+        )
+
+    def _discard_approval_requests(self, *, keep_turn: str | None = None) -> None:
+        for request_id, approval in list(self._live_approval_requests.items()):
+            if keep_turn is None or approval.message["params"]["turnId"] != keep_turn:
+                self._discard_approval_request(request_id)
+
+    def _discard_approval_request(self, request_id: int | str) -> None:
+        approval = self._live_approval_requests.pop(request_id, None)
+        if approval is not None and approval.task is not None and not approval.write_started:
+            approval.task.cancel()
+
+    async def _answer_live_approval(self, approval: _LiveApprovalRequest) -> None:
+        request_id = approval.message["id"]
+        params = approval.message["params"]
+        process = self._process
+        handler = self.server_request_handler
+        assert isinstance(handler, NativeApprovalHandler)
+
+        def is_pending() -> bool:
+            return (
+                not approval.write_started
+                and self._live_approval_requests.get(request_id) is approval
+                and process is not None and self._process is process
+                and process.returncode is None and process.stdin is not None
+                and not process.stdin.is_closing()
+                and params["threadId"] == self.thread_id
+                and params["turnId"] == self.active_turn_id
+            )
+
+        def encode(payload: JsonObject) -> bytes:
+            message = {"jsonrpc": "2.0", "id": request_id, **payload}
+            return (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+        async def write(payload: JsonObject) -> None:
+            async with self._write_lock:
+                if is_pending():
+                    approval.write_started = True
+                    process.stdin.write(encode(payload))
+                    await process.stdin.drain()
+
+        async def send(
+            result: JsonObject,
+            submit: Callable[[Callable[[], None]], bool],
+            confirm: Callable[[], None],
+        ) -> bool:
+            data = encode({"result": result})
+            async with self._write_lock:
+                if not is_pending():
+                    return False
+                writer = process.stdin
+                low, high = writer.transport.get_write_buffer_limits()
+
+                def write_to_transport() -> None:
+                    approval.write_started = True
+                    writer.write(data)
+
+                async def flush_and_confirm() -> None:
+                    # drain() surfaces deferred write errors. With both water
+                    # marks at zero it also waits for all buffered bytes.
+                    await asyncio.wait_for(writer.drain(), self.request_timeout_seconds)
+                    if writer.transport.get_write_buffer_size():
+                        raise OSError("Codex approval response did not leave the write buffer")
+                    confirm()
+
+                writer.transport.set_write_buffer_limits(high=0, low=0)
+                try:
+                    if not submit(write_to_transport):
+                        return False
+                    sending = asyncio.create_task(flush_and_confirm())
+                    try:
+                        await asyncio.shield(sending)
+                    except asyncio.CancelledError:
+                        # The turn may end while drain is unwinding. Preserve
+                        # its transport outcome before the caller releases its
+                        # database session. Never retry the request.
+                        await sending
+                        raise
+                    return True
+                finally:
+                    writer.transport.set_write_buffer_limits(high=high, low=low)
+
+        try:
+            if not is_pending():
+                return
+            result = await handler.on_approval(
+                codex_request(approval.message["method"], params), NativeApprovalReply(is_pending, send)
+            )
+            if result is not None:
+                await write({"result": result})
+        except Exception as exc:
+            logger.warning("Codex native approval response failed for request %s", request_id, exc_info=True)
+            if is_pending():
+                try:
+                    await write({"error": {"code": -32603, "message": str(exc)}})
+                except Exception:
+                    logger.warning("Could not report Codex approval response failure", exc_info=True)
+        finally:
+            if self._live_approval_requests.get(request_id) is approval:
+                self._live_approval_requests.pop(request_id, None)
 
     async def _answer_server_request(
         self, request_id: Any, method: str, params: JsonObject
@@ -1377,6 +1516,11 @@ class CodexAppServerThread(ProjectLeadRuntime):
             self._turn_event_generation += 1
             self.active_turn_id = _event_turn_id(method, params)
             self._turn_terminal_event.clear()
+            self._discard_approval_requests(keep_turn=self.active_turn_id)
+            self._seen_approval_requests = {
+                request_id: turn_id for request_id, turn_id in self._seen_approval_requests.items()
+                if turn_id == self.active_turn_id
+            }
         elif method == "turn/completed":
             self._turn_event_generation += 1
             completed_turn_id = _event_turn_id(method, params)
@@ -1385,6 +1529,13 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 if self._mcp is not None:
                     self._mcp.cancel_pending()
                 self._turn_terminal_event.set()
+                self._discard_approval_requests()
+        elif method == "serverRequest/resolved":
+            request_id = params.get("requestId")
+            if isinstance(request_id, (int, str)):
+                approval = self._live_approval_requests.get(request_id)
+                if approval is not None and approval.message["params"]["threadId"] == event_thread_id:
+                    self._discard_approval_request(request_id)
 
     async def _execute_tool_request(self, request_id: Any, params: JsonObject) -> None:
         name = params.get("tool")
@@ -1512,13 +1663,26 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 if not isinstance(message, dict):
                     continue
                 if "method" in message:
-                    self._observe_notification(message)
+                    if "id" in message:
+                        params = message.get("params")
+                        if self._tracks_native_approval(message["method"], params):
+                            request_id = message["id"]
+                            if (
+                                not isinstance(request_id, (int, str))
+                                or request_id in self._seen_approval_requests
+                            ):
+                                continue
+                            self._seen_approval_requests[request_id] = params["turnId"]
+                            self._live_approval_requests[request_id] = _LiveApprovalRequest(message)
+                    else:
+                        self._observe_notification(message)
                     await self._inbound.put(message)
                     continue
                 request_id = message.get("id")
                 future = self._pending.get(request_id)
                 if future is not None and not future.done():
                     future.set_result(message)
+            self._discard_approval_requests()
             await self._process.wait()
             await asyncio.sleep(0)
             stderr = "\n".join(self._stderr_lines)
@@ -1541,6 +1705,8 @@ class CodexAppServerThread(ProjectLeadRuntime):
             await self._inbound.put(
                 {"method": _PROCESS_CLOSED_METHOD, "params": {"error": str(exc)}}
             )
+        finally:
+            self._discard_approval_requests()
 
     async def _drain_stderr(self) -> None:
         """Continuously drain stderr so a verbose app-server cannot deadlock."""

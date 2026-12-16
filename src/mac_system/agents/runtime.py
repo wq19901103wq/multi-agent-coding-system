@@ -11,7 +11,6 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable
-from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -435,21 +434,11 @@ class AgentRuntime(ABC):
         """Return model-visible, non-secret provider selection metadata."""
         return {provider: {} for provider in self.available_providers()}
 
-    def resolve_worker_model(self, provider: str, requested: str | None = None) -> str | None:
-        """Only accept a model advertised for this worker and its current route."""
-        profile = self.provider_profiles().get(provider, {})
-        if requested is None:
-            return profile.get("model") if profile.get("models") else None
-        if not isinstance(requested, str) or requested not in profile.get("models", ()):
-            raise ValueError("Model unavailable for this assignee. Choose an exact id from profile.models.")
-        return requested
-
 
 class _ProcessRuntime(AgentRuntime):
     """All worker instances share task IDs so a different instance can cancel a task."""
 
     _processes: dict[str, asyncio.subprocess.Process]
-    model: str | None = None
 
     def cancel(self, task_id: str) -> None:
         proc = self._processes.pop(task_id, None)
@@ -988,14 +977,7 @@ class RuntimeRouter(AgentRuntime):
         provider = preferred_provider or self.provider_for(agent_type)
         logger.info("runtime route agent_type=%s provider=%s", agent_type, provider)
         try:
-            worker = self.providers[provider]
-            if (requested := kwargs.pop("model", None)) is not None:
-                model = self.resolve_worker_model(provider, requested)
-                # Bind this invocation only. Keep the shared process registry for cancellation.
-                if model != getattr(worker, "model", None):
-                    worker = copy(worker)
-                    worker.model = model
-            result = await worker.execute(agent_type, *args, **kwargs)
+            result = await self.providers[provider].execute(agent_type, *args, **kwargs)
             self._attach_runtime_attempts(
                 result,
                 [self._runtime_attempt(provider, result)],
@@ -1083,7 +1065,7 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
             raise ValueError(
                 f"Configured runtime provider is unavailable for {agent}: {selected}"
             )
-    profile_fields = ("description", "mode", "provider")
+    profile_fields = ("description", "mode", "model", "provider")
     provider_profiles = {
         provider: {
             field: runtime_cfg.get(provider, {}).get(field)
@@ -1092,17 +1074,16 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
         }
         for provider in providers
     }
-    for name, worker in providers.items():
-        if not worker.model:
-            continue
-        worker.model, alternate = ds_worker_models(
-            settings, name, worker.model, agent_config.get("worker_models_by_endpoint", {})
-        )
-        alternate = runtime_cfg.get(name, {}).get("alternate_model") or alternate
-        models = [worker.model]
-        if isinstance(alternate, str) and alternate.strip() and alternate.strip() != worker.model:
-            models.append(alternate.strip())
-        provider_profiles[name].update(model=worker.model, models=models)
+    # Only override the Flash defaults of workers on the configured endpoint.
+    by_endpoint = agent_config.get("worker_models_by_endpoint", {})
+    for name, field in (("claude_code", "claude_model"), ("dsh", "model")):
+        worker = providers.get(name)
+        current = getattr(worker, field, None)
+        if current:
+            model, _ = ds_worker_models(settings, name, current, by_endpoint)
+            if model != current:
+                setattr(worker, field, model)
+                provider_profiles[name]["model"] = model
     return RuntimeRouter(
         providers,
         assignments,

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from sqlalchemy import delete, func, literal_column
-from sqlmodel import Session, select
+from sqlmodel import Session, select, update
 
 from mac_system.agents.lead_adapters import (
     ASYNC_CARD_PROVIDER, DEFAULT_LEAD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, worker_display,
@@ -21,6 +21,7 @@ from mac_system.models import (
     RootAgentSession,
     DynamicToolCall,
     EventLog,
+    NotificationOutbox,
     Project,
     ProjectDecision,
     ProjectHistoryRound,
@@ -220,15 +221,27 @@ class RootSessionStore:
                 self.session.add(history)
         self.session.add(project)
         self.session.add(row)
-        self.session.commit()
-        return row
+        return self.set_turn(project_id, turn_id=None, status="idle")
 
-    def finish_provider_handoff(self, project_id: str, status: str) -> None:
+    def finish_provider_handoff(
+        self, project_id: str, status: str, *, commit: bool = True,
+    ) -> None:
         row = self.ensure(project_id)
-        if row.provider_handoff:
+        if (row.provider_handoff or {}).get("status") == "pending":
             row.provider_handoff = {**row.provider_handoff, "status": status}
             self.session.add(row)
-            self.session.commit()
+            if status == "interrupted":
+                self.session.exec(
+                    update(NotificationOutbox)
+                    .where(
+                        NotificationOutbox.project_id == project_id,
+                        NotificationOutbox.dedupe_key == f"provider-handoff:{row.provider_handoff['id']}",
+                        NotificationOutbox.status.in_(["pending", "failed", "sending"]),
+                    )
+                    .values(status="cancelled", updated_at=_now())
+                )
+            if commit:
+                self.session.commit()
 
     def set_turn(
         self,

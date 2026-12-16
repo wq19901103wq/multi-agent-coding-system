@@ -711,6 +711,30 @@ class ProcessedEvent(SQLModel, table=True):
     created_at: datetime = SQLField(default_factory=datetime.utcnow)
 
 
+class FeishuCallbackGate(SQLModel, table=True):
+    __tablename__ = "feishu_callback_gate"
+
+    id: int = SQLField(default=1, primary_key=True)
+    paused: bool = False
+
+
+class FeishuCallbackReceipt(SQLModel, table=True):
+    __tablename__ = "feishu_callback_receipts"
+
+    bot_account_id: str = SQLField(primary_key=True)
+    event_id: str = SQLField(primary_key=True)
+    event_type: str
+    provider_event_id: Optional[str] = None
+    background: bool = False
+    status: str = SQLField(index=True)
+    worker_pid: Optional[int] = None
+    worker_created_at: Optional[float] = None
+    claim_id: Optional[str] = None
+    payload: Optional[dict] = SQLField(default=None, sa_column=Column(JSON))
+    created_at: datetime = SQLField(default_factory=datetime.utcnow)
+    processing_started_at: Optional[datetime] = None
+
+
 class FeishuEventLog(SQLModel, table=True):
     __tablename__ = "feishu_event_logs"
 

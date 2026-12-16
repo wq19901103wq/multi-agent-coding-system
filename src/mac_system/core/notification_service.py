@@ -7,6 +7,7 @@ from typing import Any
 from datetime import datetime
 
 import httpx
+from sqlalchemy import func
 from sqlmodel import select, update
 
 from mac_system.core.project_service import ProjectService
@@ -204,11 +205,18 @@ async def deliver_card(
                     if not changed.rowcount:
                         return None
                 await asyncio.sleep(0.5)
+                status = service.session.exec(
+                    select(NotificationOutbox.status).where(NotificationOutbox.id == claimed.id)
+                ).one()
+                if status != "sending":
+                    return None
     except Exception as exc:
         retryable = is_retryable_delivery_error(exc)
-        service.finish_notification(
+        finished = service.finish_notification(
             claimed.id, error=str(exc)[:1000], retryable=retryable
         )
+        if finished.status == "cancelled":
+            return None
         service.upsert_card_projection(
             projection_key=effective_projection_key,
             subject_type=subject_type,
@@ -227,9 +235,11 @@ async def deliver_card(
             last_error=str(exc)[:1000],
         )
         raise
-    service.finish_notification(
+    finished = service.finish_notification(
         claimed.id, provider_message_id=message_id or update_message_id
     )
+    if finished.status == "cancelled":
+        return None
     record_delivery(message_id or update_message_id)
     if intent_type == "progress" and effective_projection_key:
         service.prune_sent_progress_notifications(
@@ -275,7 +285,8 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
     card = payload.get("card")
     if not isinstance(card, dict):
         service.finish_notification(
-            notification.id, error="persisted notification payload has no card"
+            notification.id, error="persisted notification payload has no card",
+            retryable=False,
         )
         return None
     return await deliver_card(
@@ -357,6 +368,22 @@ def _reconcile_staged_root_report(
     report = payload.pop("root_report", None)
     if not report or not notification.provider_message_id:
         return None
+    turn_id = payload["subject_id"]
+    total = report["total"]
+    if total > 1:
+        page = NotificationOutbox.payload["root_result_page"].as_integer()
+        sent_pages = service.session.exec(
+            select(func.count(func.distinct(page))).where(
+                NotificationOutbox.project_id == notification.project_id,
+                NotificationOutbox.intent_type == "report",
+                NotificationOutbox.payload["subject_id"].as_string() == turn_id,
+                page.between(1, total),
+                NotificationOutbox.status == "sent",
+                NotificationOutbox.provider_message_id.is_not(None),
+            )
+        ).one()
+        if sent_pages != total:
+            return None
     claimed = service.session.exec(
         update(NotificationOutbox)
         .where(
@@ -369,7 +396,6 @@ def _reconcile_staged_root_report(
     if not claimed.rowcount:
         service.session.rollback()
         return None
-    turn_id = payload["subject_id"]
     report_staged_at = notification.created_at
     history = service.record_project_history_report(
         notification.project_id,

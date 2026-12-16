@@ -187,7 +187,7 @@ class ClaudeCodeRuntime(_ProcessRuntime):
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         self.anthropic_api_key = anthropic_api_key
         self.anthropic_auth_token = anthropic_auth_token
-        self.model = claude_model
+        self.claude_model = claude_model
         self.anthropic_base_url = anthropic_base_url
         self.anthropic_default_opus_model = anthropic_default_opus_model
         self.anthropic_default_sonnet_model = anthropic_default_sonnet_model
@@ -211,8 +211,8 @@ class ClaudeCodeRuntime(_ProcessRuntime):
                 env["ANTHROPIC_API_KEY"] = self.anthropic_auth_token
         if self.anthropic_base_url:
             env["ANTHROPIC_BASE_URL"] = self.anthropic_base_url
-        if self.model:
-            env["ANTHROPIC_MODEL"] = self.model
+        if self.claude_model:
+            env["ANTHROPIC_MODEL"] = self.claude_model
         if self.anthropic_default_opus_model:
             env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = self.anthropic_default_opus_model
         if self.anthropic_default_sonnet_model:
@@ -268,8 +268,8 @@ class ClaudeCodeRuntime(_ProcessRuntime):
             "",
             "--bare",
         ]
-        if self.model:
-            cmd.extend(["--model", self.model])
+        if self.claude_model:
+            cmd.extend(["--model", self.claude_model])
         for d in readonly_dirs:
             cmd.extend(["--add-dir", str(d)])
         return cmd
@@ -294,8 +294,8 @@ class ClaudeCodeRuntime(_ProcessRuntime):
             "--setting-sources", "",
             "--bare",
         ]
-        if self.model:
-            cmd.extend(["--model", self.model])
+        if self.claude_model:
+            cmd.extend(["--model", self.claude_model])
         # Claude treats an empty --allowedTools value as the default tool set.
         # Its explicit no-tools form is `--tools ""`.
         if allowed_tools:

@@ -238,7 +238,7 @@ class AgentOrchestrator:
         except Exception:
             pass
 
-    async def stop_root_turn(self, project_id: str) -> bool:
+    async def stop_root_turn(self, project_id: str) -> tuple[bool, tuple[str, ...]]:
         """Interrupt current work while preserving the Project and Root thread."""
 
         running_task_ids = [
@@ -249,8 +249,7 @@ class AgentOrchestrator:
                 self.runtime.cancel(task_id)
             except Exception:
                 pass
-        interrupted = await self._engine().interrupt(project_id)
-        return interrupted
+        return await self._engine().stop_turn(project_id)
 
     async def reset_root_runtime(self, project_id: str) -> None:
         await self._engine().reset_project_runtime(project_id)
