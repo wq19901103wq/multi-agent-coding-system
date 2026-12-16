@@ -161,11 +161,26 @@ async def deliver_card(
     # the outbox row before the first POST, including across a process restart.
     post_options = {}
     if isinstance(bridge, FeishuBridge):
-        post_options["delivery_uuid"] = str(uuid5(NAMESPACE_URL, notification.id))
+        delivery_uuid = notification.payload.get("delivery_uuid")
+        if not notification.attempt_count:
+            delivery_uuid = str(uuid5(NAMESPACE_URL, notification.id))
+        if delivery_uuid:
+            post_options["delivery_uuid"] = delivery_uuid
     claimed = service.claim_notification(notification.id, **post_options)
     if claimed is None:
         # Another handler owns an in-flight claim. Do not issue a second POST.
         return notification.provider_message_id
+
+    def can_post() -> bool:
+        # A PATCH can become a POST on schema conflict. Never retrofit a
+        # UUID on an unkeyed retry or replay a POST outside the window.
+        if not isinstance(bridge, FeishuBridge) or (
+            post_options and claimed.created_at >= datetime.utcnow() - timedelta(minutes=55)
+        ):
+            return True
+        service.finish_notification(claimed.id, error="Unkeyed or expired Feishu card post",
+                                    retryable=False)
+        return False
 
     try:
         for attempt in range(2):
@@ -174,6 +189,8 @@ async def deliver_card(
                     await bridge.update_card(update_message_id, card)
                     message_id = update_message_id
                 else:
+                    if not can_post():
+                        return None
                     message_id = await bridge._send_interactive(
                         recipient_id, card, receive_id_type=recipient_type, **post_options
                     )
@@ -183,6 +200,8 @@ async def deliver_card(
                     # An existing message keeps its original card schema; a V1/V2
                     # switch cannot be PATCHed in place. Publish the latest state
                     # at the newest timeline position instead of freezing the card.
+                    if not can_post():
+                        return None
                     message_id = await bridge._send_interactive(
                         recipient_id, card, receive_id_type=recipient_type, **post_options
                     )
@@ -260,11 +279,6 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
     """Replay one persisted outbox intent through the normal idempotent boundary."""
     payload = dict(notification.payload or {})
     if notification.status in ("failed", "pending"):
-        if (payload.get("delivery_uuid") and not payload.get("update_message_id")
-                and notification.created_at < datetime.utcnow() - timedelta(minutes=55)):
-            service.finish_notification(notification.id, error="Feishu deduplication window elapsed",
-                                        retryable=False)
-            return None
         subject_id = payload.get("subject_id")
         if (notification.project_id and payload.get("projection_key")
                 and (payload.get("subject_type"), payload.get("lifecycle_status")) in {

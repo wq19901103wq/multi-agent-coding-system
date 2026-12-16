@@ -836,3 +836,37 @@ async def test_lost_send_ack_reuses_feishu_uuid(service, expired):
             assert bridge._request.call_args.kwargs["json_data"]["uuid"] == uuid
     finally:
         await bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema_fallback", [False, True])
+async def test_unknown_legacy_send_and_expired_schema_fallback_do_not_repost(service, schema_fallback):
+    from mac_system.feishu.bridge import FeishuBridge
+    bridge = FeishuBridge("test", "test")
+    bridge._request = AsyncMock(side_effect=asyncio.CancelledError())
+    try:
+        if schema_fallback:
+            request = httpx.Request("PATCH", "https://open.feishu.cn/card")
+            response = httpx.Response(400, json={"msg": "200830"}, request=request)
+            bridge.update_card = AsyncMock(side_effect=httpx.HTTPStatusError(
+                "schema conflict", response=response, request=request))
+            with pytest.raises(asyncio.CancelledError):
+                await deliver_card(service, bridge, dedupe_key="schema", project_id="p",
+                                   recipient_id="oc-demo", recipient_type="chat_id", intent_type="progress",
+                                   card={"body": {}}, update_message_id="original")
+            row = service.session.exec(select(NotificationOutbox)).one()
+            assert row.payload["delivery_uuid"] and row.status == "sending"
+            row.created_at = datetime.utcnow() - timedelta(hours=2)
+            service.session.commit()
+            service.recover_inflight_notifications()
+        else:
+            row = service.enqueue_notification(
+                dedupe_key="legacy", project_id="p", recipient_id="oc-demo", recipient_type="chat_id",
+                intent_type="progress", payload={"card": {"body": {}}})
+            service.claim_notification(row.id)
+            service.finish_notification(row.id, error="timeout")
+        await retry_notification(service, bridge, row)
+        assert row.status == "terminal_failed"
+        assert bridge._request.await_count == int(schema_fallback)
+    finally:
+        await bridge.close()
