@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from sqlmodel import select
+
 from mac_system.config import get_allowed_bind_roots
 from mac_system.core.notification_service import deliver_card
 from mac_system.core.agent_work_items import (
@@ -33,11 +35,20 @@ from mac_system.core.cloud_limits import (
 from mac_system.core.provider_status import status_lines
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
-from mac_system.core.root_agent import ProjectResetError, ProjectThreadChangedError
+from mac_system.core.root_agent import (
+    BackgroundTerminalCleanupError,
+    ProjectResetError,
+    ProjectThreadChangedError,
+)
 from mac_system.agents.ds_models import model_default
 from mac_system.agents.lead_adapters import selected_model, worker_display
 from mac_system.core.workflow_links import build_mobile_workflow_url
 from mac_system.feishu.bridge import FeishuBridge, FeishuBridgeError
+from mac_system.feishu.callback_inbox import (
+    begin_callback,
+    complete_callback,
+    record_callback_processed,
+)
 from mac_system.feishu.card import (
     build_content_card,
     build_project_decision_card,
@@ -52,7 +63,15 @@ from mac_system.feishu.menu import (
 )
 from mac_system.feishu.models import ButtonAction, TextMessage
 from mac_system.local_files import reader_command
-from mac_system.models import ASYNC_USER_INPUT_STAGE, Approval, Project, ProjectDecision, RootAgentSession
+from mac_system.models import (
+    ASYNC_USER_INPUT_STAGE,
+    Approval,
+    NotificationOutbox,
+    Project,
+    ProjectDecision,
+    QuestionInteraction,
+    RootAgentSession,
+)
 from mac_system.utils.redaction import redact_text
 
 
@@ -1897,6 +1916,7 @@ async def _handle_command(
         if project is None:
             await _send_card(ctx, open_id, "未找到项目", "请先创建或切换项目。", color="orange")
             return
+        color = "green"
         if command == "/pause":
             await ctx.service.pause_project(project.id, triggered_by=open_id)
             message = "项目已暂停；Codex 会话仍保留，可随时恢复。"
@@ -1905,22 +1925,23 @@ async def _handle_command(
             message = "项目已恢复。"
         else:
             try:
-                interrupted = await ctx.orchestrator.stop_root_turn(project.id)
-                expired_interactions = (
-                    ctx.service.expire_pending_question_interactions(
-                        project.id,
-                        resolution_source="turn_stopped",
-                    )
+                interrupted, expired_card_ids = await ctx.orchestrator.stop_root_turn(
+                    project.id
                 )
-                for interaction in expired_interactions:
-                    await _close_historical_interaction(
-                        ctx, interaction.card_message_id
-                    )
                 message = (
                     "已停止当前执行。项目、目录和 Codex 对话仍保留。"
                     if interrupted
                     else "当前没有正在执行的一轮。项目、目录和 Codex 对话仍保留。"
                 )
+            except BackgroundTerminalCleanupError as exc:
+                logger.warning(
+                    "Turn stopped but background terminal cleanup failed for %s",
+                    project.id,
+                    exc_info=True,
+                )
+                expired_card_ids = exc.expired_card_ids
+                message = "已停止当前轮次。后台终端是否已停止仍未确认。"
+                color = "orange"
             except Exception:
                 logger.exception("Failed to stop native Codex turn for %s", project.id)
                 await _send_card(
@@ -1931,12 +1952,14 @@ async def _handle_command(
                     color="red",
                 )
                 return
+            for card_id in expired_card_ids:
+                await _close_historical_interaction(ctx, card_id)
         await _send_card(
             ctx,
             open_id,
             "项目控制",
             f"**项目**：{project.name or project.id}\n\n{message}",
-            color="green",
+            color=color,
         )
         return
 
@@ -2818,24 +2841,155 @@ def _question_payload(
     return [question.model_dump() for question in questions]
 
 
-async def _handle_question_action(
-    ctx: FeishuHandlerContext, action: ButtonAction
-) -> dict[str, Any] | None:
-    interaction_id = str((action.extras or {}).get("interaction_id") or "")
-    if not interaction_id:
-        interaction_id = action.approval_id
-    interaction = ctx.service.get_question_interaction(interaction_id)
+def _find_question_interaction(
+    service: ProjectService, action: ButtonAction,
+) -> tuple[QuestionInteraction | None, Approval | None]:
+    interaction_id = str((action.extras or {}).get("interaction_id") or action.approval_id)
+    interaction = service.get_question_interaction(interaction_id)
     approval = None
     if interaction is None:
         # Compatibility for cards created before QuestionInteraction became
         # the lifecycle source of truth.
-        approval = ctx.service.session.get(Approval, action.approval_id)
+        approval = service.session.get(Approval, action.approval_id)
         if approval is not None:
             interaction_id = str(
                 (approval.payload or {}).get("question_interaction_id") or ""
             )
-            interaction = ctx.service.get_question_interaction(interaction_id)
-    projection = ctx.service.get_card_projection(f"question:{interaction_id}")
+            interaction = service.get_question_interaction(interaction_id)
+    return interaction, approval
+
+
+def _question_chat_matches(
+    service: ProjectService, interaction: QuestionInteraction, project: Project, chat_id: str,
+) -> bool:
+    return (
+        project.status != "cancelled"
+        and project.bot_account_id == service.bot_account_id
+        and project.feishu_chat_id == chat_id
+        and RootSessionStore(service.session).matches_async_card_thread(project.id, interaction.batch_key)
+    )
+
+
+def _question_selection_card_matches(
+    service: ProjectService, interaction: QuestionInteraction, action: ButtonAction, chat_id: str,
+) -> bool:
+    if not action.message_id:
+        return False
+    if interaction.card_message_id is not None:
+        return interaction.card_message_id == action.message_id
+
+    # Delivery can commit before Root copies the provider ID to the interaction.
+    projection_key = f"question:{interaction.id}"
+    projection = service.get_card_projection(projection_key)
+    if (
+        projection is None
+        or projection.project_id != interaction.project_id
+        or projection.card_kind != "question"
+        or projection.subject_type != "question_interaction"
+        or projection.subject_id != interaction.id
+        or projection.lifecycle_status != "pending"
+        or projection.provider_message_id != action.message_id
+    ):
+        return False
+    payload = NotificationOutbox.payload
+    sent = service.session.exec(
+        select(NotificationOutbox.id).where(
+            NotificationOutbox.bot_account_id == service.bot_account_id,
+            NotificationOutbox.project_id == interaction.project_id,
+            NotificationOutbox.recipient_id == chat_id,
+            NotificationOutbox.recipient_type == "chat_id",
+            NotificationOutbox.channel == "feishu",
+            NotificationOutbox.intent_type == "question",
+            NotificationOutbox.provider_message_id == action.message_id,
+            NotificationOutbox.status == "sent",
+            payload["projection_key"].as_string() == projection_key,
+            payload["subject_type"].as_string() == "question_interaction",
+            payload["subject_id"].as_string() == interaction.id,
+        ).limit(1)
+    ).first()
+    return sent is not None
+
+
+def _select_question_option(
+    service: ProjectService, action: ButtonAction, interaction: QuestionInteraction,
+    project: Project, *, replay: bool = False, commit: bool = True,
+) -> dict[str, Any]:
+    questions = _question_payload(service.get_questions_for_interaction(interaction.id))
+    selected = dict(interaction.selected_options or {})
+    target_id = str((action.extras or {}).get("question_id") or "")
+    if not replay and target_id and action.option_key:
+        selected[target_id] = action.option_key
+        service.set_question_selections(interaction.id, selected, commit=commit)
+    return build_question_batch_card(
+        interaction.id,
+        interaction.id,
+        questions,
+        "Codex",
+        interaction.stage or "conversation",
+        state=action.state or "ROOT_AGENT_WAITING_USER",
+        project_name=project.name or project.id,
+        chat_id=project.feishu_chat_id,
+        chat_type=project.feishu_chat_type,
+        selected_options=selected,
+    )
+
+
+def handle_question_selection_callback(
+    service: ProjectService, action: ButtonAction, receipt_id: str, event_id: str | None,
+    claim_id: str | None,
+) -> dict[str, Any] | None:
+    """Return Feishu's synchronous response after persisting the choice."""
+    session, account_id = service.session, service.bot_account_id
+    chat_id = action.chat_id or action.open_id
+    if claim_id is not None:
+        # The UPDATE takes the writer lock before reading the interaction.
+        # Processing is never visible without the corresponding choice and
+        # completed receipt. A rollback leaves the claim safe to retry.
+        if not begin_callback(session, account_id, receipt_id, claim_id, commit=False):
+            raise RuntimeError("Feishu question selection claim is unavailable")
+        service.register_user_identity(
+            action.open_id, user_id=action.user_id, union_id=action.union_id, commit=False,
+        )
+        if action.created_at:
+            service.update_last_event_at(chat_id, action.open_id, action.created_at, commit=False)
+            if chat_id != action.open_id:
+                service.update_last_event_at(
+                    action.open_id, action.open_id, action.created_at, commit=False,
+                )
+
+    response = None
+    interaction, _ = _find_question_interaction(service, action)
+    if interaction is not None and interaction.status == "pending":
+        project = service.get_project(interaction.project_id)
+        if (
+            project is not None
+            and project.bot_account_id == account_id
+            and project.feishu_chat_id == chat_id
+            and project.status != "cancelled"
+            and (
+                interaction.stage != ASYNC_USER_INPUT_STAGE
+                or _question_chat_matches(service, interaction, project, chat_id)
+            )
+            and _question_selection_card_matches(service, interaction, action, chat_id)
+        ):
+            card = _select_question_option(
+                service, action, interaction, project, replay=claim_id is None, commit=False,
+            )
+            response = {"card": {"type": "raw", "data": card}}
+
+    if claim_id is not None:
+        record_callback_processed(service, action, event_id or receipt_id, commit=False)
+        complete_callback(session, account_id, receipt_id, claim_id)
+        if response is None:
+            response = {"toast": {"type": "warning", "content": "这张卡片已经提交或失效。"}}
+    return response
+
+
+async def _handle_question_action(
+    ctx: FeishuHandlerContext, action: ButtonAction
+) -> dict[str, Any] | None:
+    interaction, approval = _find_question_interaction(ctx.service, action)
+    projection = ctx.service.get_card_projection(f"question:{interaction.id}") if interaction else None
     if (interaction is None or interaction.status != "pending"
             or (interaction.card_message_id and action.message_id != interaction.card_message_id)
             or (projection and not interaction.card_message_id and projection.provider_message_id
@@ -2854,46 +3008,23 @@ async def _handle_question_action(
     if project is None:
         return None
     is_async_question = interaction.stage == ASYNC_USER_INPUT_STAGE
-    if is_async_question and (
-        project.status == "cancelled"
-        or project.bot_account_id != ctx.bot_account_id
-        or project.feishu_chat_id != _chat_id(ctx, action.open_id)
-        or not RootSessionStore(ctx.service.session).matches_async_card_thread(
-            project.id, interaction.batch_key
-        )
+    if is_async_question and not _question_chat_matches(
+        ctx.service, interaction, project, _chat_id(ctx, action.open_id),
     ):
         await _send_card(
             ctx, action.open_id, "确认卡已失效",
             "这张卡片只能在原项目和原 Codex 会话使用。", color="orange",
         )
         return None
+    if action.action == "select_question_option":
+        return _select_question_option(ctx.service, action, interaction, project)
+
     questions = ctx.service.get_questions_for_interaction(interaction.id)
-    # SQLAlchemy expires ORM rows on commit.  Keep the exact card projection
-    # payload before recording selections/answers so options cannot disappear
-    # from the updated Feishu card.
+    # Keep the exact card projection across ORM expiration on commit.
     question_payload = _question_payload(questions)
     pending = [question for question in questions if question.status == "pending"]
     selected = dict(interaction.selected_options or {})
     target_id = str((action.extras or {}).get("question_id") or "")
-
-    if action.action == "select_question_option":
-        if target_id and action.option_key:
-            selected[target_id] = action.option_key
-            interaction = ctx.service.set_question_selections(
-                interaction.id, selected
-            )
-        return build_question_batch_card(
-            interaction.id,
-            interaction.id,
-            question_payload,
-            "Codex",
-            interaction.stage or "conversation",
-            state=action.state or "ROOT_AGENT_WAITING_USER",
-            project_name=project.name or project.id,
-            chat_id=project.feishu_chat_id,
-            chat_type=project.feishu_chat_type,
-            selected_options=selected,
-        )
 
     if action.action == "answer_question_option" and target_id and action.option_key:
         selected[target_id] = action.option_key

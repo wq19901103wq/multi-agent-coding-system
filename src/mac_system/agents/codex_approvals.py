@@ -43,10 +43,19 @@ def codex_request(method: str, params: dict[str, Any]) -> UserInputRequest | App
             raise RuntimeError("Native approval request is incomplete")
         return _native_approval_spec(method, {**params, "provider": provider}, file_changes=changes)
 
-    # Keep the original durable key so a replay reuses the recorded response.
+    def matches_grant(response):
+        if method == "item/permissions/requestApproval":
+            return response == {"permissions": params["permissions"], "scope": "turn"}
+        return response == {"decision": "accept"}
+
+    # The host adds a unique suffix for each live approval.
     key = f"native-approval:{method}:{callback}" if item_id and callback else ""
     return ApprovalRequest(key, params.get("turnId"), describe, _native_approval_resolution,
-                           automatic, scope)
+                           automatic, scope,
+                           authorization=lambda service, project_id: service.get_native_approval_authorization(
+                               project_id, method, params),
+                           matches_grant=matches_grant,
+                           owner_eligible=params.get("kind") != "humanCommand")
 
 
 def _native_approval_spec(

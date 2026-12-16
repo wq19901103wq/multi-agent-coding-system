@@ -21,6 +21,7 @@ from mac_system.agents.root_runtime import (
     AgentEvent,
     DynamicTool,
     LeadCapabilities,
+    NativeApprovalHandler,
     ProjectLeadRuntime,
     ProjectLeadRuntimeContext,
     ProjectLeadRuntimeError,
@@ -51,6 +52,9 @@ class _FakeStdin:
 
     def write(self, data: bytes) -> None:
         self.buffer.extend(data)
+
+    def is_closing(self) -> bool:
+        return self.process.returncode is not None
 
     async def drain(self) -> None:
         while b"\n" in self.buffer:
@@ -2952,3 +2956,180 @@ async def test_codex_root_can_disable_execution_environment_without_hiding_host_
     assert start["params"]["environments"] == []
     assert start["params"]["config"] == {"features.multi_agent": False}
     assert [tool["name"] for tool in start["params"]["dynamicTools"]] == ["run_external_agent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain",
+    "resolved", "disconnected", "subagent",
+])
+async def test_native_approval_transport_tracks_live_root_request(
+    monkeypatch, tmp_path, outcome
+):
+    method = "item/commandExecution/requestApproval"
+    thread_id = "child-thread" if outcome == "subagent" else "thread-1"
+    request = {
+        "jsonrpc": "2.0",
+        "id": 901,
+        "method": method,
+        "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "command-1"},
+    }
+
+    class ApprovalProcess(_FakeProcess):
+        async def receive(self, message):
+            if message.get("method") == "turn/start":
+                self.messages.append(message)
+                self._feed({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"turn": {"id": "turn-1"}},
+                })
+                self._feed(request)
+                if outcome != "subagent":
+                    self._feed(request)
+            elif message.get("id") == 901 and "result" in message:
+                self.messages.append(message)
+                self.resolve_request()
+                if outcome != "subagent":
+                    self._feed(request)
+                self.complete_turn()
+                if outcome == "terminal_during_drain":
+                    await runtime._turn_terminal_event.wait()
+                    await asyncio.sleep(0)
+            else:
+                await super().receive(message)
+
+        def resolve_request(self):
+            self._feed({
+                "jsonrpc": "2.0",
+                "method": "serverRequest/resolved",
+                "params": {"threadId": thread_id, "requestId": 901},
+            })
+
+        def complete_turn(self):
+            self._feed({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread-1",
+                    "turn": {"id": "turn-1", "status": "completed"},
+                },
+            })
+
+    class ApprovalStdin(_FakeStdin):
+        def __init__(self, process):
+            super().__init__(process)
+            self.transport = self
+            self.closed = False
+            self.limits = (16384, 65536)
+
+        def is_closing(self):
+            return self.closed or super().is_closing()
+
+        def get_write_buffer_limits(self):
+            return self.limits
+
+        def set_write_buffer_limits(self, *, high, low):
+            self.limits = (low, high)
+
+        def get_write_buffer_size(self):
+            return len(self.buffer)
+
+        def write(self, data):
+            message = json.loads(data)
+            if outcome == "deferred_write_error" and message.get("id") == 901:
+                self.closed = True
+                return
+            super().write(data)
+
+        async def drain(self):
+            if self.closed:
+                raise BrokenPipeError("approval pipe closed")
+            if outcome == "incomplete_drain" and self.buffer and json.loads(self.buffer).get("id") == 901:
+                assert self.limits == (0, 0)
+                return
+            await super().drain()
+
+    process = ApprovalProcess()
+    process.stdin = ApprovalStdin(process)
+    root_calls = []
+    ordinary_calls = []
+    submitted = []
+    confirmed = []
+    handler_exited = asyncio.Event()
+
+    async def fake_subprocess(*_args, **_kwargs):
+        return process
+
+    async def on_request(req):
+        ordinary_calls.append((req.request_key, req.turn_id))
+        return {"decision": "decline"}
+
+    async def on_approval(req, reply):
+        root_calls.append((req.request_key, req.turn_id))
+        assert reply.is_pending()
+        try:
+            if outcome in {"sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain"}:
+                def submit(write):
+                    assert process.stdin.limits == (0, 0)
+                    write()
+                    submitted.append(True)
+                    return True
+
+                def confirm():
+                    assert submitted == [True]
+                    assert not process.stdin.buffer
+                    confirmed.append(True)
+
+                if outcome in {"deferred_write_error", "incomplete_drain"}:
+                    with pytest.raises(OSError, match="pipe closed|write buffer"):
+                        await reply.send({"decision": "accept"}, submit, confirm)
+                    assert not reply.is_pending()
+                    process.complete_turn()
+                else:
+                    assert await reply.send({"decision": "accept"}, submit, confirm)
+            else:
+                if outcome == "resolved":
+                    process.resolve_request()
+                else:
+                    process.terminate()
+                await asyncio.Future()
+        finally:
+            handler_exited.set()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    runtime = CodexAppServerThread(
+        codex_bin="codex",
+        cwd=tmp_path,
+        tools=[],
+        server_request_handler=NativeApprovalHandler(on_request, on_approval),
+    )
+    try:
+        turn = asyncio.create_task(runtime.run_turn("test approval"))
+        if outcome == "resolved":
+            await asyncio.wait_for(handler_exited.wait(), timeout=2)
+            process.complete_turn()
+        if outcome == "disconnected":
+            with pytest.raises(AppServerProtocolError, match="stdout closed"):
+                await asyncio.wait_for(turn, timeout=2)
+        else:
+            result = await asyncio.wait_for(turn, timeout=2)
+            assert result.status == "completed"
+    finally:
+        await runtime.close()
+
+    responses = [message.get("result") for message in process.messages if message.get("id") == 901]
+    if outcome == "subagent":
+        assert ordinary_calls == [(f"native-approval:{method}:command-1", "turn-1")]
+        assert root_calls == []
+        assert responses == [{"decision": "decline"}]
+    else:
+        assert root_calls == [(f"native-approval:{method}:command-1", "turn-1")]
+        assert ordinary_calls == []
+        assert handler_exited.is_set()
+        assert responses == ([{"decision": "accept"}] if outcome in {"sent", "terminal_during_drain"} else [])
+    assert submitted == (
+        [True] if outcome in {"sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain"} else []
+    )
+    assert confirmed == ([True] if outcome in {"sent", "terminal_during_drain"} else [])
+    assert process.stdin.limits == (16384, 65536)

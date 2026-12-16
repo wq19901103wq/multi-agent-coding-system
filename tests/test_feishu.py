@@ -303,8 +303,10 @@ class Orchestrator:
         await self.project_service.cancel_project(project_id, reason)
 
     async def stop_root_turn(self, project_id):
+        from mac_system.agents.orchestrator import AgentOrchestrator
+
         self.stopped.append(project_id)
-        return True
+        return await AgentOrchestrator(self.project_service, Mock()).stop_root_turn(project_id)
 
     async def start_new_root_thread(self, project_id):
         self.new_threads.append(project_id)

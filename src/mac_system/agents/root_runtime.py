@@ -18,6 +18,25 @@ EventHandler = Callable[["AgentEvent"], Awaitable[None] | None]
 ServerRequestHandler = Callable[[ApprovalRequest | UserInputRequest], Awaitable[JsonObject] | JsonObject]
 
 
+@dataclass(frozen=True)
+class NativeApprovalReply:
+    is_pending: Callable[[], bool]
+    send: Callable[
+        [JsonObject, Callable[[Callable[[], None]], bool], Callable[[], None]],
+        Awaitable[bool],
+    ]
+
+
+@dataclass(frozen=True)
+class NativeApprovalHandler:
+    on_request: ServerRequestHandler
+    on_approval: Callable[[ApprovalRequest, NativeApprovalReply], Awaitable[JsonObject | None]]
+
+    def __call__(self, request: ApprovalRequest | UserInputRequest) -> Awaitable[JsonObject] | JsonObject:
+        return self.on_request(request)
+
+
+
 _HOST_RUNTIME_ENV_KEYS = {
     "CONDA_DEFAULT_ENV",
     "CONDA_PREFIX",

@@ -1,0 +1,544 @@
+"""Approval grants, delivery races and native request lifetimes."""
+import asyncio
+import sqlite3
+
+import httpx
+import pytest
+from sqlalchemy import event
+from sqlmodel import Session, select
+
+import mac_system.core.root_agent as root_agent_module
+from mac_system.agents.codex_approvals import codex_request
+from mac_system.agents.root_runtime import NativeApprovalReply
+from mac_system.core.root_agent import resolve_root_user_input
+from mac_system.models import (
+    CardProjection,
+    NotificationOutbox,
+    Project,
+    ProjectChat,
+    ProjectDecision,
+    ProjectUser,
+    QuestionAnswer,
+    QuestionInteraction,
+    UserIdentityLink,
+)
+from tests import test_root_agent
+
+root_context = test_root_agent.root_context
+
+_AUTHORIZED_COMMAND = {
+    "command": "git status",
+    "cwd": "/repo",
+    "environmentId": "local",
+}
+
+
+@pytest.fixture
+def authorized_native_approval(root_context):
+    session, _engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    binding = ProjectChat(
+        id="origin-binding", project_id=project.id, chat_id="oc-chat",
+    )
+    member = ProjectUser(project_id=project.id, open_id="ou-owner", role="owner")
+    identity = UserIdentityLink(
+        id="identity-link", open_id=member.open_id,
+        human_id="feishu-user:owner", feishu_user_id="owner",
+    )
+    project.approval_config = {
+        "mode": "auto",
+        "authorization": {
+            "project_id": project.id,
+            "chat_binding_id": binding.id,
+            "chat_id": binding.chat_id,
+            "bot_account_id": project.bot_account_id,
+            "owner_open_id": member.open_id,
+            "identity_link_id": identity.id,
+            "human_id": identity.human_id,
+            "authority_ref": "human-instruction",
+            "authority_text": "所有的审批可以直接过 不必交给我",
+            "commands": [_AUTHORIZED_COMMAND.copy()],
+        },
+    }
+    session.add_all([binding, member, identity])
+    session.commit()
+    return project.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_context", ["pooled"], indirect=True)
+@pytest.mark.parametrize(
+    "kind,decisions", [
+        ("command", ["accept"]), ("command", ["acceptForSession", "accept"]),
+        ("commandExecution", None), ("commandExecution", ["acceptForSession", "accept"]),
+        ("fileChange", None), ("permissions", None),
+    ],
+)
+async def test_automatic_native_approval_persists_answer_and_receipt(
+    root_context, authorized_native_approval, monkeypatch, kind, decisions,
+):
+    session, engine = root_context
+    project_id = authorized_native_approval
+    engine.store.set_turn(project_id, turn_id="turn-1", status="running")
+    permissions = {"network": {"enabled": True}}
+    if kind != "command":
+        project = session.get(Project, project_id)
+        grant = dict(project.approval_config["authorization"])
+        del grant["commands"]
+        project.approval_config = {"mode": "auto", "authorization": {**grant, "scope": "native_once"}}
+        session.commit()
+    expected_response = ({"permissions": permissions, "scope": "turn"}
+                         if kind == "permissions" else {"decision": "accept"})
+
+    deliveries = []
+
+    class RecordingBridge:
+        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
+            deliveries.append((recipient, card))
+            if len(deliveries) == 1:
+                assert session.exec(select(ProjectDecision)).first() is None
+                assert "Owner 审阅中" in str(card)
+                return "om-original"
+            decision = session.exec(select(ProjectDecision)).one()
+            assert decision.status == "applied"
+            assert decision.answer_payload == expected_response
+            raise httpx.ConnectError("Feishu unavailable")
+
+    async def unexpected_owner(*args):
+        pytest.fail("The approval policy should answer before Owner review")
+
+    async def send(response, submit, confirm):
+        assert len(deliveries) == 1
+        assert response == expected_response
+
+        def write():
+            with sqlite3.connect(session.get_bind().url.database, timeout=0) as other:
+                assert other.execute(
+                    "SELECT status FROM project_decisions"
+                ).fetchone() == ("send_uncertain",)
+                assert other.execute(
+                    "SELECT status, resolution_source FROM question_interactions"
+                ).fetchone() == ("resolving", "approval_policy")
+                assert other.execute("SELECT count(*) FROM question_answers").fetchone() == (0,)
+                with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                    other.execute("BEGIN IMMEDIATE")
+
+        assert submit(write)
+        assert session.exec(select(ProjectDecision)).one().status == "send_uncertain"
+        assert session.exec(select(QuestionAnswer)).first() is None
+        assert session.exec(select(NotificationOutbox)).one().status == "sent"
+        session.rollback()
+        with sqlite3.connect(session.get_bind().url.database, timeout=0) as other:
+            other.execute("BEGIN IMMEDIATE")
+        confirm()
+        assert session.exec(select(ProjectDecision)).one().status == "applied"
+        return True
+
+    engine.feishu_bridge = RecordingBridge()
+    monkeypatch.setattr(engine, "_project_owner_decide", unexpected_owner)
+    method = f"item/{'commandExecution' if kind == 'command' else kind}/requestApproval"
+    params = {"turnId": "turn-1", "itemId": "test-approval"}
+    if kind == "permissions":
+        params.update(permissions=permissions, cwd="/repo")
+    if kind == "commandExecution":
+        params.update(command="git diff", cwd="/repo", proposedExecpolicyAmendment=["git"])
+    if kind == "command":
+        params.update(_AUTHORIZED_COMMAND)
+    if decisions is not None:
+        params.update(availableDecisions=decisions)
+    result = await asyncio.wait_for(
+        engine._request_native_approval(
+            project_id, codex_request(method, params),
+            reply=NativeApprovalReply(lambda: True, send),
+        ),
+        timeout=1,
+    )
+    assert result is None
+
+    assert len(deliveries) == 2
+    rendered = str(deliveries[1][1])
+    assert ("允许本轮" if kind == "permissions" else "允许本次") in rendered
+    assert "已按项目设置自动处理" in rendered
+    assert "提交答案" not in rendered
+    interaction = session.exec(select(QuestionInteraction)).one()
+    assert interaction.status == "answered"
+    assert interaction.resolution_source == "approval_policy"
+    assert not interaction.escalated_to_user
+    answer = session.exec(select(QuestionAnswer)).one()
+    assert answer.answer_source == "approval_policy"
+    assert answer.source_refs == ["human-instruction"]
+    assert [
+        row.status for row in session.exec(
+            select(NotificationOutbox).order_by(NotificationOutbox.created_at)
+        )
+    ] == ["sent", "failed"]
+    assert session.get(Project, project_id).execution_status == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy_mode", "malformed", "extra_chat", "different_bot", "different_owner",
+        "additional_member", "unverified_identity", "relinked_identity",
+        "revoked_during_write", "grant_replaced_during_delivery", "rebound_during_delivery",
+        "wrong_card_id", "wrong_card_chat", "wrong_card_bot", "unsent_card",
+        "session_only", "rules_only", "deny_only",
+        "missing_command", "missing_environment", "other_command", "other_directory",
+        "other_environment", "additional_permissions", "child_request", "network_request",
+        "policy_amendment", "file_change", "permission_grant", "other_provider",
+        "no_command_scope",
+    ],
+)
+async def test_automatic_native_approval_falls_back_to_native_card(
+    root_context, authorized_native_approval, monkeypatch, case,
+):
+    session, engine = root_context
+    project_id = authorized_native_approval
+    project = session.get(Project, project_id)
+    binding = session.get(ProjectChat, "origin-binding")
+    identity = session.get(UserIdentityLink, "identity-link")
+    method = "item/commandExecution/requestApproval"
+    params = {
+        "itemId": "native-fallback", **_AUTHORIZED_COMMAND,
+        "availableDecisions": ["accept", "cancel"],
+    }
+    if case == "legacy_mode":
+        project.approval_config = {"mode": "auto"}
+    elif case == "malformed":
+        project.approval_config = {"mode": "auto", "authorization": "human-instruction"}
+    elif case == "extra_chat":
+        session.add(ProjectChat(
+            id="extra-binding", project_id=project_id, chat_id="oc-group",
+            chat_type="group", relation="linked",
+        ))
+    elif case == "different_bot":
+        binding.bot_account_id = "other-bot"
+    elif case == "different_owner":
+        owner = session.get(ProjectUser, (project_id, "ou-owner"))
+        owner.role = "editor"
+    elif case == "additional_member":
+        session.add(ProjectUser(project_id=project_id, open_id="ou-editor"))
+    elif case == "unverified_identity":
+        identity.feishu_user_id = None
+    elif case == "relinked_identity":
+        identity.human_id = "feishu-user:different-human"
+    elif case == "session_only":
+        params["availableDecisions"] = ["acceptForSession"]
+    elif case == "rules_only":
+        params["availableDecisions"] = [{
+            "acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["git", "status"]},
+        }]
+    elif case == "deny_only":
+        params["availableDecisions"] = ["decline", "cancel"]
+    elif case == "missing_command":
+        del params["command"]
+    elif case == "missing_environment":
+        del params["environmentId"]
+    elif case == "other_command":
+        params["command"] = "git push origin main"
+        params["commandActions"] = [{"type": "unknown", "command": "git status"}]
+    elif case == "other_directory":
+        params["cwd"] = "/different-repo"
+    elif case == "other_environment":
+        params["environmentId"] = "remote"
+    elif case == "additional_permissions":
+        params["additionalPermissions"] = {"network": {"enabled": True}}
+    elif case == "child_request":
+        params["approvalId"] = "child-approval"
+    elif case == "network_request":
+        params["networkApprovalContext"] = {"host": "example.com", "protocol": "https"}
+    elif case == "policy_amendment":
+        params["proposedExecpolicyAmendment"] = ["git"]
+    elif case == "file_change":
+        method = "item/fileChange/requestApproval"
+    elif case == "permission_grant":
+        method = "item/permissions/requestApproval"
+        params["permissions"] = {"network": {"enabled": True}}
+    elif case == "other_provider":
+        params["provider"] = "Claude Code"
+    elif case == "no_command_scope":
+        grant = dict(project.approval_config["authorization"])
+        del grant["commands"]
+        project.approval_config = {"mode": "auto", "authorization": grant}
+    session.commit()
+    assert project.approval_config["mode"] == "auto"
+
+    async def send(_response, submit, _confirm):
+        if case == "revoked_during_write":
+            with Session(session.get_bind()) as other_session:
+                revoked = other_session.get(Project, project_id)
+                revoked.approval_config = {"mode": "normal"}
+                other_session.commit()
+
+        def unexpected_write():
+            pytest.fail("An invalid grant or a mismatched card must never reach the pipe")
+
+        assert not submit(unexpected_write)
+        return False
+
+    original_delivery = engine._deliver_native_interaction_card
+
+    async def deliver_and_change_binding(**kwargs):
+        message_id = await original_delivery(**kwargs)
+        with Session(session.get_bind()) as other:
+            replacement = other.get(Project, project_id)
+            if case == "grant_replaced_during_delivery":
+                grant = {**replacement.approval_config["authorization"], "authority_ref": "new-grant"}
+                replacement.approval_config = {"mode": "auto", "authorization": grant}
+            elif case == "rebound_during_delivery":
+                new_binding = other.get(ProjectChat, "origin-binding")
+                new_binding.chat_id = "oc-new-chat"
+                replacement.feishu_chat_id = new_binding.chat_id
+                grant = {**replacement.approval_config["authorization"], "chat_id": new_binding.chat_id}
+                replacement.approval_config = {"mode": "auto", "authorization": grant}
+            elif case in {"wrong_card_id", "wrong_card_chat", "wrong_card_bot", "unsent_card"}:
+                row = other.exec(select(NotificationOutbox)).one()
+                field, value = {
+                    "wrong_card_id": ("provider_message_id", "om-wrong"),
+                    "wrong_card_chat": ("recipient_id", "oc-wrong"),
+                    "wrong_card_bot": ("bot_account_id", "wrong-bot"),
+                    "unsent_card": ("status", "failed"),
+                }[case]
+                setattr(row, field, value)
+            other.commit()
+        return message_id
+
+    monkeypatch.setattr(engine, "_deliver_native_interaction_card", deliver_and_change_binding)
+
+    reminder_sent = asyncio.Event()
+
+    def remind(*_args, **_kwargs):
+        reminder_sent.set()
+
+    class RecordingBridge:
+        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
+            assert "提交答案" in str(card)
+            return "om-pending-approval"
+
+    engine.feishu_bridge = RecordingBridge()
+    monkeypatch.setattr(engine.service, "is_project_owner_enabled", lambda _: False)
+    monkeypatch.setattr(root_agent_module, "queue_wechat_reminder", remind)
+    request = asyncio.create_task(engine._request_native_approval(
+        project_id, codex_request(method, params),
+        reply=NativeApprovalReply(lambda: True, send),
+    ))
+    try:
+        await asyncio.wait_for(reminder_sent.wait(), timeout=1)
+        assert not request.done()
+        interaction = session.exec(select(QuestionInteraction)).one()
+        assert interaction.status == "pending"
+        assert interaction.escalated_to_user
+        assert session.exec(select(ProjectDecision)).first() is None
+    finally:
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_context", ["pooled"], indirect=True)
+@pytest.mark.parametrize("change", ["revoked", "card_closed", "transport_closed", "claim_lost"])
+async def test_automatic_native_approval_revalidates_after_reservation_commit(
+    root_context, authorized_native_approval, monkeypatch, change,
+):
+    session, engine = root_context
+    pending = True
+    checked = asyncio.Event()
+    project_id = authorized_native_approval
+
+    class RecordingBridge:
+        async def _send_interactive(self, *_args, **_kwargs):
+            return "om-original"
+
+    async def send(_response, submit, _confirm):
+        def change_before_write(_session):
+            nonlocal pending
+            with Session(session.get_bind()) as other:
+                assert other.exec(select(ProjectDecision)).one().status == "send_uncertain"
+                if change == "revoked":
+                    other.get(Project, project_id).approval_config = {"mode": "normal"}
+                elif change == "card_closed":
+                    other.exec(select(CardProjection)).one().lifecycle_status = "expired"
+                elif change == "claim_lost":
+                    claim = other.exec(select(QuestionInteraction)).one()
+                    claim.status = "expired"
+                    claim.resolution_source = "native_request_closed"
+                else:
+                    pending = False
+                other.commit()
+
+        event.listen(session, "after_commit", change_before_write, once=True)
+
+        def unexpected_write():
+            pytest.fail("A stale reservation must not reach the transport")
+
+        assert not submit(unexpected_write)
+        decision = session.exec(select(ProjectDecision)).one()
+        assert decision.status == "not_sent"
+        interaction = session.exec(select(QuestionInteraction)).one()
+        expected_claim = (
+            ("expired", "native_request_closed") if change == "claim_lost" else ("pending", None)
+        )
+        assert (interaction.status, interaction.resolution_source) == expected_claim
+        assert session.exec(select(QuestionAnswer)).first() is None
+        assert session.exec(select(NotificationOutbox)).one().status == "sent"
+        checked.set()
+        return False
+
+    engine.feishu_bridge = RecordingBridge()
+    monkeypatch.setattr(engine.service, "is_project_owner_enabled", lambda _: False)
+    monkeypatch.setattr(root_agent_module, "queue_wechat_reminder", lambda *a, **kw: None)
+    request = asyncio.create_task(engine._request_native_approval(
+        project_id, codex_request("item/commandExecution/requestApproval",
+        {"itemId": "native-race", **_AUTHORIZED_COMMAND,
+         "availableDecisions": ["accept", "decline"]}),
+        reply=NativeApprovalReply(lambda: pending, send),
+    ))
+    try:
+        await asyncio.wait_for(checked.wait(), timeout=1)
+        if change == "transport_closed":
+            assert await request is None
+    finally:
+        if not request.done():
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        else:
+            await request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "write_failed", "deferred_write_error", "human_answered", "completed_while_draining",
+])
+async def test_automatic_native_approval_preserves_actual_outcome(
+    root_context, authorized_native_approval, monkeypatch, case,
+):
+    session, engine = root_context
+    project_id = authorized_native_approval
+
+    class RecordingBridge:
+        async def _send_interactive(self, *_args, **_kwargs):
+            return "om-original"
+
+    async def send(_response, submit, confirm):
+        if case == "write_failed":
+            def broken_pipe():
+                raise BrokenPipeError("approval stream closed")
+
+            submit(broken_pipe)
+            pytest.fail("Expected a pipe write failure")
+        if case == "deferred_write_error":
+            assert submit(lambda: None)
+            raise BrokenPipeError("approval stream closed during drain")
+        if case == "completed_while_draining":
+            assert submit(lambda: None)
+            confirm()
+            raise asyncio.CancelledError
+        interaction = session.exec(select(QuestionInteraction)).one()
+        question, = engine.service.get_questions_for_interaction(interaction.id)
+        claim = "user:test"
+        assert engine.service.claim_question_interaction(
+            interaction.id, resolution_source=claim,
+        )
+        await engine.service.submit_question_answer(
+            question.id, "拒绝并继续", "拒绝并继续", False, "test-user",
+            answer_source="user", commit=False,
+        )
+        assert engine.service.complete_question_interaction_claim(
+            interaction.id, claimed_by=claim, resolution_source="user", commit=False,
+        )
+        session.commit()
+        assert resolve_root_user_input(engine.service, interaction.id)
+        await asyncio.sleep(0)
+        def unexpected_write():
+            pytest.fail("The human responder already submitted the answer")
+
+        assert not submit(unexpected_write)
+        return False
+
+    engine.feishu_bridge = RecordingBridge()
+    monkeypatch.setattr(engine.service, "is_project_owner_enabled", lambda _: False)
+    request = engine._request_native_approval(
+        project_id, codex_request("item/commandExecution/requestApproval",
+        {"itemId": "native-race", **_AUTHORIZED_COMMAND,
+         "availableDecisions": ["accept", "decline"]}),
+        reply=NativeApprovalReply(lambda: True, send),
+    )
+    if case in {"write_failed", "deferred_write_error"}:
+        with pytest.raises(BrokenPipeError):
+            await request
+        assert session.exec(select(ProjectDecision)).one().status == "send_uncertain"
+        assert session.exec(select(QuestionInteraction)).one().status == "expired"
+        assert session.exec(select(QuestionAnswer)).first() is None
+    elif case == "completed_while_draining":
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert session.exec(select(ProjectDecision)).one().status == "applied"
+        assert session.exec(select(QuestionInteraction)).one().status == "answered"
+        assert session.exec(select(QuestionAnswer)).one().answer_source == "approval_policy"
+        assert {row.status for row in session.exec(select(NotificationOutbox))} == {"sent", "pending"}
+        return
+    else:
+        assert await request == {"decision": "decline"}
+        assert session.exec(select(ProjectDecision)).first() is None
+        interaction = session.exec(select(QuestionInteraction)).one()
+        assert interaction.status == "answered"
+        assert interaction.resolution_source == "user"
+    assert session.exec(select(NotificationOutbox)).one().status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_closed_native_approval_cancels_old_card_without_touching_new_turn(
+    root_context, monkeypatch,
+):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    session.commit()
+    send_started = asyncio.Event()
+
+    class HangingBridge:
+        async def _send_interactive(self, *_args, **_kwargs):
+            send_started.set()
+            await asyncio.Future()
+
+    engine.feishu_bridge = HangingBridge()
+    monkeypatch.setattr(engine.service, "is_project_owner_enabled", lambda _: False)
+    request = asyncio.create_task(engine._request_native_approval(
+        project.id, codex_request("item/commandExecution/requestApproval",
+        {"itemId": "old-approval", "turnId": "old-turn"}),
+    ))
+    await asyncio.wait_for(send_started.wait(), timeout=1)
+    engine.store.set_turn(project.id, turn_id="new-turn", status="waiting_user")
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+    assert session.exec(select(QuestionInteraction)).one().status == "expired"
+    assert session.exec(select(NotificationOutbox)).one().status == "cancelled"
+    assert engine.store.ensure(project.id).active_turn_id == "new-turn"
+    assert engine.store.ensure(project.id).status == "waiting_user"
+
+
+def test_native_once_excludes_other_scopes(root_context, authorized_native_approval):
+    session, engine = root_context
+    project = session.get(Project, authorized_native_approval)
+    grant = dict(project.approval_config["authorization"])
+    del grant["commands"]
+    project.approval_config = {"mode": "auto", "authorization": {**grant, "scope": "native_once"}}
+    session.commit()
+    for method, overrides in [
+        ("item/commandExecution/requestApproval", {"kind": "humanCommand"}),
+        ("item/commandExecution/requestApproval", {"kind": "writeStdin"}),
+        ("item/commandExecution/requestApproval", {"availableDecisions": ["decline"]}),
+        ("item/commandExecution/requestApproval", {"networkApprovalContext": {}}),
+        ("item/permissions/requestApproval", {"permissions": {}}),
+        ("item/fileChange/requestApproval", {"provider": "Claude"}),
+        ("mcpServer/elicitation/request", {}),
+    ]:
+        assert engine.service.get_native_approval_authorization(
+            project.id, method, {**_AUTHORIZED_COMMAND, **overrides}
+        ) is None

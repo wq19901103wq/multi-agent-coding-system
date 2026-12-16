@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import re
 import threading
@@ -538,8 +540,8 @@ class FeishuBridge:
         action = event.get("action", {})
         value = action.get("value", {})
         form_value = action.get("form_value") or {}
-        operator = event.get("operator", {})
-        operator_id = operator.get("operator_id", {})
+        operator = event.get("operator") or {}
+        operator_id = operator.get("operator_id") or operator
         open_id = operator_id.get("open_id", "")
         reserved = {
             "approval_id", "action", "state", "decision_id", "option_key",
@@ -624,6 +626,12 @@ class FeishuBridge:
         signature: str,
     ) -> bool:
         """Verify the signature on an incoming Feishu request."""
+        if self.encrypt_key and timestamp and nonce:
+            raw_body = body.encode("utf-8") if isinstance(body, str) else body
+            signed = (timestamp + nonce + self.encrypt_key).encode("utf-8")
+            expected = hashlib.sha256(signed + raw_body).hexdigest()
+            if hmac.compare_digest(expected.encode("ascii"), signature.encode("utf-8")):
+                return True
         return verify_signature(timestamp, nonce, body, signature, self.app_secret)
 
     def decrypt_payload(self, payload: dict[str, Any]) -> dict[str, Any]:

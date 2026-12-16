@@ -820,3 +820,14 @@ def test_recovery_drain_skips_running_and_waiting_user(api):
     ]
 
     assert ids == ["qualified"]
+
+
+def test_create_project_cannot_enable_automatic_approval(api):
+    client, service, _ = api
+    response = client.post("/projects", json={
+        "description": "A project with no operator authorization",
+        "approval_mode": "auto",
+    })
+    assert response.status_code == 400
+    assert service.list_projects() == []
+    assert list(service.settings.projects_dir.iterdir()) == []

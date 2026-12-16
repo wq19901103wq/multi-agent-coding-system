@@ -440,6 +440,7 @@ async def _drain_notification_outbox(
                     except Exception:
                         session.rollback()
                         logger.warning("Root report reconciliation failed", exc_info=True)
+                service.settle_undeliverable_root_reports()
                 for notice in pending_maintenance_audits(service):
                     notice_id = notice.id
                     try:

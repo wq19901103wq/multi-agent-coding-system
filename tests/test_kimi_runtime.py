@@ -436,3 +436,16 @@ async def test_wire_unexpected_exit_logs_exit_code(monkeypatch, tmp_path):
     process.stdout.feed_eof()
     await runtime._reader
     assert any('kimi exited with code -9' in str(message) for message in warnings)
+
+
+async def test_interrupt_before_prompt_cannot_write_to_kimi(wire):
+    runtime, process = wire
+    await runtime.resume_thread('kimi-session-uuid')
+    async def cancel_before_submission(event):
+        if event.kind == 'turn/started':
+            assert await runtime.interrupt(event.turn_id)
+    runtime.event_handler = cancel_before_submission
+    result = await runtime.run_turn('do not start')
+    assert not hasattr(process, 'prompt_id')
+    assert [e.kind for e in result.events] == ['turn/started', 'turn/completed']
+    assert result.status == 'interrupted'

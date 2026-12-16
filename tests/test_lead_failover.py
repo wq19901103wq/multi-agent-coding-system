@@ -5,7 +5,8 @@ import httpx
 import pytest
 from sqlmodel import select
 
-from tests.test_root_agent import root_context, _FakeLeadBindings
+from tests import test_root_agent
+from tests.test_root_agent import _FakeLeadBindings
 from mac_system.agents.codex_runtime import AppServerProtocolError
 from mac_system.agents.root_runtime import (
     AgentEvent,
@@ -15,9 +16,11 @@ from mac_system.agents.root_runtime import (
 )
 from mac_system.core import root_agent as module
 from mac_system.core.notification_service import retry_notification
+from mac_system.core.root_sessions import recover_interrupted_native_turns
 from mac_system.models import NotificationOutbox, Project, ProjectHistoryRound
 from mac_system.models import EventLog
 
+root_context = test_root_agent.root_context
 
 class Bridge:
     def __init__(self):
@@ -160,7 +163,8 @@ async def test_takeover_stops_old_writer_and_preserves_answer_once(takeover):
     history = session.exec(select(ProjectHistoryRound).where(ProjectHistoryRound.project_id == 'proj-root')).one()
     assert history.report_content == 'TAKEOVER_ANSWER' and history.report_ref
     project = session.get(Project, 'proj-root')
-    await engine._publish_handoff(project, handoff)
+    notice = engine._stage_handoff_notice(project, handoff)
+    await retry_notification(engine.service, engine.feishu_bridge, notice)
     await engine._publish_final(project, result)
     assert sum('助手自动接管' in str(c) for c in engine.feishu_bridge.cards) == 1
     assert sum('TAKEOVER_ANSWER' in str(c) for c in engine.feishu_bridge.cards) == 1
@@ -298,9 +302,12 @@ async def test_structured_infrastructure_failure_and_backup_failure(takeover):
 
 
 @pytest.mark.asyncio
-async def test_pending_handoff_resumes_durable_target_and_deduplicates_notice(takeover):
+@pytest.mark.parametrize("restart", [False, True])
+async def test_pending_handoff_resumes_durable_target_and_deduplicates_notice(takeover, restart):
     session, engine, calls, control = takeover
     engine.store.set_native_thread('proj-root', 'old-codex')
+    if restart:
+        engine.store.begin_turn('proj-root', user_request='原始任务')
     row = engine.store.prepare_provider_handoff('proj-root', provider='kimi_code', thread_id='durable-kimi',
                                                reason='offline', public_context='保留的公开进度')
     session.expire_all()
@@ -308,10 +315,21 @@ async def test_pending_handoff_resumes_durable_target_and_deduplicates_notice(ta
     assert row.status == 'running'
     assert row.active_turn_id is None
     assert project.execution_status == 'running'
-    await engine._publish_handoff(project, row.provider_handoff)
+    notice = engine._stage_handoff_notice(project, row.provider_handoff)
+    await retry_notification(engine.service, engine.feishu_bridge, notice)
     session.expire_all()  # reconstruct the durable state after a transport loss
-    result = await engine.run('proj-root', '重启后继续')
+    if restart:
+        assert 'proj-root' in recover_interrupted_native_turns(session)
+        target, request, *_ = engine.store.get_restart_recovery('proj-root')
+        assert (target, request) == ('durable-kimi', '原始任务')
+        result = await engine.run('proj-root', '重启后继续', request_origin='system_recovery',
+                                  recovery_thread_id=target)
+        assert engine.store.get_restart_recovery('proj-root') is None
+    else:
+        result = await engine.run('proj-root', '重启后继续')
     assert result.status == 'completed'
+    assert engine.store.ensure('proj-root').provider_handoff['status'] == 'completed'
+    assert len([c for c in calls if c[1] == 'run']) == 1
     assert ('kimi_code', 'resume', 'durable-kimi') in calls
     assert not any(c[0] == 'codex' for c in calls)
     assert '保留的公开进度' in next(c[2] for c in calls if c[1] == 'run')

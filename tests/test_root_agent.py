@@ -5,6 +5,8 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -67,6 +69,7 @@ from mac_system.models import (
     AgentWorkItem,
     Approval,
     BackendStatus,
+    CardProjection,
     DynamicToolCall,
     EventLog,
     NotificationOutbox,
@@ -81,6 +84,8 @@ from mac_system.models import (
     QuestionInteraction,
     RootAgentSession,
 )
+from mac_system.core.root_sessions import RootSessionStore, recover_interrupted_native_turns
+from mac_system.feishu import handlers as feishu_handlers
 from mac_system.feishu.card import build_content_card
 from mac_system.utils.usage import canonical_usage
 
@@ -3659,29 +3664,6 @@ def test_native_turn_failure_detail_reads_authoritative_completion_error():
 
 
 @pytest.mark.asyncio
-async def test_interrupted_turn_does_not_publish_partial_commentary_as_final(
-    root_context,
-):
-    session, engine = root_context
-    project = session.get(Project, "proj-root")
-
-    await engine._publish_final(
-        project,
-        TurnResult(
-            thread_id="thread-1",
-            turn_id="turn-interrupted",
-            status="interrupted",
-            final_message="我准备执行下一步。",
-            events=(),
-        ),
-    )
-
-    from mac_system.models import NotificationOutbox
-
-    assert session.exec(select(NotificationOutbox)).all() == []
-
-
-@pytest.mark.asyncio
 async def test_completed_report_is_published_before_owner_review(
     root_context, monkeypatch
 ):
@@ -3736,6 +3718,51 @@ async def test_completed_report_is_published_before_owner_review(
         "projection_key": "root-result:turn-report-review:1",
         "message_id": "om-1",
     }
+
+
+@pytest.mark.parametrize("outcome", ["late", "failed", "cancelled"])
+def test_report_retries_wait_for_earlier_pages(root_context, monkeypatch, outcome):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    engine.feishu_bridge = object()
+    engine.store.begin_turn(project.id, user_request="report")
+    engine.store.set_turn(project.id, turn_id="turn-pages", status="running")
+    history = engine.service.record_project_history_report(
+        project.id, native_turn_id="turn-pages", title="report", content="first second",
+        report_ref="report:turn-pages", report_status="delivery_pending",
+    )
+    monkeypatch.setattr(root_agent_module, "split_markdown_sections", lambda _: ["first", "second"])
+    first, last = engine._stage_turn_report(
+        project, TurnResult("thread", "turn-pages", "completed", "first second", ()),
+        user_request="report", request_origin="human", parent_decision_id=None,
+    )
+    session.commit()
+    assert engine.service.list_retryable_notifications(min_age_seconds=0) == [first]
+    if outcome == "late":
+        # A previous sender delivered the last page before losing the first receipt.
+        engine.service.finish_notification(last.id, provider_message_id="om-last")
+        assert reconcile_retried_root_report(engine.service, last, message_id="om-last") is None
+        assert engine.service.settle_undeliverable_root_reports() == 0
+        engine.service.finish_notification(first.id, provider_message_id="om-first")
+        assert reconcile_retried_root_report(engine.service, last, message_id="om-last")
+        assert reconcile_retried_root_report(engine.service, last, message_id="om-last") is None
+        assert session.exec(select(ProjectOwnerReview)).one().native_turn_id == "turn-pages"
+        session.refresh(history)
+        assert history.report_status == "completed"
+    else:
+        if outcome == "cancelled":
+            first.status = "cancelled"
+            session.commit()
+            engine.service.finish_notification(first.id, provider_message_id="om-late")
+            assert first.status == "cancelled"
+        else:
+            engine.service.finish_notification(first.id, error="rejected", retryable=False)
+        assert engine.service.settle_undeliverable_root_reports() == 1
+        assert engine.service.settle_undeliverable_root_reports() == 0
+        session.refresh(history)
+        assert history.report_status == "delivery_failed"
+        assert session.exec(select(ProjectOwnerReview)).first() is None
 
 
 @pytest.mark.asyncio
@@ -6042,72 +6069,6 @@ async def test_project_owner_answers_native_question_and_publishes_decision_card
     assert "调整决定" in rendered
     assert bridge.deleted == ["om-2"]
     assert bridge.updates == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("approval_kind", "extra_params", "expected_response", "expected_choice"),
-    [
-        ("commandExecution", {"availableDecisions": ["acceptForSession", "accept"]},
-         {"decision": "accept"}, "允许本次"),
-        ("commandExecution", {"availableDecisions": ["decline", "acceptForSession"]},
-         {"decision": "decline"}, "拒绝并继续"),
-        ("fileChange", {}, {"decision": "accept"}, "允许本次"),
-        ("permissions", {"permissions": {"network": {"enabled": True}}},
-         {"permissions": {"network": {"enabled": True}}, "scope": "turn"}, "允许本轮"),
-    ],
-)
-async def test_automatic_native_approval_persists_answer_and_receipt(
-    root_context, monkeypatch, approval_kind, extra_params, expected_response,
-    expected_choice,
-):
-    session, engine = root_context
-    project = session.get(Project, "proj-root")
-    project.approval_config = {"mode": "auto", "authority_ref": "human-instruction"}
-    project.feishu_chat_id = "oc-chat"
-    session.commit()
-    engine.store.set_turn(project.id, turn_id="turn-1", status="running")
-
-    deliveries = []
-
-    class UnavailableBridge:
-        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
-            deliveries.append((recipient, card))
-            decision = session.exec(select(ProjectDecision)).one()
-            assert decision.status == "applied"
-            assert decision.answer_payload == expected_response
-            raise httpx.ConnectError("Feishu unavailable")
-
-    async def unexpected_owner(*args):
-        pytest.fail("The approval policy should answer before Owner review")
-
-    engine.feishu_bridge = UnavailableBridge()
-    monkeypatch.setattr(engine, "_project_owner_decide", unexpected_owner)
-    method = f"item/{approval_kind}/requestApproval"
-    params = {
-        "turnId": "turn-1", "itemId": "test-approval", "command": "git status",
-        **extra_params,
-    }
-    for _ in range(2):
-        response = await asyncio.wait_for(
-            engine._request_native_approval(project.id, codex_request(method, params)), timeout=1,
-        )
-        assert response == expected_response
-
-    assert len(deliveries) == 1
-    rendered = str(deliveries[0][1])
-    assert expected_choice in rendered
-    assert "已按项目设置自动处理" in rendered
-    assert "提交答案" not in rendered
-    interaction = session.exec(select(QuestionInteraction)).one()
-    assert interaction.status == "answered"
-    assert interaction.resolution_source == "approval_policy"
-    assert not interaction.escalated_to_user
-    answer = session.exec(select(QuestionAnswer)).one()
-    assert answer.answer_source == "approval_policy"
-    assert answer.source_refs == ["human-instruction"]
-    assert session.exec(select(NotificationOutbox)).one().status == "failed"
-    assert session.get(Project, project.id).execution_status == "running"
 
 
 @pytest.mark.asyncio
@@ -9813,3 +9774,332 @@ async def test_restart_forecast_waits_for_foreign_loop_pause(monkeypatch):
         thread.join(4)
         owner.close()
         stopped.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_times_out", [False, True])
+async def test_cancel_expires_old_card_when_terminal_cleanup_fails(
+    root_context, monkeypatch, cleanup_times_out
+):
+    session, engine = root_context
+    project_id = "proj-root"
+    engine.store.begin_turn(project_id, user_request="原轮")
+    engine.store.set_turn(project_id, turn_id="turn-running", status="waiting_user")
+    session.add(QuestionInteraction(
+        id="old", project_id=project_id, batch_key="old", card_message_id="card-old"
+    ))
+    session.commit()
+    cleanup_started = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    cleanup_done = asyncio.Event()
+    provider_close_order = []
+
+    class RunningRoot:
+        active_turn_id = "turn-running"
+
+        async def interrupt(self, turn_id):
+            assert turn_id == "turn-running"
+            self.active_turn_id = None
+            return True
+
+        async def clean_background_terminals(self):
+            cleanup_started.set()
+            try:
+                await finish_cleanup.wait()
+                raise AppServerProtocolError("cleanup failed")
+            finally:
+                cleanup_done.set()
+
+        async def close(self):
+            provider_close_order.append(cleanup_done.is_set())
+
+    if cleanup_times_out:
+        monkeypatch.setattr(root_agent_module, "_STOP_PROVIDER_SECONDS", 0.2)
+    root_agent_module._ROOT_THREADS[project_id] = root_agent_module._RootHandle(
+        RunningRoot(), asyncio.get_running_loop(), "codex", engine=engine
+    )
+    monkeypatch.setattr(feishu_handlers, "_chat_id", lambda *_: "chat-1")
+    monkeypatch.setattr(feishu_handlers, "_active_project", lambda *_: engine.service.get_project(project_id))
+    close_card = AsyncMock()
+    send_card = AsyncMock()
+    monkeypatch.setattr(feishu_handlers, "_close_historical_interaction", close_card)
+    monkeypatch.setattr(feishu_handlers, "_send_card", send_card)
+    ctx = SimpleNamespace(
+        service=SimpleNamespace(
+            get_pending_intent=lambda *_: None,
+            user_can_access_project=lambda *_: True,
+        ),
+        orchestrator=SimpleNamespace(stop_root_turn=engine.stop_turn),
+    )
+    cancel = asyncio.create_task(feishu_handlers._handle_command(
+        ctx, SimpleNamespace(open_id="human"), "/cancel"
+    ))
+    shutdown = None
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), 2)
+        shutdown = asyncio.create_task(root_agent_module.close_root_threads())
+        if not cleanup_times_out:
+            finish_cleanup.set()
+        await asyncio.wait_for(asyncio.gather(cancel, shutdown), 2)
+        assert provider_close_order == [True]
+        close_card.assert_awaited_once_with(ctx, "card-old")
+        send_card.assert_awaited_once()
+        assert "后台终端是否已停止仍未确认" in send_card.await_args.args[3]
+        assert send_card.await_args.kwargs["color"] == "orange"
+        with Session(engine.bind) as restarted_session:
+            assert restarted_session.get(QuestionInteraction, "old").status == "expired"
+            assert not RootSessionStore(restarted_session).ensure(project_id).restart_recovery_pending
+    finally:
+        finish_cleanup.set()
+        tasks = [task for task in (cancel, shutdown) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_stop_finalizes_old_cards_before_queued_turn(
+    root_context, monkeypatch
+):
+    session, engine = root_context
+    project_id = "proj-root"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    engine.store.begin_turn(project_id, user_request="原轮")
+    engine.store.set_turn(project_id, turn_id="turn-old", status="waiting_user")
+    session.add(QuestionInteraction(
+        id="old", project_id=project_id, batch_key="old", card_message_id="card-old"
+    ))
+    session.commit()
+
+    class FinishingRoot:
+        active_turn_id = "turn-old"
+
+        async def interrupt(self, turn_id):
+            assert turn_id == "turn-old"
+            entered.set()
+            await release.wait()
+            self.active_turn_id = None
+            engine.store.finish_active_history_round(project_id, status="interrupted")
+            engine.store.set_turn(
+                project_id, turn_id=None, status="idle", restart_recovery_pending=True
+            )
+            return False
+
+    with root_agent_module._ROOT_THREADS_GUARD:
+        root_agent_module._ROOT_THREADS[project_id] = root_agent_module._RootHandle(
+            FinishingRoot(), asyncio.get_running_loop(), "codex"
+        )
+
+    class NewTurnOpened(Exception):
+        pass
+
+    def begin_new_turn(*args, **kwargs):
+        assert session.get(QuestionInteraction, "old").status == "expired"
+        assert not engine.store.ensure(project_id).restart_recovery_pending
+        session.add(QuestionInteraction(
+            id="new", project_id=project_id, batch_key="new", card_message_id="card-new"
+        ))
+        session.commit()
+        raise NewTurnOpened
+
+    monkeypatch.setattr(engine.store, "begin_turn", begin_new_turn)
+    first = asyncio.create_task(engine.stop_turn(project_id))
+    await asyncio.wait_for(entered.wait(), 2)
+    second = asyncio.create_task(engine.stop_turn(project_id))
+    queued = asyncio.create_task(engine.run(project_id, "新轮"))
+    try:
+        await asyncio.sleep(0)
+        assert not second.done()
+        assert not queued.done()
+        release.set()
+        assert await asyncio.wait_for(asyncio.gather(first, second), 2) == [
+            (True, ("card-old",)), (True, ("card-old",))
+        ]
+        with pytest.raises(NewTurnOpened):
+            await asyncio.wait_for(queued, 2)
+        assert session.get(QuestionInteraction, "new").status == "pending"
+    finally:
+        release.set()
+        for task in (first, second, queued):
+            task.cancel()
+        await asyncio.gather(first, second, queued, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_shutdown_close_and_cancels_recovery(root_context):
+    session, engine = root_context
+    project_id = "proj-root"
+    engine.store.set_native_thread(project_id, "thread-1")
+    engine.store.begin_turn(project_id, user_request="原轮")
+    engine.store.set_turn(project_id, turn_id="turn-running", status="running")
+    session.add(QuestionInteraction(
+        id="old", project_id=project_id, batch_key="old", card_message_id="card-old"
+    ))
+    session.commit()
+    closing = asyncio.Event()
+    finish_close = asyncio.Event()
+
+    class ClosingRoot:
+        active_turn_id = "turn-running"
+
+        async def interrupt(self, turn_id):
+            return False
+
+        async def close(self):
+            self.active_turn_id = None
+            closing.set()
+            await finish_close.wait()
+
+    root_agent_module._ROOT_THREADS[project_id] = root_agent_module._RootHandle(
+        ClosingRoot(), asyncio.get_running_loop(), "codex", engine=engine
+    )
+    shutdown = asyncio.create_task(root_agent_module.close_root_threads())
+    stop = None
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        stop = asyncio.create_task(engine.stop_turn(project_id))
+        await asyncio.sleep(0)
+        assert not stop.done()
+        finish_close.set()
+        assert await asyncio.wait_for(stop, 2) == (True, ("card-old",))
+        await asyncio.wait_for(shutdown, 2)
+        with Session(engine.bind) as restarted_session:
+            assert project_id not in recover_interrupted_native_turns(restarted_session)
+            assert RootSessionStore(restarted_session).get_restart_recovery(project_id) is None
+            assert restarted_session.get(QuestionInteraction, "old").status == "expired"
+    finally:
+        finish_close.set()
+        tasks = [task for task in (stop, shutdown) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_context", ["file"], indirect=True)
+@pytest.mark.parametrize(
+    "stop_at", ["codex_close", "handoff_card", "handoff_retry", "kimi_init", None],
+)
+async def test_stop_prevents_handoff_from_replaying_original_request(
+    root_context, monkeypatch, stop_at,
+):
+    session, engine = root_context
+    project_id = "proj-root"
+    project = session.get(Project, project_id)
+    project.feishu_chat_id = "test-chat"
+    engine.settings = _quota_failover_settings(root_context)
+    reached = asyncio.Event()
+    resume = asyncio.Event()
+    sent_prompts, sent_cards = [], []
+    card_attempts = 0
+
+    async def pause_at(boundary):
+        if boundary == stop_at:
+            reached.set()
+            await resume.wait()
+
+    class Codex(_AlwaysFailedRoot):
+        active_turn_id = None
+
+        async def close(self):
+            await pause_at("codex_close")
+
+    class Kimi(_CompletedRoot):
+        async def run_turn(self, text):
+            sent_prompts.append(text)
+            return await super().run_turn(text)
+
+    class Bridge:
+        async def _send_interactive(self, recipient, card, *, receive_id_type):
+            nonlocal card_attempts
+            card_attempts += 1
+            await pause_at("handoff_card")
+            if card_attempts == 1 and stop_at == "handoff_retry":
+                await pause_at("handoff_retry")
+                request = httpx.Request("POST", "https://example.test/card")
+                response = httpx.Response(429, request=request)
+                raise httpx.HTTPStatusError("rate limited", request=request, response=response)
+            sent_cards.append(card)
+            return "handoff-card"
+
+    codex = Codex()
+    engine.feishu_bridge = Bridge()
+    engine.store.set_native_thread(project_id, codex.thread_id)
+    engine.store.begin_turn(project_id, user_request="原始任务")
+    engine.store.set_turn(project_id, turn_id="fail-turn", status="running")
+    round_id = engine.store.ensure(project_id).active_history_round_id
+    session.add(QuestionInteraction(
+        id="old", project_id=project_id, batch_key="old", card_message_id="card-old",
+    ))
+    session.commit()
+    _seed_turn_state(engine)
+    root_agent_module._ROOT_THREADS[project_id] = root_agent_module._RootHandle(
+        codex, asyncio.get_running_loop(), "codex", engine=engine,
+    )
+
+    async def root_thread(_project, **_kwargs):
+        durable = engine.store.ensure(project_id)
+        if durable.provider == "codex":
+            return codex
+        await pause_at("kimi_init")
+        kimi = Kimi()
+        kimi.thread_id = durable.native_thread_id
+        return kimi
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "接续任务")
+    turn = asyncio.create_task(engine._run_with_failover(project, "原始任务", progress))
+    stop = None
+    try:
+        if stop_at is not None:
+            await asyncio.wait_for(reached.wait(), 2)
+            with Session(engine.bind) as stop_session:
+                stopper = RootAgentEngine(stop_session, FakeRuntime({}), engine.settings)
+                stop = asyncio.create_task(stopper.stop_turn(project_id))
+                if stop_at == "codex_close":
+                    await asyncio.sleep(0)
+                    assert project_id in root_agent_module._ROOT_STOPS
+                    assert not stop.done()
+                    resume.set()
+                assert await asyncio.wait_for(stop, 2) == (True, ("card-old",))
+            resume.set()
+        _, result = await asyncio.wait_for(turn, 2)
+
+        with Session(engine.bind) as witness:
+            durable = RootSessionStore(witness).ensure(project_id)
+            if stop_at is None:
+                assert result.status == "completed"
+                assert durable.provider_handoff["status"] == "completed"
+                assert len(sent_prompts) == 1 and "原始任务" in sent_prompts[0]
+                assert len(sent_cards) == 1
+                assert witness.exec(select(CardProjection)).one().lifecycle_status == "published"
+            else:
+                assert result.status == "interrupted"
+                assert witness.get(ProjectHistoryRound, round_id).report_status == "interrupted"
+                assert witness.get(QuestionInteraction, "old").status == "expired"
+                assert durable.active_history_round_id is None
+                assert not durable.restart_recovery_pending
+                assert not sent_prompts
+                if stop_at == "codex_close":
+                    assert not durable.provider_handoff
+                    assert not sent_cards
+                else:
+                    assert durable.provider_handoff["status"] == "interrupted"
+            if stop_at in {"handoff_card", "handoff_retry"}:
+                notice = witness.exec(select(NotificationOutbox)).one()
+                assert notice.status == "cancelled"
+                assert witness.exec(select(CardProjection)).first() is None
+                assert await retry_notification(
+                    ProjectService(witness), engine.feishu_bridge, notice,
+                ) == notice.provider_message_id
+                assert card_attempts == 1
+                if stop_at == "handoff_retry":
+                    assert not sent_cards
+    finally:
+        resume.set()
+        tasks = [task for task in (stop, turn) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

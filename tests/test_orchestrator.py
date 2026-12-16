@@ -56,13 +56,13 @@ async def test_cancel_uses_native_interrupt(facade, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stop_turn_preserves_project_and_uses_native_interrupt(
+async def test_stop_turn_preserves_project_and_returns_obsolete_cards(
     facade, monkeypatch
 ):
-    engine = SimpleNamespace(interrupt=AsyncMock(return_value=True))
+    engine = SimpleNamespace(stop_turn=AsyncMock(return_value=(True, ("om-old",))))
     monkeypatch.setattr(facade, "_engine", lambda: engine)
 
-    assert await facade.stop_root_turn("p1") is True
+    assert await facade.stop_root_turn("p1") == (True, ("om-old",))
 
     facade.project_service.cancel_project.assert_not_awaited()
-    engine.interrupt.assert_awaited_once_with("p1")
+    engine.stop_turn.assert_awaited_once_with("p1")
