@@ -22,6 +22,9 @@ _DEFAULT_INTERVAL_SECONDS = 60
 _DEFAULT_COOLDOWN_SECONDS = 1_800
 _DEFAULT_MAX_PER_SCAN = 3
 _DEFAULT_FAILED_ROUND_WINDOW_HOURS = 6
+# A session left "running" by begin_turn without a native turn id is stuck:
+# nothing can steer it and the scan below previously never picked it up.
+_DEFAULT_STALE_RUNNING_GRACE_SECONDS = 900
 
 QUEUED_REQUEST_KEY = "queued_user_request_ts"
 LAST_ATTEMPT_KEY = "auto_recovery_last_attempt_ts"
@@ -40,6 +43,12 @@ def auto_recovery_config(agent_config: dict) -> dict:
         "max_per_scan": int(block.get("max_per_scan", _DEFAULT_MAX_PER_SCAN)),
         "failed_round_window_hours": int(
             block.get("failed_round_window_hours", _DEFAULT_FAILED_ROUND_WINDOW_HOURS)
+        ),
+        "stale_running_grace_seconds": int(
+            block.get(
+                "stale_running_grace_seconds",
+                _DEFAULT_STALE_RUNNING_GRACE_SECONDS,
+            )
         ),
     }
 
@@ -62,12 +71,33 @@ def _recovery_candidate(
     row: RootAgentSession,
     config: dict,
 ) -> bool:
-    """True when the project is idle-disconnected and past its cooldown."""
+    """True when the project is disconnected and past its cooldown."""
     if project.status != "active":
         return False
-    if row.status != "idle" or row.active_turn_id is not None:
+    if row.active_turn_id is not None or row.status not in {"idle", "running"}:
         return False
-    if project.execution_status in {"running", "owner_reviewing", "waiting_user"}:
+    # begin_turn starts the durable row as "running" with no native turn id
+    # (root_sessions.py set_turn(turn_id=None)) and projects that same state
+    # onto Project.execution_status. If no turn event ever binds one, the
+    # session is stuck; the old idle-only gate never rescues it, so the stale
+    # running row itself is the disconnect signal. A live turn keeps updating
+    # the row through append_event, so only rows that have gone stale qualify.
+    stale_running = False
+    if row.status == "running":
+        grace = int(
+            config.get(
+                "stale_running_grace_seconds",
+                _DEFAULT_STALE_RUNNING_GRACE_SECONDS,
+            )
+        )
+        stale_running = row.updated_at is None or (
+            datetime.utcnow() - row.updated_at
+        ).total_seconds() >= grace
+        if not stale_running:
+            return False
+    if project.execution_status in {"owner_reviewing", "waiting_user"}:
+        return False
+    if project.execution_status == "running" and not stale_running:
         return False
     context = project.context or {}
     if context.get("runtime_reset_required") or context.get("auto_recovery_paused"):
@@ -78,6 +108,11 @@ def _recovery_candidate(
         if elapsed < int(config["cooldown_seconds"]):
             return False
     if context.get(QUEUED_REQUEST_KEY):
+        return True
+    # A real begin_turn consumes the queued stamp and clears last_error, so a
+    # stuck running row carries none of the older signals: its staleness is
+    # the only remaining evidence that the turn never bound.
+    if stale_running:
         return True
     if str(row.last_error or "").strip() and str(
         row.last_user_request or ""
@@ -124,10 +159,22 @@ def list_disconnected_candidates(
     return candidates
 
 
-def stamp_recovery_attempt(session: Session, project: Project, scanned_at: datetime) -> bool:
-    """Claim only the scanned version, without overwriting a concurrent reset."""
+def stamp_recovery_attempt(
+    session: Session,
+    project: Project,
+    scanned_at: datetime,
+    *,
+    row: RootAgentSession | None = None,
+) -> bool:
+    """Claim only the scanned version, without overwriting a concurrent reset.
+
+    When the caller passes the scanned session row, the claim additionally
+    requires the row's staleness snapshot to be unchanged: a turn that bound
+    or a heartbeat that refreshed ``updated_at`` in the meantime voids the
+    claim, since recovery is only meant for rows that really stalled.
+    """
     now = datetime.utcnow()
-    result = session.execute(
+    stmt = (
         update(Project)
         .where(Project.id == project.id, Project.updated_at == scanned_at)
         .values(
@@ -135,6 +182,18 @@ def stamp_recovery_attempt(session: Session, project: Project, scanned_at: datet
             updated_at=now,
         ).execution_options(synchronize_session=False)
     )
+    if row is not None:
+        stmt = stmt.where(
+            select(RootAgentSession.id)
+            .where(
+                RootAgentSession.id == row.id,
+                RootAgentSession.updated_at == row.updated_at,
+                RootAgentSession.status == row.status,
+                RootAgentSession.active_turn_id.is_(None),
+            )
+            .exists()
+        )
+    result = session.execute(stmt)
     return result.rowcount == 1
 
 

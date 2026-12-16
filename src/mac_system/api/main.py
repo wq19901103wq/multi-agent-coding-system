@@ -622,7 +622,7 @@ async def _drain_disconnected_recovery() -> None:
                     trigger = build_disconnected_recovery_trigger(
                         project, row, session
                     )
-                    if not stamp_recovery_attempt(session, project, scanned_at):
+                    if not stamp_recovery_attempt(session, project, scanned_at, row=row):
                         continue
                     orchestrator.schedule_root_agent(
                         project.id,

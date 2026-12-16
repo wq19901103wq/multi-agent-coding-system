@@ -3918,14 +3918,35 @@ class RootAgentEngine:
 
     def _delegation_catalog(self, project_id: str, context: ToolContext, scope: _DispatchScope) -> dict[str, list[str]]:
         # A stale transport or an old catalog never grants execution rights.
+        with _ROOT_THREADS_GUARD:
+            handle = _ROOT_THREADS.get(project_id)
+            handle_pair = None
+            if handle is not None and not handle.closing:
+                runtime = getattr(handle, "runtime", None)
+                loop = getattr(handle, "loop", None)
+                if runtime is not None and loop is not None and loop.is_running():
+                    handle_pair = (
+                        getattr(runtime, "thread_id", None),
+                        getattr(runtime, "active_turn_id", None),
+                    )
         with Session(self.bind) as session:
             current = session.get(Project, project_id)
             root = RootSessionStore(session).ensure(project_id)
+            # Durable state can lag the native turn boundary: a live turn may
+            # stream for a while before its TURN_STARTED projection binds the
+            # row, or a restart recovery may leave the row idle while the
+            # handle still owns the turn. Accept either the durable pair or a
+            # live, non-closing handle pair, keeping thread and turn from the
+            # same authority; a session with no turn anywhere still fails.
+            durable_pair = (root.native_thread_id, root.active_turn_id)
+            identity_matches = (
+                durable_pair == (context.thread_id, context.turn_id)
+                or (handle_pair is not None and handle_pair == (context.thread_id, context.turn_id))
+            )
             if (not current or project_id in _PROJECT_RESETTING
                     or (current.context or {}).get("runtime_reset_required")
                     or not context.thread_id or not context.turn_id
-                    or root.native_thread_id != context.thread_id
-                    or root.active_turn_id != context.turn_id
+                    or not identity_matches
                     or not self.lead_runtime_registry.supports_mcp(root.provider)
                     or self._project_multi_agent_mode(current)[0] != "proactive"):
                 raise ValueError("MAC delegation is not active for this session")

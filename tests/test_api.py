@@ -822,6 +822,86 @@ def test_recovery_drain_skips_running_and_waiting_user(api):
     assert ids == ["qualified"]
 
 
+def test_recovery_drain_rescues_stuck_running_sessions(api):
+    """begin_turn-realistic stuck state: execution_status running, queued consumed,
+    last_error cleared, no turn ever bound, row.updated_at frozen (no events)."""
+    from mac_system.core import auto_recovery
+    from mac_system.core.root_sessions import RootSessionStore
+    from mac_system.models import Project
+
+    _, service, _ = api
+    session = service.session
+
+    def add(project_id, user_request="继续"):
+        session.add(
+            Project(
+                id=project_id,
+                name=project_id,
+                task_type="feature",
+                description=project_id,
+                status="active",
+                execution_status="idle",
+                workspace_path=f"/tmp/{project_id}",
+                context={"queued_user_request_ts": datetime.utcnow().isoformat()},
+            )
+        )
+        session.commit()
+        store = RootSessionStore(session)
+        # Mirrors the real begin_turn: consumes the queued stamp, clears
+        # last_error and projects execution_status="running" with no turn id.
+        # TURN_STARTED never bound because the native thread no longer matches.
+        store.begin_turn(project_id, user_request=user_request)
+        return store
+
+    stale = datetime.utcnow() - timedelta(minutes=30)
+    fresh = datetime.utcnow()
+    add("stuck-stale")
+    row = RootSessionStore(session).ensure("stuck-stale")
+    row.updated_at = stale
+    session.add(row)
+    add("stuck-fresh")
+    row = RootSessionStore(session).ensure("stuck-fresh")
+    row.updated_at = fresh
+    session.add(row)
+    add("bound")
+    row = RootSessionStore(session).ensure("bound")
+    row.active_turn_id = "turn-1"
+    row.updated_at = stale
+    session.add(row)
+    session.commit()
+    store = RootSessionStore(session).ensure("stuck-stale")
+    assert store.status == "running" and store.active_turn_id is None
+    project = session.get(Project, "stuck-stale")
+    assert project.execution_status == "running"
+    assert not (project.context or {}).get("queued_user_request_ts")
+    assert not (project.context or {}).get("last_error")
+    config = {
+        "cooldown_seconds": 1800,
+        "max_per_scan": 3,
+        "failed_round_window_hours": 6,
+        "stale_running_grace_seconds": 900,
+    }
+    ids = [
+        p.id
+        for p, _ in auto_recovery.list_disconnected_candidates(session, config)
+    ]
+
+    assert ids == ["stuck-stale"]
+
+    # A turn that binds between scan and claim voids the recovery claim based
+    # on the stale snapshot: the row EXISTS guard must reject it even though
+    # Project.updated_at is unchanged.
+    scanned = session.get(Project, "stuck-stale").updated_at
+    row = RootSessionStore(session).ensure("stuck-stale")
+    row.active_turn_id = "new-turn"
+    session.add(row)
+    session.commit()
+    project = session.get(Project, "stuck-stale")
+    assert auto_recovery.stamp_recovery_attempt(
+        session, project, scanned, row=RootSessionStore(session).ensure("stuck-stale")
+    ) is False
+
+
 def test_create_project_cannot_enable_automatic_approval(api):
     client, service, _ = api
     response = client.post("/projects", json={
