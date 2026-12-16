@@ -717,7 +717,6 @@ def schedule_project_owner_review(
                     return
                 from mac_system.feishu.accounts import create_feishu_bridge
 
-                engine = None
                 try:
                     bridge = create_feishu_bridge(settings, project.bot_account_id)
                     engine = RootAgentEngine(
@@ -748,11 +747,13 @@ def schedule_project_owner_review(
                     )
                 except Exception as exc:
                     session.rollback()
-                    failed = service.fail_project_owner_review(review.id, str(exc) or type(exc).__name__)
-                    if failed is not None and engine is not None:
+                    failed = service.fail_project_owner_review(
+                        review_id, redact_text(str(exc) or type(exc).__name__)
+                    )
+                    if failed is not None:
                         try:
-                            await engine._sync_report_owner_review_card(
-                                project, failed
+                            await RootAgentEngine._deliver_owner_review_status(
+                                service, bridge, project, failed
                             )
                         except Exception:
                             logger.warning(
@@ -7433,7 +7434,19 @@ class RootAgentEngine:
 
         if self.feishu_bridge is None or not project.feishu_chat_id:
             return
-        projection_service = service or self.service
+        await self._deliver_owner_review_status(
+            service or self.service, self.feishu_bridge, project, review,
+            conclusion=conclusion, decision=decision, parent_decision=parent_decision,
+        )
+
+    @staticmethod
+    async def _deliver_owner_review_status(
+        projection_service: ProjectService, bridge: Any, project: Project, review: Any,
+        *, conclusion: str | None = None, decision: ProjectDecision | None = None,
+        parent_decision: ProjectDecision | None = None,
+    ) -> None:
+        if not project.feishu_chat_id:
+            return
         report_card = dict((review.input_payload or {}).get("report_card") or {})
         projection_key = str(report_card.get("projection_key") or "").strip()
         if not projection_key:
@@ -7608,7 +7621,7 @@ class RootAgentEngine:
         try:
             await deliver_card(
                 projection_service,
-                self.feishu_bridge,
+                bridge,
                 dedupe_key=(
                     f"project-owner-source-status:{review.id}:"
                     f"{review.status}:{review.outcome}:{conclusion or ''}"

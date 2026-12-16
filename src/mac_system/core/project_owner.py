@@ -2479,7 +2479,9 @@ class ProjectOwner:
                     if blocked is not None:
                         raise ProjectLeadRuntimeError(f"{provider} 已标记为不可用")
                     runtime = create_runtime()
-                    turn_result = await asyncio.wait_for(run_attempt(), timeout=remaining)
+                    # Leave time for an authorized backup when a provider hangs.
+                    timeout = remaining / 2 if next_candidate < len(candidates) else remaining
+                    turn_result = await asyncio.wait_for(run_attempt(), timeout=timeout)
                 except (ProjectLeadRuntimeError, OSError, asyncio.TimeoutError) as exc:
                     transport_error = exc
                 finally:

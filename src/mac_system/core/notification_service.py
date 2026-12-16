@@ -113,6 +113,10 @@ async def deliver_card(
         conversation_id=conversation_id,
         bot_account_id=bot_account_id,
     )
+    # A worker that failed to initialize its Feishu client can still persist
+    # the card. Leave it unclaimed for the normal account outbox drain.
+    if bridge is None:
+        return notification.provider_message_id if notification.status == "sent" else None
     if intent_type == "report" and lifecycle_status == "failed" and project_id:
         queue_wechat_reminder(
             service, event_key=f"failure:{dedupe_key}", project_id=project_id,

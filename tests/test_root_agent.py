@@ -632,9 +632,14 @@ async def test_repeated_owner_dispatch_runs_one_review(root_context, monkeypatch
 @pytest.mark.asyncio
 async def test_owner_initialization_error_closes_job_and_late_dispatch_is_ignored(root_context, monkeypatch):
     session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-test"
+    session.commit()
     review = engine.service.ensure_project_owner_review_job(
         "proj-root", request_item_id="report:setup", native_turn_id="setup",
         title="report", content="done", user_request="request",
+        report_card={"title": "report", "content": "done",
+                     "message_id": "om-original", "projection_key": "root-result:setup:1"},
     )
     review_id = review.id
     def unavailable(*args):
@@ -653,6 +658,11 @@ async def test_owner_initialization_error_closes_job_and_late_dispatch_is_ignore
     assert review.status == "failed" and review.last_error == "bridge unavailable"
     dispatch()
     assert review_id not in root_agent_module._OWNER_REVIEW_TASKS
+    notice = session.exec(select(NotificationOutbox)).one()
+    assert notice.status == "pending" and notice.attempt_count == 0
+    assert notice.payload["lifecycle_status"] == "owner_review_failed"
+    assert notice.payload["update_message_id"] == "om-original"
+    assert "bridge unavailable" in str(notice.payload["card"])
 
 
 def test_project_display_name_hides_internal_ids_and_compacts_long_names():

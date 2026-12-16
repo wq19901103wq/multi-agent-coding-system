@@ -41,6 +41,8 @@ def owner_takeover(owner_context):
 
         async def run_turn(self, text, *, output_schema=None):
             calls.append((self.provider, 'run'))
+            if self.provider == 'codex' and control['stage'] == 'hang':
+                await asyncio.Event().wait()
             if self.provider == 'codex' and control['stage'] == 'run':
                 if isinstance(control['error'], Exception):
                     raise control['error']
@@ -166,6 +168,34 @@ async def test_owner_failover_never_loops_or_ignores_cancellation(owner_takeover
     with pytest.raises(asyncio.CancelledError if mode == 'cancelled' else RuntimeError):
         await owner.decide(project, [_question()])
     assert calls.count(('kimi_code', 'build')) == (1 if mode == 'backup_failure' else 0)
+
+
+@pytest.mark.asyncio
+async def test_owner_hung_primary_leaves_backup_time_in_the_same_budget(owner_takeover, monkeypatch):
+    from mac_system.core import project_owner
+    owner, project, calls, control = owner_takeover
+    control["stage"] = "hang"
+    owner.settings.agent_timeout_seconds = 600
+    elapsed = 0
+    timeouts = []
+    wait_for = asyncio.wait_for
+
+    async def scaled(coro, *, timeout):
+        nonlocal elapsed
+        timeouts.append(timeout)
+        try:
+            return await wait_for(coro, 0.02)
+        except asyncio.TimeoutError:
+            elapsed += timeout
+            raise
+
+    monkeypatch.setattr(project_owner, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(project_owner.asyncio, "wait_for", scaled)
+    result = await owner.decide(project, [_question()])
+    assert result.outcome == "defer"
+    assert timeouts == [300, 300]
+    assert calls.index(("codex", "close")) < calls.index(("kimi_code", "build"))
+    assert calls.count(("kimi_code", "run")) == 1
 
 
 @pytest.mark.asyncio

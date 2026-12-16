@@ -389,7 +389,8 @@ async def test_owner_report_review_uses_full_execution_budget_not_180s_cap(
     )
     await ProjectOwner(
         service,
-        Settings(PROJECTS_DIR=tmp_path / "projects", AGENT_TIMEOUT_SECONDS=600),
+        Settings(PROJECTS_DIR=tmp_path / "projects", AGENT_TIMEOUT_SECONDS=600,
+                 PROJECT_LEAD_FAILOVER_PROVIDER=""),
     ).review_report(
         project,
         title="本轮结果",
