@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, update
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import aliased, load_only
 from sqlmodel import Session, select
 
 from mac_system.config import get_settings, path_within_allowed_bind_roots
@@ -978,13 +978,69 @@ class ProjectService:
             ).all()
         )
 
-    def claim_owner_choice(self, decision_id: str, selected: str, actor: str, channel: str):
-        """A button and a WeChat number may race. Record exactly one choice."""
-        claimed = self.session.exec(
-            update(ProjectDecision).where(
-                ProjectDecision.id == decision_id, ProjectDecision.status == "requires_user",
-            ).values(status="resolved_by_user")
+    @staticmethod
+    def _outdated_report_advice():
+        """Only delivered next-step suggestions replace earlier suggestions."""
+        newer = aliased(ProjectDecision)
+        return and_(
+            ProjectDecision.decision_type == "advice",
+            func.coalesce(ProjectDecision.request_item_id, "").like("report:%"),
+            select(newer.id).where(
+                newer.project_id == ProjectDecision.project_id,
+                newer.decision_type == "advice",
+                newer.request_item_id.like("report:%"),
+                newer.created_at > ProjectDecision.created_at,
+                newer.status.in_(("requires_user", "resolved_by_user")),
+                newer.card_message_id != "",
+            ).exists(),
         )
+
+    def supersede_report_advice(self, project_id: str | None = None) -> int:
+        """Close old buttons and their projections in the caller's transaction."""
+        stale = update(ProjectDecision).where(
+            ProjectDecision.status.in_(("requires_user", "delivery_failed")),
+            self._outdated_report_advice(),
+        )
+        if project_id:
+            stale = stale.where(ProjectDecision.project_id == project_id)
+        now = _now()
+        ids = self.session.exec(
+            stale.values(status="superseded", updated_at=now)
+            .returning(ProjectDecision.id).execution_options(synchronize_session=False)
+        ).scalars().all()
+        if ids:
+            self.session.exec(update(CardProjection).where(
+                CardProjection.subject_type == "project_decision",
+                CardProjection.subject_id.in_(ids),
+                CardProjection.lifecycle_status == "requires_user",
+            ).values(
+                lifecycle_status="superseded", resolved_by="newer_report_advice",
+                resolved_at=now, updated_at=now, resulting_state=None,
+                projection_version=CardProjection.projection_version + 1,
+            ))
+        return len(ids)
+
+    def open_owner_choice(
+        self, decision_id: str, *, for_delivery: bool = False,
+    ) -> ProjectDecision | None:
+        states = ("requires_user", "delivery_failed") if for_delivery else ("requires_user",)
+        return self.session.exec(select(ProjectDecision).where(
+            ProjectDecision.id == decision_id, ProjectDecision.status.in_(states),
+            ~self._outdated_report_advice(),
+        ).execution_options(populate_existing=True)).first()
+
+    def claim_owner_choice(
+        self, decision_id: str, selected: str, actor: str, channel: str,
+        *, message_id: str | None = None,
+    ):
+        """A button and a WeChat number may race. Record exactly one choice."""
+        claim = update(ProjectDecision).where(
+            ProjectDecision.id == decision_id, ProjectDecision.status == "requires_user",
+            ~self._outdated_report_advice(),
+        )
+        if message_id:
+            claim = claim.where(ProjectDecision.card_message_id == message_id)
+        claimed = self.session.exec(claim.values(status="resolved_by_user"))
         if not claimed.rowcount:
             self.session.rollback()
             return None
@@ -2623,6 +2679,34 @@ class ProjectService:
                 self.session.refresh(row)
         return added
 
+    def expire_recalled_questions(self, interaction_id: str | None = None) -> int:
+        """Repair only a withdrawn copy of the original, still-pending async form."""
+        withdrawn = select(CardProjection.id).where(
+            CardProjection.projection_key == "question:" + QuestionInteraction.id,
+            CardProjection.project_id == QuestionInteraction.project_id,
+            CardProjection.subject_type == "question_interaction",
+            CardProjection.subject_id == QuestionInteraction.id,
+            CardProjection.provider_message_id == QuestionInteraction.card_message_id,
+            CardProjection.lifecycle_status.in_(("recalled", "closed_unrecalled")),
+        ).exists()
+        stale = update(QuestionInteraction).where(
+            QuestionInteraction.stage == ASYNC_USER_INPUT_STAGE,
+            QuestionInteraction.status == "pending",
+            QuestionInteraction.card_message_id != "",
+            withdrawn,
+        )
+        if interaction_id:
+            stale = stale.where(QuestionInteraction.id == interaction_id)
+        ids = self.session.exec(
+            stale.values(status="expired", resolution_source="card_withdrawn")
+            .returning(QuestionInteraction.id).execution_options(synchronize_session=False)
+        ).scalars().all()
+        if ids:
+            self.session.exec(update(Question).where(
+                Question.interaction_id.in_(ids), Question.status == "pending",
+            ).values(status="expired"))
+        return len(ids)
+
     def claim_question_interaction(
         self, interaction_id: str, *, resolution_source: str
     ) -> bool:
@@ -3706,6 +3790,39 @@ class ProjectService:
         row.last_error = last_error
         row.updated_at = _now()
         self.session.add(row)
+        if (project_id and subject_type == "project_decision"
+                and lifecycle_status == "requires_user" and provider_message_id):
+            # Bind on actual delivery, including successful outbox retries. A
+            # late send must never turn a terminal decision back into a choice.
+            bound = self.session.exec(update(ProjectDecision).where(
+                ProjectDecision.id == subject_id, ProjectDecision.project_id == project_id,
+                ProjectDecision.status.in_(("requires_user", "delivery_failed")),
+            ).values(card_message_id=provider_message_id, status="requires_user"))
+            if bound.rowcount:
+                self.supersede_report_advice(project_id)
+            else:
+                decision = self.get_project_decision(subject_id)
+                if decision and decision.project_id == project_id:
+                    row.lifecycle_status = decision.status
+        if (subject_type == "question_interaction" and lifecycle_status == "pending"
+                and provider_message_id and projection_key == f"question:{subject_id}"):
+            # An async form may only be delivered by the outbox after its
+            # original publisher has returned.
+            self.session.exec(update(QuestionInteraction).where(
+                QuestionInteraction.id == subject_id, QuestionInteraction.project_id == project_id,
+                QuestionInteraction.stage == ASYNC_USER_INPUT_STAGE,
+                QuestionInteraction.status == "pending",
+            ).values(card_message_id=provider_message_id))
+        if lifecycle_status in ("recalled", "closed_unrecalled"):
+            if subject_type == "question_interaction":
+                self.session.flush()
+                self.expire_recalled_questions(subject_id)
+            elif subject_type == "project_decision" and provider_message_id:
+                self.session.exec(update(ProjectDecision).where(
+                    ProjectDecision.id == subject_id, ProjectDecision.project_id == project_id,
+                    ProjectDecision.card_message_id == provider_message_id,
+                    ProjectDecision.status == "requires_user",
+                ).values(status="expired", updated_at=_now()))
         self.session.commit()
         return row
 

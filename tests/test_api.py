@@ -65,6 +65,66 @@ def api(tmp_path):
     session.close()
 
 
+@pytest.mark.asyncio
+async def test_restart_preserves_live_forms_and_repairs_only_matching_withdrawals(api, monkeypatch):
+    from mac_system.core.root_sessions import RootSessionStore, recover_interrupted_native_turns
+    from mac_system.models import ASYNC_USER_INPUT_STAGE, CardProjection, Project
+
+    _, service, _ = api
+    session = service.session
+    project = Project(id="p", name="demo", workspace_path="/tmp/demo", feishu_chat_id="oc-chat")
+    session.add(project)
+    session.commit()
+    store = RootSessionStore(session)
+    store.set_native_thread("p", "thread")
+    store.begin_turn("p", user_request="继续")
+    store.set_turn("p", turn_id="turn", status="running")
+    forms = {}
+    for name in ("live", "withdrawn", "replaced", "obsolete", "answered"):
+        form = await service.create_question_interaction(
+            "p", None, 1, "ACTIVE", "root_agent", ASYNC_USER_INPUT_STAGE,
+            "old-thread" if name == "obsolete" else "thread",
+            [{"question_id": "1", "question": "继续吗？"}],
+        )
+        forms[name] = form
+        form.card_message_id = "new" if name == "replaced" else name
+        if name == "answered":
+            form.status = "answered"
+        # Seed historical rows directly, before the live recall hook existed.
+        session.add(CardProjection(
+            id=name, projection_key=f"question:{form.id}", project_id="p",
+            subject_type="question_interaction", subject_id=form.id, card_kind="question",
+            provider_message_id=name,
+            lifecycle_status="pending" if name in ("live", "obsolete") else "recalled",
+        ))
+        session.commit()
+
+    recovered = recover_interrupted_native_turns(session)
+    assert service.expire_recalled_questions() == 1
+    assert service.expire_recalled_questions() == 0
+    session.commit()
+
+    @contextmanager
+    def scope():
+        yield session
+
+    bridge = AsyncMock()
+    monkeypatch.setattr(api_main, "session_scope", scope)
+    monkeypatch.setattr(api_main, "get_feishu_bot_accounts", lambda _: {"default": object()})
+    monkeypatch.setattr(api_main, "create_feishu_bridge", lambda *_: bridge)
+    await api_main._reconcile_interrupted_root_cards(recovered)
+    bridge.delete_message.assert_awaited_once_with("obsolete")
+    assert forms["live"].status == forms["replaced"].status == "pending"
+    assert forms["answered"].status == "answered"
+    withdrawn = forms["withdrawn"]
+    assert withdrawn.status == "expired" and withdrawn.answered_at is None
+    assert service.get_questions_for_interaction(withdrawn.id)[0].status == "expired"
+    assert not service.claim_question_interaction(withdrawn.id, resolution_source="user:owner")
+    assert service.claim_question_interaction(forms["live"].id, resolution_source="user:owner")
+    assert await api_main._reconcile_closed_interaction_projections() == 0
+    bridge.delete_message.assert_awaited_once_with("obsolete")
+
+
 def test_health_reports_startup_version(api, monkeypatch):
     client, _, _ = api
     expected = source_version()

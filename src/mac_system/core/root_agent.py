@@ -5841,9 +5841,6 @@ class RootAgentEngine:
             subject_id=interaction_id,
         )
         if message_id:
-            interaction.card_message_id = message_id
-            service.session.add(interaction)
-            service.session.commit()
             if (service.is_project_owner_enabled(project_id)
                     and all(q["options"] for q in questions)
                     and not any(q.get("isSecret") for q in item["questions"])):
@@ -6625,7 +6622,7 @@ class RootAgentEngine:
             chat_type=project.feishu_chat_type,
         )
         try:
-            message_id = await deliver_card(
+            await deliver_card(
                 self.service,
                 self.feishu_bridge,
                 dedupe_key=f"project-owner-needs-user:{project.id}:{request_item_id}",
@@ -6641,15 +6638,10 @@ class RootAgentEngine:
                 resulting_state="waiting_user",
             )
         except Exception:
-            self.service.update_project_decision(
-                decision.id,
-                status="delivery_failed",
-            )
+            if decision.status == "requires_user" and not decision.card_message_id:
+                self.service.update_project_decision(decision.id, status="delivery_failed")
             logger.warning("Project Owner assessment card delivery failed", exc_info=True)
             return decision
-        self.service.update_project_decision(
-            decision.id, status="requires_user", card_message_id=message_id
-        )
         return self.service.get_project_decision(decision.id)
 
     async def _sync_governance_decision_card(

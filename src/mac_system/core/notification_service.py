@@ -114,12 +114,6 @@ async def deliver_card(
         queue_wechat_reminder(
             service, event_key=f"failure:{dedupe_key}", project_id=project_id,
         )
-    if (project_id and subject_type == "project_decision" and subject_id
-            and lifecycle_status == "requires_user"):
-        queue_wechat_reminder(
-            service, event_key=f"decision:{subject_id}", project_id=project_id,
-            decision_id=subject_id,
-        )
     effective_projection_key = (
         projection_key
         or (f"provider:{update_message_id}" if update_message_id else dedupe_key)
@@ -128,13 +122,14 @@ async def deliver_card(
     effective_lifecycle = lifecycle_status or (
         "pending" if intent_type in {"decision", "question"} else "published"
     )
-    if notification.status == "sent":
+
+    def record_delivery(message_id: str | None) -> None:
         service.upsert_card_projection(
             projection_key=effective_projection_key,
             subject_type=subject_type,
             subject_id=effective_subject_id,
             card_kind=intent_type,
-            provider_message_id=notification.provider_message_id,
+            provider_message_id=message_id,
             project_id=project_id,
             conversation_id=conversation_id,
             lifecycle_status=effective_lifecycle,
@@ -143,6 +138,20 @@ async def deliver_card(
             resolved_by=resolved_by,
             resulting_state=resulting_state,
         )
+        if (message_id and project_id and subject_type == "project_decision"
+                and subject_id and lifecycle_status == "requires_user"):
+            queue_wechat_reminder(
+                service, event_key=f"decision:{subject_id}", project_id=project_id,
+                decision_id=subject_id,
+            )
+
+    if notification.status == "sent":
+        # A replay of an old POST cannot replace a later card or its receipt.
+        is_form = subject_type in ("question_interaction", "project_decision") and (
+            effective_lifecycle in ("pending", "requires_user")
+        )
+        if not is_form or not service.get_card_projection(effective_projection_key):
+            record_delivery(notification.provider_message_id)
         return notification.provider_message_id
 
     claimed = service.claim_notification(notification.id)
@@ -221,20 +230,7 @@ async def deliver_card(
     service.finish_notification(
         claimed.id, provider_message_id=message_id or update_message_id
     )
-    service.upsert_card_projection(
-        projection_key=effective_projection_key,
-        subject_type=subject_type,
-        subject_id=effective_subject_id,
-        card_kind=intent_type,
-        provider_message_id=message_id or update_message_id,
-        project_id=project_id,
-        conversation_id=conversation_id,
-        lifecycle_status=effective_lifecycle,
-        selected_action=selected_action,
-        view_state=view_state,
-        resolved_by=resolved_by,
-        resulting_state=resulting_state,
-    )
+    record_delivery(message_id or update_message_id)
     if intent_type == "progress" and effective_projection_key:
         service.prune_sent_progress_notifications(
             projection_key=effective_projection_key,
@@ -246,6 +242,20 @@ async def deliver_card(
 async def retry_notification(service: ProjectService, bridge: Any, notification: Any) -> str | None:
     """Replay one persisted outbox intent through the normal idempotent boundary."""
     payload = dict(notification.payload or {})
+    if notification.status in ("failed", "pending"):
+        subject_id = payload.get("subject_id")
+        if (payload.get("subject_type") == "project_decision"
+                and payload.get("lifecycle_status") == "requires_user"
+                and not service.open_owner_choice(subject_id, for_delivery=True)):
+            service.finish_notification(notification.id, error="Choice superseded", retryable=False)
+            return None
+        if (payload.get("subject_type") == "question_interaction"
+                and notification.intent_type == "question"
+                and payload.get("lifecycle_status") in (None, "pending")):
+            form = service.get_question_interaction(subject_id)
+            if not form or form.status != "pending":
+                service.finish_notification(notification.id, error="Question closed", retryable=False)
+                return None
     if payload.get("subject_type") == "question_reminder":
         service.finish_notification(notification.id, error="Legacy reminder retired", retryable=False)
         return None

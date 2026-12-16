@@ -2381,19 +2381,21 @@ async def handle_card_action(
         return await _handle_work_item_action(ctx, action)
     if action.action == "select_owner_option":
         decision_id = action.decision_id or action.approval_id
-        decision = ctx.service.get_project_decision(decision_id)
-        if decision is None or decision.status != "requires_user":
+        decision = ctx.service.open_owner_choice(decision_id)
+        if (decision is None or not decision.card_message_id
+                or action.message_id != decision.card_message_id):
             await _send_card(
                 ctx,
                 action.open_id,
                 "选择已处理",
-                "这项选择已经提交或不再可用。",
+                "这项选择已提交、已被替代或已失效，本次未提交。",
                 color="orange",
             )
             return None
         project = ctx.service.get_project(decision.project_id)
-        if project is None:
-            await _send_card(ctx, action.open_id, "项目不存在", "无法提交这项选择。")
+        if (project is None or project.status == "cancelled" or project.bot_account_id != ctx.bot_account_id
+                or (project.feishu_chat_id and project.feishu_chat_id != _chat_id(ctx, action.open_id))):
+            await _send_card(ctx, action.open_id, "选择不可用", "请在原项目和原会话中提交。")
             return None
         selected = str(action.option_key or "").strip()
         selected_option = next(
@@ -2416,6 +2418,7 @@ async def handle_card_action(
             return None
         updated = ctx.service.claim_owner_choice(
             decision.id, selected, action.open_id, ctx.choice_channel,
+            message_id=action.message_id,
         )
         if updated is None:
             return None
@@ -2832,7 +2835,13 @@ async def _handle_question_action(
                 (approval.payload or {}).get("question_interaction_id") or ""
             )
             interaction = ctx.service.get_question_interaction(interaction_id)
-    if interaction is None or interaction.status != "pending":
+    projection = ctx.service.get_card_projection(f"question:{interaction_id}")
+    if (interaction is None or interaction.status != "pending"
+            or (interaction.card_message_id and action.message_id != interaction.card_message_id)
+            or (projection and not interaction.card_message_id and projection.provider_message_id
+                and projection.provider_message_id != action.message_id)
+            or (projection and projection.provider_message_id == action.message_id
+                and projection.lifecycle_status in ("recalled", "closed_unrecalled", "expired"))):
         await _send_card(
             ctx,
             action.open_id,

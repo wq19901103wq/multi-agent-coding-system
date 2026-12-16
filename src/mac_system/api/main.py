@@ -148,14 +148,18 @@ async def _reconcile_interrupted_root_cards(
                         )
                     )
 
+                def is_obsolete_question(projection) -> bool:
+                    if projection.card_kind != "question" or projection.lifecycle_status != "pending":
+                        return False
+                    # Native recovery already decided which forms survive the
+                    # restart. An async question belongs to its thread, not turn.
+                    interaction = service.get_question_interaction(projection.subject_id)
+                    return interaction is None or interaction.status not in ("pending", "resolving")
+
                 recoverable = {
                     projection.projection_key
                     for projection in projections
-                    if is_live_progress(projection)
-                    or (
-                        projection.card_kind == "question"
-                        and projection.lifecycle_status == "pending"
-                    )
+                    if is_live_progress(projection) or is_obsolete_question(projection)
                 }
                 service.supersede_projection_notifications(
                     recoverable,
@@ -315,7 +319,7 @@ async def _reconcile_closed_interaction_projections() -> int:
                     interaction = service.get_question_interaction(
                         projection.subject_id
                     )
-                    if interaction is None or interaction.status == "pending":
+                    if interaction is None or interaction.status in ("pending", "resolving"):
                         continue
                     recalled = False
                     if projection.provider_message_id:
@@ -739,6 +743,9 @@ async def lifespan(app: FastAPI):
             recovery_session
         )
         recovery_service = ProjectService(recovery_session)
+        recovery_service.expire_recalled_questions()
+        recovery_service.supersede_report_advice()
+        recovery_session.commit()
         owner_review_jobs = [
             (
                 review.id,

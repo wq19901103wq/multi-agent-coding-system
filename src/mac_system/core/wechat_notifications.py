@@ -154,9 +154,8 @@ def queue_wechat_reminder(
                     or interaction.requested_to != "user"):
                 return None
         if decision_id:
-            decision = service.get_project_decision(decision_id)
+            decision = service.open_owner_choice(decision_id)
             if (decision is None or decision.project_id != project_id
-                    or decision.status != "requires_user"
                     or (decision.answer_payload or {}).get("continue_execution") is True):
                 return None
         account = _account(service)
@@ -219,8 +218,8 @@ async def retry_wechat_reminder(
             return
     decision_id = payload.get("decision_id")
     if decision_id:
-        decision = service.get_project_decision(decision_id)
-        if (decision is None or decision.status != "requires_user"
+        decision = service.open_owner_choice(decision_id)
+        if (decision is None
                 or decision.project_id != notification.project_id
                 or (decision.answer_payload or {}).get("continue_execution") is True):
             service.finish_notification(

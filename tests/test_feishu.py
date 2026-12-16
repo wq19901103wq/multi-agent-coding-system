@@ -3130,6 +3130,85 @@ async def test_decision_evidence_expansion_updates_same_card_and_projection(ctx)
 
 
 @pytest.mark.asyncio
+async def test_historical_report_advice_cannot_restart_work_or_close_independent_questions(ctx):
+    from types import SimpleNamespace
+    from mac_system.feishu.ws_client import _parse_button_action
+
+    service = ctx.service
+    project = await service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+
+    def advice(key, kind="advice", project_id=project.id, status="requires_user"):
+        row = ProjectDecision(
+            id=key, project_id=project_id, request_item_id=key, question="继续吗？",
+            options=[{"label": "继续"}], decision="继续", rationale="测试",
+            status=status, decision_type=kind, card_message_id=f"om-{key}",
+        )
+        service.session.add(row)
+        return row
+
+    old = advice("report:old:next-step-options")
+    independent = advice("goal-audit:independent")
+    assessment = advice("report:needs-input", kind="assessment")
+    other = advice("report:other", project_id="different")
+    answered = advice("report:answered", status="resolved_by_user")
+    latest = advice("report:current")
+    service.session.commit()
+
+    def callback(row, message_id, chat="oc-chat"):
+        return _parse_button_action(SimpleNamespace(event=SimpleNamespace(
+            operator=SimpleNamespace(open_id="ou-user"),
+            context=SimpleNamespace(open_message_id=message_id, open_chat_id=chat),
+            action=SimpleNamespace(value={
+                "chat_id": "oc-chat", "action": "select_owner_option",
+                "decision_id": row.id, "option_key": "继续",
+            }),
+        )))
+
+    # Even before startup repair, a cached pending decision cannot win a claim.
+    await handle_card_action(ctx, callback(old, old.card_message_id))
+    assert not service.claim_owner_choice(old.id, "继续", "ou-user", "wechat")
+    assert service.supersede_report_advice() == 1
+    assert service.supersede_report_advice() == 0
+    service.session.commit()
+    assert old.status == "superseded" and old.user_override is None
+    assert answered.status == "resolved_by_user"
+    await handle_card_action(ctx, callback(latest, "wrong-card"))
+    await handle_card_action(ctx, callback(latest, latest.card_message_id, chat="wrong-chat"))
+    assert all(row.status == "requires_user" for row in (independent, assessment, other, latest))
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_recalling_async_form_expires_only_unanswered_items(ctx):
+    service = ctx.service
+    project = await service.create_project("site", "feature", "initial", feishu_chat_id="oc-chat")
+    RootSessionStore(service.session).set_native_thread(project.id, "thread")
+    form = await service.create_question_interaction(
+        project.id, None, 1, "ACTIVE", "root_agent", ASYNC_USER_INPUT_STAGE, "thread",
+        [{"question_id": "1", "question": "选项？"}, {"question_id": "2", "question": "继续？"}],
+    )
+    first, second = service.get_questions_for_interaction(form.id)
+    first.status = "answered"
+    form.card_message_id = "om-form"
+    service.upsert_card_projection(
+        projection_key=f"question:{form.id}", project_id=project.id,
+        subject_type="question_interaction", subject_id=form.id, card_kind="question",
+        provider_message_id="om-form", lifecycle_status="recalled",
+    )
+    assert form.status == "expired" and first.status == "answered" and second.status == "expired"
+    await handle_card_action(ctx, ButtonAction(
+        open_id="ou-user", approval_id=form.id, action="answer_question_option",
+        state="ROOT_AGENT_WAITING_USER", decision_id=None, option_key="继续",
+        extras={"interaction_id": form.id, "question_id": "2"},
+        chat_id="oc-chat", message_id="om-form",
+    ))
+    assert not service.get_question_answer(second.id)
+    assert not ctx.orchestrator.scheduled
+
+
+@pytest.mark.asyncio
 async def test_owner_choice_button_updates_card_and_continues_root(ctx):
     project = await ctx.service.create_project(
         "owner-choice", "feature", "完善网站", creator_open_id="ou-user", feishu_chat_id="oc-chat"

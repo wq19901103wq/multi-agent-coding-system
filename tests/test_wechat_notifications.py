@@ -290,6 +290,51 @@ def owner_choice(service, *, status="requires_user", project_id="p", continue_ex
 
 
 @pytest.mark.asyncio
+async def test_only_successful_advice_retry_replaces_old_choice_and_queues_reminder(service):
+    old = owner_choice(service)
+    old.request_item_id = "report:old"
+    new = ProjectDecision(
+        id="new", project_id="p", request_item_id="report:new:next-step-options",
+        question="继续吗？", decision="继续", rationale="测试", options=[{"label": "继续"}],
+        status="requires_user", decision_type="advice",
+    )
+    service.session.add(new)
+    service.session.commit()
+    bridge = AsyncMock()
+    bridge._send_interactive.side_effect = ["om-old", httpx.ConnectError("offline"), "om-new"]
+
+    async def publish(row):
+        return await deliver_card(
+            service, bridge, dedupe_key=row.id, recipient_id="oc-demo", recipient_type="chat_id",
+            intent_type="advice", card={}, project_id="p", projection_key=f"decision:{row.id}",
+            subject_type="project_decision", subject_id=row.id, lifecycle_status="requires_user",
+        )
+
+    await publish(old)
+    with pytest.raises(httpx.ConnectError):
+        await publish(new)
+    service.update_project_decision(new.id, status="delivery_failed")
+    assert service.open_owner_choice(old.id)
+    assert not service.open_owner_choice(new.id)
+    notice = service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key == new.id)).one()
+    assert await retry_notification(service, bridge, notice) == "om-new"
+    assert service.open_owner_choice(new.id).card_message_id == "om-new"
+    assert old.status == "superseded"
+    await publish(old)
+    assert service.get_card_projection("decision:choice").lifecycle_status == "superseded"
+    assert bridge._send_interactive.await_count == 3
+    reminders = service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.channel == "wechat")).all()
+    assert len(reminders) == 2
+    stale = next(n for n in reminders if n.payload["decision_id"] == old.id)
+    await retry_wechat_reminder(service, stale)
+    assert stale.status == "terminal_failed" and not stale.attempt_count
+    assert not service.claim_owner_choice(old.id, "继续", "ou-owner", "wechat")
+    assert service.claim_owner_choice(new.id, "继续", "ou-owner", "feishu", message_id="om-new")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("intent", ["advice", "decision"])
 async def test_owner_choice_cards_notify_once_across_card_publications(service, intent):
     owner_choice(service)
@@ -372,7 +417,7 @@ async def test_owner_choice_superseded_before_delivery_is_not_sent(service, monk
 @pytest.mark.parametrize("kind", [
     "async", "conversation", "advice", "record_only", "embedded", "retry", "question_retry",
     "changed", "ambiguous", "quoted", "unbound", "approval", "feishu_first", "replaced",
-    "receipt_retry", "rebound", "changed_chat", "receipt_timeout",
+    "receipt_retry", "rebound", "changed_chat", "receipt_timeout", "superseded",
 ])
 async def test_bound_wechat_number_uses_original_action_once(service, monkeypatch, kind):
     from unittest.mock import Mock
@@ -419,12 +464,12 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
             raise httpx.ConnectError("offline", request=request)
         if len(requests) == 2 and kind == "receipt_timeout":
             raise httpx.ReadTimeout("unknown delivery", request=request)
-        if kind == "quoted":
+        if kind in {"quoted", "superseded"}:
             return httpx.Response(200, json={"message_id": 2**64 - 1 - len(requests)})
         return httpx.Response(200, json={"ret": 0})
 
     fake_api(monkeypatch, respond)
-    owner = kind in {"advice", "record_only", "embedded", "retry", "feishu_first", "replaced"}
+    owner = kind in {"advice", "record_only", "embedded", "retry", "feishu_first", "replaced", "superseded"}
     if not owner:
         notice = queue(service)
         await retry_wechat_reminder(service, notice)
@@ -480,6 +525,24 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
 
     send = AsyncMock(side_effect=dispatch)
     now = int(datetime.now(timezone.utc).timestamp() * 1000) + 100
+    if kind == "superseded":
+        decision.request_item_id = "report:before"
+        service.session.add(ProjectDecision(
+            id="after", project_id="p", request_item_id="report:after", decision_type="advice",
+            question="继续？", decision="继续", rationale="已执行", options=opts,
+            status="resolved_by_user", card_message_id="om-after",
+        ))
+        service.session.commit()
+        assert service.supersede_report_advice() == 1
+        service.session.commit()
+        await route_reply(service, account, send, "3", now, "2", quoted_id=choice.provider_message_id)
+        send.assert_not_awaited()
+        assert decision.user_override is None and not service.session.exec(receipts).all()
+        hint = service.session.exec(select(NotificationOutbox).where(
+            NotificationOutbox.dedupe_key.like("wechat:guidance:%"))).one()
+        await retry_wechat_reminder(service, hint)
+        assert "已被新建议替代" in requests[-1] and "未提交" in requests[-1]
+        return
     if kind == "quoted":
         from functools import partial
         from mac_system.core.wechat_inbox import receive_choices

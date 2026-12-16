@@ -86,8 +86,8 @@ def choice_for(service, account, notice) -> Choice | None:
         question_id, prompt, options = q.question_id, q.question, q.options
         message_id = card.provider_message_id
     elif decision_id and not interaction_id:
-        decision = service.get_project_decision(decision_id)
-        if (not decision or decision.project_id != p.id or decision.status != "requires_user"
+        decision = service.open_owner_choice(decision_id)
+        if (not decision or decision.project_id != p.id
                 or decision.decision_type != "advice" or not decision.card_message_id
                 or (decision.answer_payload or {}).get("continue_execution")):
             return None
@@ -288,7 +288,7 @@ def _quoted_guidance(service, account, target, binding):
         answered_at = form.answered_at
         if form.status == "resolving":
             return f"{subject}正在处理，未重复提交。"
-        if not answered and form.selected_options:
+        if form.status == "pending" and form.selected_options:
             return f"{subject}已在飞书暂存选项。请在飞书确认提交，本次微信回复未提交。"
     elif decision_id:
         decision = service.get_project_decision(decision_id)
@@ -296,6 +296,8 @@ def _quoted_guidance(service, account, target, binding):
             return None
         answered = decision.status == "resolved_by_user"
         answered_at = decision.overridden_at
+        if decision.status == "superseded":
+            return f"{subject}已被新建议替代，本次回复未提交。请查看最新建议。"
     else:
         return None
     if answered:

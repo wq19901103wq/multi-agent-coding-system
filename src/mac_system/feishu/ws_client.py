@@ -1149,7 +1149,7 @@ def _parse_button_action(event: Any) -> ButtonAction:
         decision_id=value.get("decision_id"),
         option_key=value.get("option_key"),
         extras=extras,
-        chat_id=value.get("chat_id"),
+        chat_id=getattr(context, "open_chat_id", None) or value.get("chat_id"),
         chat_type=value.get("chat_type", "p2p") or "p2p",
         message_id=message_id,
         created_at=_parse_feishu_create_time(getattr(action_obj, "create_time", None)),
