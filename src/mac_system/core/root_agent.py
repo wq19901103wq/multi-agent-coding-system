@@ -47,6 +47,7 @@ from mac_system.agents.approval_adapter import (
     ApprovalRequest, UserInputRequest, _request_user_input_response,
 )
 from mac_system.agents.delegation_workspace import INLINE_PATCH_BYTES
+from mac_system.agents.billing import billing_cloud
 from mac_system.agents.openrouter import is_free_worker
 from mac_system.agents.lead_adapters import (
     ASYNC_CARD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, QUOTA_FALLBACKS, VISION_TARGET,
@@ -847,14 +848,50 @@ _WORKER_MODEL_FIELD = {
 }
 
 
+def worker_catalog(session, settings, runtime, providers):
+    """Use the same available routes and recent samples for all worker directories."""
+    profiles = runtime.provider_profiles()
+    available = {}
+    routes = {}
+    for name in providers:
+        profile = profiles.get(name) or {}
+        default = worker_model(name, profile, settings)
+        models = profile.get("models", [default])
+        usable = [m for m in models if unusable_backend(
+            session, name, worker_channel(settings, name, m), m) is None]
+        if not usable:
+            continue
+        if default and not profile.get("model") and "models" not in profile:
+            profile = {**profile, "model": default}
+        if profile.get("models") and usable != models:
+            # An alternate model may cost more. Require an explicit choice.
+            profile = {**profile, "models": usable,
+                       "model": profile.get("model") if profile.get("model") in usable else None}
+        available[name] = profile
+        for model in usable:
+            cloud = billing_cloud(settings, name, profile={**profile, "model": model})
+            if model and cloud:
+                routes[name, model] = (name, cloud, model)
+
+    samples = RootSessionStore(session).provider_metrics(set(routes.values()))
+    metrics = {name: {"sample_count": 0} for name in available}
+    for (name, model), route in routes.items():
+        sample = samples[route]
+        if model == available[name].get("model"):
+            metrics[name].update(sample, cloud=route[1], model=model)
+        elif sample["sample_count"]:
+            metrics[name].setdefault("other_models", {})[model] = dict(sample, cloud=route[1])
+    return available, metrics
+
+
 def _provider_selection_guidance(
     profiles: dict[str, dict[str, Any]],
-    metrics: dict[str, dict[str, float | int]],
+    metrics: dict[str, dict[str, Any]],
 ) -> str:
     """Build compact evidence for Root's provider choice without routing it."""
     lines = [
         "Select a provider deliberately. Honor an explicit user choice. Otherwise "
-        "use the configured descriptions and recent process metrics below; do not "
+        "use the configured descriptions and recent task metrics below; do not "
         "route by keywords or silently fall back. When the current attempt fails "
         "or is blocked, inspect the returned evidence before choosing another "
         "provider: do not repeat a blocker shared by every agent. If an independent "
@@ -875,7 +912,7 @@ def _provider_selection_guidance(
         if sample_count:
             completed = int(metric.get("completed_count") or 0)
             measured = (
-                f"recent CLI completion {completed}/{sample_count}, "
+                f"recent task completion {completed}/{sample_count}, "
                 f"average duration {metric.get('average_duration_seconds')}s, "
                 f"average tool calls {metric.get('average_tool_calls')}"
             )
@@ -3772,9 +3809,10 @@ class RootAgentEngine:
         """Return current provider evidence without changing project state."""
 
         del arguments, context
-        profiles = self._available_worker_profiles(self._available_external_providers(project))
+        profiles, metrics = worker_catalog(
+            self.session, self.settings, self.runtime, self._available_external_providers(project)
+        )
         providers = sorted(profiles)
-        metrics = self.store.provider_metrics(providers)
         return {
             "providers": [
                 {
@@ -3954,25 +3992,6 @@ class RootAgentEngine:
                 and config.get(name, {}).get("enabled", True)
             }
 
-    def _available_worker_profiles(self, providers):
-        """Availability limits new executions only. Finished results remain collectible."""
-        profiles = self.runtime.provider_profiles()
-        available = {}
-        with Session(self.bind) as session:
-            for name in providers:
-                profile = profiles.get(name) or {}
-                models = profile.get("models", [worker_model(name, profile, self.settings)])
-                usable = [m for m in models if unusable_backend(
-                    session, name, worker_channel(self.settings, name, m), m) is None]
-                if not usable:
-                    continue
-                if profile.get("models") and usable != models:
-                    # An alternate model may cost more. Require an explicit choice.
-                    profile = {**profile, "models": usable,
-                               "model": profile.get("model") if profile.get("model") in usable else None}
-                available[name] = profile
-        return available
-
     def _resolve_worker_model(self, provider, requested):
         model = self.runtime.resolve_worker_model(provider, requested)
         name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
@@ -4053,9 +4072,8 @@ class RootAgentEngine:
             catalog = self._delegation_catalog(project.id, context, current)
             if current.budget.remaining == 0:
                 catalog = {}
-            profiles = self._available_worker_profiles(catalog)
             with Session(self.bind) as session:
-                metrics = RootSessionStore(session).provider_metrics(sorted(profiles))
+                profiles, metrics = worker_catalog(session, self.settings, self.runtime, catalog)
             return {
                 "agents": [
                     {"id": name, "access": catalog[name], "tools": list(self.runtime.delegation_tools_for(name)),
@@ -4843,6 +4861,10 @@ class RootAgentEngine:
             nonlocal owned_id, timeout_limit, resume_note
             provider = str(arguments["provider"])
             model = self._resolve_worker_model(provider, arguments.get("model"))
+            profile = self.runtime.provider_profiles().get(provider) or {}
+            name = model or worker_model(provider, profile, self.settings)
+            channel = worker_channel(self.settings, provider, name)
+            cloud = billing_cloud(self.settings, provider, profile={**profile, "model": name})
             if delegated:
                 catalog = self._delegation_catalog(project.id, context, delegated)
                 if arguments["access"] not in catalog.get(provider, ()):
@@ -4901,8 +4923,10 @@ class RootAgentEngine:
             lineage = ({"parent_agent_id": delegated.parent_id, "write_paths": arguments["write_paths"],
                         "batch_id": delegated.budget.batch_id}
                        if delegated else {})
-            if model:
-                lineage["model"] = model
+            if name:
+                lineage["model"] = name
+            if cloud:
+                lineage["cloud"] = cloud
             resume = agent.result.get("resume")
             deadline = monotonic() + timeout_seconds
             effective_limit = timeout_seconds
@@ -5062,6 +5086,7 @@ class RootAgentEngine:
                         **options,
                     )
                     result = await asyncio.wait_for(execution, timeout=deadline - monotonic())
+                    observed_at = _now()
                     if delegated and paths and result.success:
                         patch = await snapshot.patch()
                         patch_base = snapshot.base
@@ -5134,11 +5159,8 @@ class RootAgentEngine:
                         "attempt": 0, "requires": arguments.get("requires", []),
                     }
                 patch_reply = {"patch_ref": agent.id} if large else {"patch": patch, "patch_base": patch_base}
-            # Finish any in-flight card transaction before committing the
-            # authoritative provider result. This keeps presentation writes
-            # from turning a successful provider execution into a failed Root
-            # tool call on SQLite's single-writer boundary.
-            await self._flush_progress_snapshots(project.id)
+            # The outbox commits its claim before network I/O. Persist this
+            # attempt and its availability before waiting for any progress card.
             with Session(self.bind) as result_session:
                 persisted_agent = result_session.get(AgentSession, agent.id)
                 if persisted_agent is None:
@@ -5146,13 +5168,11 @@ class RootAgentEngine:
                 if persisted_agent.status != "running" or persisted_agent.result.get("spawn_tool_call_id") != tool_call_id:
                     raise RuntimeError("Worker attempt is no longer current")
                 # Commit the exact attempt and its backend observation together.
-                name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
-                channel = worker_channel(self.settings, provider, name)
-                if ((result.success and unusable_backend(result_session, provider, channel, name))
-                        or (not result.success and is_quota_failure(failure_detail))):
+                if result.success or is_quota_failure(failure_detail or ""):
                     record_backend_status(result_session, provider, channel,
                                           "ok" if result.success else "quota_exhausted",
-                                          failure_detail or "", model=name, commit=False)
+                                          failure_detail or "", model=name, commit=False,
+                                          observed_at=observed_at)
                 RootSessionStore(result_session).update_agent(
                     persisted_agent,
                     status=status,

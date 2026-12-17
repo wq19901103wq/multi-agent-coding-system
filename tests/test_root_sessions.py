@@ -721,3 +721,64 @@ def test_begin_turn_clears_queued_timestamp(session):
 
     assert session.get(Project, "proj-1").context.get("queued_user_request_ts") is None
     assert store.ensure("proj-1").last_user_request == "继续任务"
+
+
+def test_provider_metrics_match_provider_cloud_model_and_limit_each_route(session):
+    from datetime import datetime, timedelta
+
+    store = RootSessionStore(session)
+    root = store.ensure("proj-1")
+    route = ("codex", "openai", "gpt-5")
+    other = ("codex", "openai", "gpt-4")
+    samples = [route] * 21 + [other, ("codex", "azure", "gpt-5"),
+                              ("claude_code", "openai", "gpt-5"), ("codex", None, "gpt-5")]
+    for i, (provider, cloud, model) in enumerate(samples):
+        when = datetime(2026, 1, 1) + timedelta(seconds=i)
+        session.add(AgentSession(
+            id=str(i), task_name=str(i), project_id="proj-1", root_agent_session_id=root.id,
+            provider=provider, access="read_only", objective="task", status="completed",
+            created_at=when, updated_at=when + timedelta(seconds=10),
+            result={"cloud": cloud, "model": model, "tool_calls": [{}],
+                    "cost": {"estimated_cost_usd": 0 if i == 20 else 1}},
+        ))
+    session.commit()
+
+    missing = ("codex", "openai", "missing")
+    metrics = store.provider_metrics({route, other, missing})
+    assert metrics[route]["sample_count"] == metrics[route]["completed_count"] == 20
+    assert metrics[route]["average_cost_usd"] == 0.95
+    assert metrics[route]["cost_sample_count"] == 20
+    assert metrics[route]["average_tool_calls"] == 1
+    assert metrics[route]["average_duration_seconds"] == 10
+    assert metrics[other]["sample_count"] == 1
+    assert metrics[missing] == {"sample_count": 0}
+
+
+def test_provider_metrics_separates_task_completion_execution_and_unknown_cost(session):
+    store = RootSessionStore(session)
+    root = store.ensure("proj-1")
+    common = dict(
+        project_id="proj-1", root_agent_session_id=root.id, provider="kimi",
+        access="write", objective="task",
+    )
+    rows = [
+        AgentSession(id="delivered-bad", task_name="delivered-bad", status="conflict",
+            result={"cloud": "openrouter", "model": "m", "execution_success": True}, **common),
+        AgentSession(id="task-done", task_name="task-done", status="completed",
+            result={"cloud": "openrouter", "model": "m", "execution_success": True,
+                    "cost": {"estimated_cost_usd": 0}}, **common),
+        AgentSession(id="unknown-cost", task_name="unknown-cost", status="failed",
+            result={"cloud": "openrouter", "model": "m"}, **common),
+        AgentSession(id="no-channel", task_name="no-channel", status="completed",
+            result={"model": "m", "execution_success": True}, **common),
+    ]
+    session.add_all(rows)
+    session.commit()
+
+    route = ("kimi", "openrouter", "m")
+    metric = store.provider_metrics({route})[route]
+    assert metric["sample_count"] == 3
+    assert metric["completed_count"] == 1
+    assert metric["execution_completed_count"] == 2
+    assert metric["average_cost_usd"] == 0
+    assert metric["cost_sample_count"] == 1

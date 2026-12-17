@@ -698,57 +698,54 @@ class RootSessionStore:
         )
 
     def provider_metrics(
-        self, providers: list[str], *, sample_limit: int = 20
-    ) -> dict[str, dict[str, float | int]]:
-        """Aggregate recent process outcomes without exposing task content."""
-        wanted = set(providers)
-        samples: dict[str, list[AgentSession]] = {provider: [] for provider in providers}
-        rows = self.session.exec(
-            select(AgentSession)
-            .where(AgentSession.status.in_(("completed", "failed", "conflict")))
-            .order_by(AgentSession.created_at.desc())
-        ).all()
-        for row in rows:
-            if row.provider not in wanted or len(samples[row.provider]) >= sample_limit:
+        self,
+        routes: set[tuple[str, str, str]],
+        *,
+        sample_limit: int = 20,
+    ) -> dict[tuple[str, str, str], dict[str, float | int]]:
+        """Aggregate recent outcomes independently for each provider route."""
+        metrics: dict[tuple[str, str, str], dict[str, float | int]] = {}
+        for provider, cloud, model in routes:
+            # Never load messages or full patches for a directory lookup.
+            rows = self.session.exec(
+                select(
+                    AgentSession.status, AgentSession.created_at, AgentSession.updated_at,
+                    AgentSession.result["execution_success"].as_boolean().label("executed"),
+                    func.json_array_length(AgentSession.result, "$.tool_calls").label("tools"),
+                    func.json_extract(AgentSession.result, "$.cost.estimated_cost_usd").label("cost"),
+                )
+                .where(
+                    AgentSession.provider == provider,
+                    AgentSession.status.in_(("completed", "failed", "conflict")),
+                    AgentSession.result["cloud"].as_string() == cloud,
+                    AgentSession.result["model"].as_string() == model,
+                )
+                .order_by(AgentSession.created_at.desc(), AgentSession.id.desc())
+                .limit(max(0, sample_limit))
+            ).all()
+            if not rows:
+                metrics[(provider, cloud, model)] = {"sample_count": 0}
                 continue
-            samples[row.provider].append(row)
 
-        metrics: dict[str, dict[str, float | int]] = {}
-        for provider, provider_rows in samples.items():
-            if not provider_rows:
-                metrics[provider] = {"sample_count": 0}
-                continue
             durations = [
                 max(0.0, (row.updated_at - row.created_at).total_seconds())
-                for row in provider_rows
+                for row in rows
             ]
-            costs = []
-            for row in provider_rows:
-                cost = (row.result.get("cost") or {}).get("estimated_cost_usd")
-                if isinstance(cost, (int, float)):
-                    costs.append(float(cost))
+            costs = [row.cost for row in rows if isinstance(row.cost, (int, float))]
             metric: dict[str, float | int] = {
-                "sample_count": len(provider_rows),
-                "completed_count": sum(
-                    # A rejected patch can still be a successful provider run.
-                    row.result.get("execution_success", row.status == "completed")
-                    for row in provider_rows
+                "sample_count": len(rows),
+                "completed_count": sum(row.status == "completed" for row in rows),
+                "execution_completed_count": sum(
+                    row.executed if row.executed is not None else row.status == "completed"
+                    for row in rows
                 ),
-                "average_duration_seconds": round(
-                    sum(durations) / len(durations), 1
-                ),
-                "average_tool_calls": round(
-                    sum(
-                        len(row.result.get("tool_calls") or [])
-                        for row in provider_rows
-                    )
-                    / len(provider_rows),
-                    1,
-                ),
+                "average_duration_seconds": round(sum(durations) / len(rows), 1),
+                "average_tool_calls": round(sum(row.tools or 0 for row in rows) / len(rows), 1),
             }
             if costs:
                 metric["average_cost_usd"] = round(sum(costs) / len(costs), 4)
-            metrics[provider] = metric
+                metric["cost_sample_count"] = len(costs)
+            metrics[(provider, cloud, model)] = metric
         return metrics
 
     def create_agent(

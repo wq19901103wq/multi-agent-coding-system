@@ -122,6 +122,28 @@ def test_success_clears_legacy_provider_mark_without_touching_other_model(sessio
     assert unusable_backend(session, "codex", None, "other") is not None
 
 
+def test_delayed_success_cannot_undo_newer_model_or_channel_rejection(session):
+    old = datetime.utcnow() - timedelta(minutes=1)
+    route = ("claude_code", "volcengine")
+    record_backend_status(session, *route, "quota_exhausted", model="pro")
+    record_backend_status(session, *route, "quota_exhausted")
+    for model in ("pro", "flash"):
+        record_backend_status(session, *route, "ok", model=model, observed_at=old)
+        assert unusable_backend(session, *route, model)
+    rows = status_overview(session)
+    assert rows[backend_key(*route, "pro")].status == "quota_exhausted"
+    assert rows[backend_key(*route)].status == "quota_exhausted"
+
+
+def test_delayed_rejection_cannot_undo_manual_choice_or_newer_success(session):
+    old = datetime.utcnow() - timedelta(minutes=1)
+    clear_backend_marks(session, "codex", None, "manual")
+    record_backend_status(session, "codex", None, "ok", model="success")
+    for model in ("manual", "success"):
+        record_backend_status(session, "codex", None, "quota_exhausted", model=model, observed_at=old)
+        assert unusable_backend(session, "codex", None, model) is None
+
+
 @pytest.mark.parametrize("scope", [None, "volcengine"])
 def test_explicit_model_does_not_reopen_siblings_after_broad_rejection(session, scope):
     record_backend_status(session, "claude_code", scope, "quota_exhausted")

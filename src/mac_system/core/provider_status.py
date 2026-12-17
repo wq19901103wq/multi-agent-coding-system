@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy.dialects.sqlite import insert
-from sqlmodel import Session, select
+from sqlmodel import Session, select, update
 
 from mac_system.models import BackendStatus
 
@@ -32,23 +32,28 @@ def backend_key(provider: str, channel: str | None = None, model: str | None = N
 def record_backend_status(
     session: Session, provider: str, channel: str | None,
     status: str, detail: str = "", *, model: str | None = None, commit: bool = True,
-    manual: bool = False,
+    manual: bool = False, observed_at: datetime | None = None,
 ) -> None:
     """Allow one transaction with the worker result that produced the observation."""
 
     if status not in {"ok", "quota_exhausted"}:
         raise ValueError(f"未知后端状态：{status}")
     key = backend_key(provider, channel, model)
-    values = dict(status=status, detail=(detail or "")[:300], updated_at=datetime.utcnow())
-    # Independent workers can observe the same rejection at the same time.
+    observed_at = observed_at or datetime.utcnow()
+    values = dict(status=status, detail=(detail or "")[:300], updated_at=observed_at)
+    # A result may arrive before another one but finish cleanup after it.
     statement = insert(BackendStatus).values(id=key, **values)
-    session.execute(statement.on_conflict_do_update(index_elements=["id"], set_=values))
-    if status == "ok" and not manual:
+    written = session.execute(statement.on_conflict_do_update(
+        index_elements=["id"], set_=values, where=BackendStatus.updated_at <= observed_at,
+    ))
+    if written.rowcount and status == "ok" and not manual:
         # A successful call also disproves older, less specific observations.
-        for parent in {provider, backend_key(provider, channel)} - {key}:
-            row = session.get(BackendStatus, parent)
-            if row is not None and row.status != "ok":
-                row.status, row.detail, row.updated_at = "ok", "", values["updated_at"]
+        parents = {provider, backend_key(provider, channel)} - {key}
+        if parents:
+            session.exec(update(BackendStatus).where(
+                BackendStatus.id.in_(parents), BackendStatus.status != "ok",
+                BackendStatus.updated_at <= observed_at,
+            ).values(status="ok", detail="", updated_at=observed_at))
     if commit:
         session.commit()
 
@@ -84,9 +89,9 @@ def unusable_backend(
 def clear_backend_marks(session: Session, provider: str, channel: str | None,
                         model: str | None, *, commit: bool = True) -> None:
     """A manual choice reopens that route without clearing unrelated instances."""
-    if unusable_backend(session, provider, channel, model):
-        record_backend_status(session, provider, channel, "ok", model=model or _DEFAULT_ROUTE,
-                              commit=commit, manual=True)
+    # An earlier rejection may still be in flight when the user chooses this route.
+    record_backend_status(session, provider, channel, "ok", model=model or _DEFAULT_ROUTE,
+                          commit=commit, manual=True)
 
 
 def status_overview(session: Session) -> dict[str, BackendStatus]:

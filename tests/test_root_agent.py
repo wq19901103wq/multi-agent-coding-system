@@ -7169,7 +7169,7 @@ def test_provider_guidance_reports_only_aggregate_process_metrics():
         },
     )
 
-    assert "recent CLI completion 3/4" in guidance
+    assert "recent task completion 3/4" in guidance
     assert "average duration 12.5s" in guidance
     assert "average tool calls 2.5" in guidance
     assert "average reported cost $0.08" in guidance
@@ -7699,7 +7699,8 @@ async def test_external_provider_is_one_explicit_tool_call(root_context):
     evidence = await catalog.handler(
         {}, ToolContext("thread-1", "turn-1", "call-list-after", catalog.name)
     )
-    assert "recent CLI completion 1/1" in evidence["selection_guidance"]
+    # FakeRuntime has no known billing route. Do not invent one from a default.
+    assert "no recent execution samples" in evidence["selection_guidance"]
 
 
 @pytest.mark.asyncio

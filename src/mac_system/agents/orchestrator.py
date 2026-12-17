@@ -11,8 +11,7 @@ from typing import Any, Callable
 from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import get_settings, load_agent_config
 from mac_system.core.project_service import ProjectService
-from mac_system.core.root_agent import RootAgentEngine, schedule_root_turn
-from mac_system.core.root_sessions import RootSessionStore
+from mac_system.core.root_agent import RootAgentEngine, schedule_root_turn, worker_catalog
 
 
 class OrchestratorError(Exception):
@@ -112,27 +111,30 @@ class AgentOrchestrator:
         available = set(self.runtime.available_providers())
         profiles = self.runtime.provider_profiles()
         names = sorted(set(configured) | available)
-        metrics = RootSessionStore(self.project_service.session).provider_metrics(names)
+        usable, metrics = worker_catalog(
+            self.project_service.session, self.settings, self.runtime, available
+        )
         catalog: list[dict[str, Any]] = []
         for name in names:
             raw = configured.get(name)
             raw = raw if isinstance(raw, dict) else {}
             enabled = raw.get("enabled", True) is True
-            actual = name in available
-            if actual:
-                status = "available"
-            elif not enabled or raw.get("mode") == "desktop_only":
+            profile = profiles.get(name) or {}
+            model = profile.get("model") or raw.get("model")
+            if not enabled or raw.get("mode") == "desktop_only":
                 status = "disabled"
+            elif name in usable and (not profile.get("models") or usable[name].get("model")):
+                # /agents reports the displayed default, even if an alternate is usable.
+                status = "available"
             else:
                 status = "unavailable"
-            profile = dict(profiles.get(name) or {})
             catalog.append(
                 {
                     "provider": name,
                     "status": status,
                     "description": profile.get("description")
                     or raw.get("description"),
-                    "model": profile.get("model") or raw.get("model"),
+                    "model": model,
                     "mode": profile.get("mode") or raw.get("mode"),
                     "metrics": metrics.get(name, {"sample_count": 0}),
                 }

@@ -148,8 +148,13 @@ async def test_models_isolated_parallel_rejected_before_reservation_and_visible(
     session.expire_all()
     for row in session.exec(select(AgentSession)):
         assert row.result["model"] == calls[row.id]
+        assert row.result["cloud"] == "openai"
         step = engine._progress["proj-root"].agent_executions["external:" + row.id]
         assert step.model == calls[row.id]
+    entries = roster({}, ToolContext("thread", "turn", "after", "list_agents"))["agents"]
+    metrics = next(item["recent_metrics"] for item in entries if item["id"] == "codex")
+    assert (metrics["cloud"], metrics["model"], metrics["sample_count"]) == ("openai", LUNA, 1)
+    assert metrics["other_models"][ASTRA]["sample_count"] == 1
     assert router.providers["codex"].model == LUNA
 
 
@@ -190,6 +195,50 @@ async def test_retry_and_restored_result_keep_model(root_context, router, monkey
         assert calls == [ASTRA, ASTRA]
     finally:
         await recovery.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_context", ["pooled"], indirect=True)
+async def test_quota_is_visible_before_slow_card_returns(root_context, router, monkeypatch):
+    from mac_system.agents.orchestrator import AgentOrchestrator
+
+    session, engine = root_context
+    _, roster, send = _dispatch_fixture(root_context, "codex", None)
+    engine.runtime = router
+    ctx = ToolContext("thread", "turn", "lookup", "list_agents")
+    waiting, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow_card(*args, **kwargs):
+        waiting.set()
+        await release.wait()
+
+    async def rejected(self, *args, **kwargs):
+        await waiting.wait()
+        returned.set()
+        return AgentRuntimeResult(False, None, [], "", None, failure={"message": "quota exceeded"})
+
+    monkeypatch.setattr(engine, "_publish_progress_snapshot", slow_card)
+    monkeypatch.setattr(type(router.providers["codex"]), "execute", rejected)
+    await send("start", _job("limited", "codex"), action="start")
+    try:
+        await asyncio.wait_for(returned.wait(), 3)
+        # Wait until the worker reaches its presentation flush, with the first card still blocked.
+        await asyncio.wait_for(engine._progress_flush_events.setdefault("proj-root", asyncio.Event()).wait(), 3)
+        row = session.exec(select(AgentSession)).one()
+        assert row.status == "failed" and row.result["cloud"] == "openai"
+        agent = next(a for a in roster({}, ctx)["agents"] if a["id"] == "codex")
+        assert agent["profile"]["models"] == [SOL, ASTRA]
+        assert agent["recent_metrics"]["sample_count"] == 0
+        catalog = AgentOrchestrator(engine.service, router).provider_catalog()
+        entry = next(a for a in catalog if a["provider"] == "codex")
+        assert entry["model"] == LUNA and entry["status"] == "unavailable"
+        with pytest.raises(ValueError, match="Model unavailable"):
+            await send("stale", _job("blocked", "codex"), action="start")
+    finally:
+        release.set()
+        result = await send("collect", action="result", task_name="limited", wait_seconds=5)
+    assert result["status"] == "failed"
+    assert len(session.exec(select(AgentSession)).all()) == 1
 
 
 @pytest.mark.asyncio
@@ -282,6 +331,7 @@ async def test_claude_free_worker_isolated_from_paid_quota_and_credentials(root_
     result = await send("get", action="result", task_name="free-text", wait_seconds=5)
     assert result["status"] == "failed" and calls == [glm]
     assert available()["model"] is None and available()["models"] == [vision, free]
+    assert session.exec(select(AgentSession)).one().result["cloud"] == "openrouter"
     assert unusable_backend(session, provider, "openrouter", glm)
     assert not unusable_backend(session, provider, "volcengine", glm)
     with pytest.raises(ValueError, match="Model unavailable"):
