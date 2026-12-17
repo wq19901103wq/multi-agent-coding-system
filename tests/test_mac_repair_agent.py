@@ -300,6 +300,45 @@ class RepairTest(unittest.TestCase):
             self.assertEqual(send.call_count, 3)
         self.assertNotIn("garden diary", str((first, send.call_args_list, (self.state / "wechat.json").read_text())))
 
+    def test_wechat_catches_up_beyond_diagnostic_sample_and_tracks_both_recoveries(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript("""
+                ALTER TABLE notification_outbox ADD COLUMN id;
+                INSERT INTO notification_outbox VALUES
+                    ('2020','pending',NULL,'feishu','{}','report',NULL,'original');
+                ALTER TABLE event_logs ADD COLUMN project_id;
+                CREATE TABLE project_history_rounds
+                    (id, project_id, native_thread_id, started_at, completed_at, report_status,
+                     native_turn_id, report_ref);
+                INSERT INTO project_history_rounds VALUES
+                    ('round','p','thread','2020',NULL,'pending',NULL,NULL);
+            """)
+        with patch.object(repair, "send_wechat") as send:
+            self.assertEqual(self.wechat_scan()["wechat"]["sent"], 0)
+            when = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(" ")
+            with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("UPDATE notification_outbox SET status='terminal_failed',updated_at=?", (when,))
+                db.execute("""INSERT INTO event_logs VALUES (?, 'Root Agent event: mac/continuationRetry',
+                    '{"thread_id":"thread","payload":{"phase":"exhausted","attempt":1,"stopReason":"attempt_limit"}}',
+                    'p')""", (when,))
+                db.executemany("INSERT INTO event_logs VALUES (?, 'normal','{}','p')", [(when,)] * 2049)
+                db.executemany("""INSERT INTO notification_outbox VALUES
+                    (?, 'sent',NULL,'feishu','{}','progress','ack',?)""", [(when, str(i)) for i in range(2049)])
+            report = self.wechat_scan()
+            self.assertFalse(any(report["counts"].values()))
+            self.assertEqual(report["wechat"]["sent"], 1)
+            self.assertIn("原会话重试耗尽", send.call_args.args[1])
+            self.assertIn("消息投递终止", send.call_args.args[1])
+            self.assertEqual(self.wechat_scan()["wechat"]["sent"], 0)
+            with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("""UPDATE project_history_rounds SET report_status='completed',
+                              completed_at='2030', native_turn_id='t', report_ref='report:t'""")
+                db.execute("UPDATE notification_outbox SET status='sent',provider_message_id='ack' WHERE id='original'")
+            self.assertEqual(self.wechat_scan()["wechat"]["sent"], 1)
+            self.assertIn("原轮次已交付结果", send.call_args.args[1])
+            self.assertIn("原消息已取得发送回执", send.call_args.args[1])
+            self.assertEqual(send.call_count, 2)
+
     def test_wechat_tracks_original_round_after_retry_without_crossing_threads(self):
         self.insert_event("exhausted")
         with closing(sqlite3.connect(self.database)) as db, db:

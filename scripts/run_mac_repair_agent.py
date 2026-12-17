@@ -65,12 +65,12 @@ OUTBOX_FAULTS = """
              THEN 'feishu_progress_unconfirmed_post'
         ELSE 'outbox_terminal_failed' END AS kind
     FROM (SELECT rowid AS seq, updated_at, channel, payload, intent_type, status, last_error, provider_message_id
-          FROM notification_outbox ORDER BY rowid DESC LIMIT 2048)
+          FROM notification_outbox {scope})
     WHERE status = 'terminal_failed' AND updated_at >= ? AND updated_at < ?
 """
 EXHAUSTED_FAULTS = """
         SELECT seq, created_at, 'continuation_exhausted' FROM (
-            SELECT rowid AS seq, created_at, message, meta FROM event_logs ORDER BY rowid DESC LIMIT 2048
+            SELECT rowid AS seq, created_at, message, meta FROM event_logs {scope}
         )
         WHERE created_at >= ? AND created_at < ?
           AND message = 'Root Agent event: mac/continuationRetry'
@@ -119,7 +119,7 @@ def last_reports(state):
     return reports
 
 
-def scan(database, now, previous=None, *, incidents=None):
+def scan(database, now, previous=None):
     start = now - timedelta(hours=24)
     counts = dict.fromkeys((*RULES, AMBIGUOUS_PROGRESS, "wechat_context_rejected"), 0)
     with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro",
@@ -134,14 +134,13 @@ def scan(database, now, previous=None, *, incidents=None):
 
         end = now.replace(tzinfo=None).isoformat(" ", timespec="microseconds")
         begin = start.replace(tzinfo=None).isoformat(" ", timespec="microseconds")
-        # Proposal boundaries never consume the independent notification window.
+        # Bound the diagnostic sample only. Delivery uses its own durable cursor.
         since = {kind: since_for(kind) for kind in RULES}
         for query in (EXHAUSTED_FAULTS, OUTBOX_FAULTS):
-            for seq, observed, kind in db.execute(query, (begin, end)):
+            sample = query.format(scope="ORDER BY rowid DESC LIMIT 2048")
+            for _, observed, kind in db.execute(sample, (begin, end)):
                 if observed >= since.get(kind, begin):
                     counts[kind] += 1
-                if incidents is not None:
-                    incidents.append((seq, observed, kind))
     return counts
 
 
@@ -470,7 +469,33 @@ def send_wechat(root, text, *, client_id):
         raise ValueError("WeChat send rejected or unconfirmed")
 
 
-def notify_wechat(args, now, incidents):
+def wechat_changes(db, record, now):
+    """Read every new event and every updated terminal notice in one snapshot."""
+    db.execute("BEGIN")
+    high = db.execute("SELECT coalesce(max(rowid),0) FROM event_logs").fetchone()[0]
+    cursor = record.get("event_cursor", 0)
+    day = (now - timedelta(hours=24)).replace(tzinfo=None).isoformat(" ")
+    end = now.replace(tzinfo=None).isoformat(" ", timespec="microseconds")
+    # Events are appended. Do not discard a late commit just because its
+    # creation time precedes the last scan or this scan's start time.
+    bounds = ("", "9999") if "event_cursor" in record else (day, end)
+    events = db.execute(EXHAUSTED_FAULTS.format(scope="WHERE rowid > ?"), (cursor, *bounds))
+    new = list(events)
+    record["event_cursor"] = high
+    # Outbox rows change in place. Use the status index and overlap scans,
+    # extending back to the last checkpoint after downtime.
+    last = datetime.fromisoformat(record.get("through", now.isoformat()))
+    start = max(record.get("since", ""), min(day, last.replace(tzinfo=None).isoformat(" ")))
+    seen = set(record.get("seen", ()))
+    current = {}
+    for row in db.execute(OUTBOX_FAULTS.format(scope=""), (start, end)):
+        current[fingerprint(row)] = row
+    new.extend(row for key, row in current.items() if key not in seen)
+    record.update(through=now.isoformat(), seen=list(current))
+    return new
+
+
+def notify_wechat(args, now):
     """One private receipt file. No writes to MAC and no calls into its runtime."""
     state = args.state_dir.resolve()
     if state.is_relative_to(ROOT) or state.is_relative_to(args.repo.resolve()):
@@ -484,9 +509,6 @@ def notify_wechat(args, now, incidents):
             return {"status": "superseded"}
         pending = record.setdefault("pending", {})
         watching = record.setdefault("watching", {})
-        seen = set(record.get("seen", ()))
-        current = {fingerprint(item): item for item in incidents}
-        new = [item for key, item in current.items() if key not in seen]
         local_time = now.astimezone().strftime("%m-%d %H:%M")
 
         def queue(title, lines):
@@ -494,6 +516,17 @@ def notify_wechat(args, now, incidents):
                 key = "mac-repair-" + fingerprint([title, now.isoformat(), *lines])[:24]
                 pending[key] = "\n".join([f"【MAC 修复助手 · {title}】{local_time}", *lines])
 
+        with closing(sqlite3.connect(f"{args.database.resolve().as_uri()}?mode=ro",
+                                     uri=True, timeout=1)) as db:
+            new = wechat_changes(db, record, now)
+            restored = Counter(delivery_updates(db, watching, new))
+            verified = record.setdefault("verified", {})
+            fixes = []
+            for kind, proposal in last_reports(state).items():
+                if (proposal["result"] == "candidate" and verified.get(kind) != proposal["revision"]
+                        and accepted_fix(db, args.repo, kind, proposal)):
+                    verified[kind] = proposal["revision"]
+                    fixes.append(kind)
         counts = Counter(item[2] for item in new)
         details = [f"{FAULT_NAMES[kind]} × {count}" for kind, count in counts.items()]
         if counts[AMBIGUOUS_PROGRESS]:
@@ -501,21 +534,13 @@ def notify_wechat(args, now, incidents):
         if counts["wechat_context_rejected"]:
             details.append("请给微信机器人发一条消息以恢复会话。")
         queue("发现故障", details)
-        with closing(sqlite3.connect(f"{args.database.resolve().as_uri()}?mode=ro",
-                                     uri=True, timeout=1)) as db:
-            restored = Counter(delivery_updates(db, watching, new))
-            queue("确认恢复", [
-                f"{FAULT_NAMES[kind]} × {count}，" +
-                ("原轮次已交付结果" if kind == "continuation_exhausted" else "原消息已取得发送回执")
-                for kind, count in restored.items()
-            ])
-            verified = record.setdefault("verified", {})
-            for kind, proposal in last_reports(state).items():
-                if (proposal["result"] == "candidate" and verified.get(kind) != proposal["revision"]
-                        and accepted_fix(db, args.repo, kind, proposal)):
-                    verified[kind] = proposal["revision"]
-                    queue("修复已验收", [FAULT_NAMES[kind], "候选改动与测试匹配，发布版本已通过验收。"])
-        record.update(through=now.isoformat(), seen=list(current))
+        queue("确认恢复", [
+            f"{FAULT_NAMES[kind]} × {count}，" +
+            ("原轮次已交付结果" if kind == "continuation_exhausted" else "原消息已取得发送回执")
+            for kind, count in restored.items()
+        ])
+        for kind in fixes:
+            queue("修复已验收", [FAULT_NAMES[kind], "候选改动与测试匹配，发布版本已通过验收。"])
         save(path, record)
         sent = 0
         for key in list(pending):
@@ -544,15 +569,14 @@ def main(argv=None):
     try:
         previous = last_reports(args.state_dir) if args.propose else {}
         now = datetime.now(timezone.utc)
-        incidents = [] if args.wechat else None
-        counts = scan(args.database, now, previous, incidents=incidents)
+        counts = scan(args.database, now, previous)
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
         print(json.dumps({"result": "scan_failed"}))
         return 1
     report = {"result": "scan_only", "counts": counts}
     if args.wechat:
         try:
-            report["wechat"] = notify_wechat(args, now, incidents)
+            report["wechat"] = notify_wechat(args, now)
         except Exception as exc:
             report["wechat"] = {"status": "failed", "error": type(exc).__name__}
     if counts[AMBIGUOUS_PROGRESS]:
