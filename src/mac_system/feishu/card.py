@@ -897,7 +897,11 @@ def build_question_batch_card(
         )
     if not is_submitted:
         if checking_policy:
-            elements.append({"tag": "markdown", "content": "正在本地核对项目授权，无需调用模型。"})
+            notice = (
+                "正在本地核对项目授权，无需调用模型。" if owner_reviewing else
+                "项目授权有效时自动处理，无需操作。若授权已失效，请在本卡提交选择。"
+            )
+            elements.append({"tag": "markdown", "content": notice})
         elif owner_reviewing:
             elements.append(
                 {
@@ -1078,7 +1082,8 @@ def build_question_batch_card(
         ("微信已作答" if via_wechat else "已提交")
         if all_submitted
         else (
-            "自动审批中" if checking_policy else "Owner 审阅中" if owner_reviewing
+            ("自动审批中" if owner_reviewing else "操作审批") if checking_policy
+            else "Owner 审阅中" if owner_reviewing
             else f"需要确认 {len(questions)} 个问题"
         )
     )

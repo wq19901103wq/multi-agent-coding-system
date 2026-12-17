@@ -205,6 +205,8 @@ async def test_callback_never_approves_outside_grant_or_live_turn(
     class Bridge:
         async def _send_interactive(self, *args, **kwargs):
             if case == "revoked":
+                assert "操作审批" in str(args) and "自动审批中" not in str(args)
+                assert "若授权已失效" in str(args) and "提交答案" in str(args)
                 session.get(Project, pid).approval_config = {"mode": "normal"}
                 session.commit()
             elif case == "turn":
