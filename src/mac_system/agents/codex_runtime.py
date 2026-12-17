@@ -27,7 +27,7 @@ from mac_system.agents.codex_approvals import codex_request
 from mac_system.agents.process_lifecycle import stop_process_tree
 from mac_system.agents.proxy_recovery import recover_dead_proxy_nodes
 from mac_system.agents.root_runtime import (
-    NativeApprovalReply, NativeApprovalHandler,
+    NativeApprovalReply, NativeApprovalHandler, write_native_approval,
     AgentEvent, DynamicTool, EventHandler, EventKind, JsonObject, ProjectLeadRuntime,
     ProjectLeadRuntimeError, ServerRequestHandler, ToolContext, TurnResult,
     _DELEGATION_GUIDANCE, _isolated_project_process_env,
@@ -1314,36 +1314,14 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 if not is_pending():
                     return False
                 writer = process.stdin
-                low, high = writer.transport.get_write_buffer_limits()
 
                 def write_to_transport() -> None:
                     approval.write_started = True
                     writer.write(data)
 
-                async def flush_and_confirm() -> None:
-                    # drain() surfaces deferred write errors. With both water
-                    # marks at zero it also waits for all buffered bytes.
-                    await asyncio.wait_for(writer.drain(), self.request_timeout_seconds)
-                    if writer.transport.get_write_buffer_size():
-                        raise OSError("Codex approval response did not leave the write buffer")
-                    confirm()
-
-                writer.transport.set_write_buffer_limits(high=0, low=0)
-                try:
-                    if not submit(write_to_transport):
-                        return False
-                    sending = asyncio.create_task(flush_and_confirm())
-                    try:
-                        await asyncio.shield(sending)
-                    except asyncio.CancelledError:
-                        # The turn may end while drain is unwinding. Preserve
-                        # its transport outcome before the caller releases its
-                        # database session. Never retry the request.
-                        await sending
-                        raise
-                    return True
-                finally:
-                    writer.transport.set_write_buffer_limits(high=high, low=low)
+                return await write_native_approval(
+                    writer, write_to_transport, submit, confirm, self.request_timeout_seconds,
+                )
 
         try:
             if not is_pending():

@@ -17,7 +17,7 @@ from mac_system.agents.local_mcp import MacMCP as _MacMCP
 from mac_system.agents.process_lifecycle import stop_process_tree
 from mac_system.agents.approval_adapter import operation_approval
 from mac_system.agents.root_runtime import (
-    ProjectLeadRuntime, ProjectLeadRuntimeError, TurnResult,
+    ProjectLeadRuntime, ProjectLeadRuntimeError, TurnResult, request_wire_approval,
     _isolated_project_process_env,
 )
 
@@ -212,14 +212,21 @@ class DshACPThread(ProjectLeadRuntime):
                 if choices.get("reject_once"):
                     decisions.append("decline")
                 decisions.append("cancel")
-                response = await self._host_request(operation_approval(
+                request = operation_approval(
                     runtime=self, pending=lambda: not self._interrupted and self._process is not None
                     and self._process.returncode is None,
                     item_id=call_id, cwd=str(self.cwd),
                     reason=f"DeepSeek Harness 请求使用 {call.get('title', 'tool')}",
                     command=f"{call.get('title', 'tool')} " + json.dumps(call.get("rawInput", {}), ensure_ascii=False),
                     choices=tuple(decisions),
-                ))
+                )
+                response = await request_wire_approval(self, request, {
+                    "id": message["id"], "result": {"outcome": {
+                        "outcome": "selected", "optionId": choices.get("allow_once"),
+                    }},
+                })
+                if response is None:
+                    return
                 choice = choices.get({"accept": "allow_once", "decline": "reject_once"}.get(response.get("decision")))
                 if choice:
                     outcome = {"outcome": "selected", "optionId": choice}

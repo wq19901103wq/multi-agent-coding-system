@@ -1,8 +1,9 @@
 """Approval grants, delivery races and native request lifetimes."""
 import asyncio
+import json
 import sqlite3
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -15,7 +16,7 @@ from mac_system.agents.claude_runtime import ClaudeCodeThread, PermissionResultA
 from mac_system.agents.codex_approvals import codex_request
 from mac_system.agents.dsh_runtime import DshACPThread
 from mac_system.agents.kimi_runtime import KimiWireThread
-from mac_system.agents.root_runtime import NativeApprovalReply
+from mac_system.agents.root_runtime import NativeApprovalHandler, NativeApprovalReply
 from mac_system.core.root_agent import resolve_root_user_input
 from mac_system.models import (
     CardProjection,
@@ -81,22 +82,37 @@ def enable_once(session, project_id):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("adapter,binary", [
-    (ClaudeCodeThread, "claude_bin"), (KimiWireThread, "kimi_bin"), (DshACPThread, "dsh_bin"),
+@pytest.mark.parametrize("adapter,binary,outcome", [(ClaudeCodeThread, "claude_bin", "sent")] + [
+    (adapter, binary, result) for adapter, binary in [(KimiWireThread, "kimi_bin"), (DshACPThread, "dsh_bin")]
+    for result in ("sent", "write_failed", "drain_failed", "buffered")
 ])
 async def test_callback_approval_uses_native_once_without_model(
-    root_context, authorized_native_approval, monkeypatch, tmp_path, adapter, binary,
+    root_context, authorized_native_approval, monkeypatch, tmp_path, adapter, binary, outcome,
 ):
     session, engine = root_context
     pid = authorized_native_approval
     enable_once(session, pid)
-    runtime = adapter(**{binary: "unused"}, cwd=tmp_path, tools=[],
-                      server_request_handler=lambda request: engine._on_server_request(pid, request))
+    handler = NativeApprovalHandler(
+        on_request=lambda request: engine._on_server_request(pid, request),
+        on_approval=lambda request, reply: engine._request_native_approval(pid, request, reply=reply),
+    )
+    runtime = adapter(**{binary: "unused"}, cwd=tmp_path, tools=[], server_request_handler=handler)
     engine.store.ensure(pid, provider=runtime.provider_id)
     engine.store.set_native_thread(pid, "thread")
     engine.store.set_turn(pid, turn_id="turn-1", status="running")
     runtime.thread_id, runtime.active_turn_id = "thread", "turn-1"
-    runtime._process = SimpleNamespace(returncode=None)
+    def on_write(_):
+        assert session.exec(select(ProjectDecision)).one().status == "send_uncertain"
+        if outcome == "write_failed":
+            raise BrokenPipeError("pipe closed")
+
+    writer = Mock()
+    writer.write.side_effect = on_write
+    writer.is_closing.return_value = False
+    writer.transport.get_write_buffer_limits.return_value = (1024, 4096)
+    writer.transport.get_write_buffer_size.return_value = int(outcome == "buffered")
+    writer.drain = AsyncMock(side_effect=BrokenPipeError() if outcome == "drain_failed" else None)
+    runtime._process = SimpleNamespace(returncode=None, stdin=writer)
     runtime._write = AsyncMock()
     cards = []
 
@@ -120,16 +136,29 @@ async def test_callback_approval_uses_native_once_without_model(
         await runtime._answer({"id": "req", "params": {
             "type": "ApprovalRequest", "payload": {"id": "call", "description": "pwd"},
         }})
-        assert runtime._write.await_args.args[0]["result"]["response"] == "approve"
     else:
         await runtime._permission({"id": "req", "params": {
             "sessionId": "thread", "toolCall": {"toolCallId": "call"},
             "options": [{"kind": "allow_always", "optionId": "forever"},
                         {"kind": "allow_once", "optionId": "once"}],
         }}, {"call": {"title": "bash", "rawInput": {"command": "pwd"}}})
-        assert runtime._write.await_args.args[0]["result"]["outcome"]["optionId"] == "once"
+    if adapter is not ClaudeCodeThread:
+        runtime._write.assert_not_called()
+        writer.write.assert_called_once()
+        data = json.loads(writer.write.call_args.args[0])
+        assert data == {"jsonrpc": "2.0", "id": "req", "result": (
+            {"request_id": "call", "response": "approve"} if adapter is KimiWireThread
+            else {"outcome": {"outcome": "selected", "optionId": "once"}}
+        )}
     assert len(cards) == 1
     decision = session.exec(select(ProjectDecision)).one()
+    if outcome != "sent":
+        assert not runtime._inbound.empty()
+        assert decision.status == "send_uncertain"
+        assert session.exec(select(QuestionInteraction)).one().status == "expired"
+        assert session.exec(select(QuestionAnswer)).first() is None
+        assert session.exec(select(NotificationOutbox)).one().status == "sent"
+        return
     assert decision.actor == "approval_policy" and decision.status == "applied"
     assert decision.answer_payload == {"decision": "accept"}
     assert not decision.actor_model and not decision.actor_usage
@@ -138,7 +167,9 @@ async def test_callback_approval_uses_native_once_without_model(
     receipt = session.exec(select(NotificationOutbox).where(NotificationOutbox.status == "pending")).one()
     await root_agent_module.retry_notification(engine.service, engine.feishu_bridge, receipt)
     await root_agent_module.retry_notification(engine.service, engine.feishu_bridge, receipt)
-    assert len(cards) == 2 and "仅允许本次操作" in cards[1]
+    assert len(cards) == 2 and "允许本次" in cards[1]
+    note = "仅允许本次操作" if adapter is ClaudeCodeThread else "已写入本机执行进程的输入管道"
+    assert note in cards[1]
     assert all(runtime.display_name in card for card in cards)
 
 

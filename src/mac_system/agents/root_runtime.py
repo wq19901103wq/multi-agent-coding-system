@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -35,6 +36,62 @@ class NativeApprovalHandler:
     def __call__(self, request: ApprovalRequest | UserInputRequest) -> Awaitable[JsonObject] | JsonObject:
         return self.on_request(request)
 
+
+async def write_native_approval(writer, write_to_transport, submit, confirm, timeout):
+    """Hold the caller's pipe lock until this one-shot reply has drained."""
+    low, high = writer.transport.get_write_buffer_limits()
+
+    async def flush_and_confirm() -> None:
+        # drain() surfaces deferred write errors. With both water
+        # marks at zero it also waits for all buffered bytes.
+        await asyncio.wait_for(writer.drain(), timeout)
+        if writer.transport.get_write_buffer_size():
+            raise OSError("Native approval response did not leave the write buffer")
+        confirm()
+
+    writer.transport.set_write_buffer_limits(high=0, low=0)
+    try:
+        if not submit(write_to_transport):
+            return False
+        sending = asyncio.create_task(flush_and_confirm())
+        try:
+            await asyncio.shield(sending)
+        except asyncio.CancelledError:
+            # The turn may end while drain is unwinding. Preserve
+            # its transport outcome before the caller releases its
+            # database session. Never retry the request.
+            await sending
+            raise
+        return True
+    finally:
+        writer.transport.set_write_buffer_limits(high=high, low=low)
+
+
+async def request_wire_approval(runtime, request: ApprovalRequest, once_message: JsonObject):
+    """Kimi Wire and DSH ACP use the same JSON-RPC pipe and one-shot commit boundary."""
+    handler = runtime.server_request_handler
+    if not isinstance(handler, NativeApprovalHandler):
+        return await runtime._host_request(replace(request, authorization=None))
+    process = runtime._process
+
+    def pending():
+        return (process is not None and runtime._process is process and process.returncode is None
+                and process.stdin is not None and not process.stdin.is_closing()
+                and runtime.active_turn_id == request.turn_id)
+
+    async def send(result, submit, confirm):
+        if result != {"decision": "accept"}:
+            return False
+        data = (json.dumps({"jsonrpc": "2.0", **once_message}) + "\n").encode()
+        async with runtime._write_lock:
+            if not pending():
+                return False
+            writer = process.stdin
+            return await write_native_approval(
+                writer, lambda: writer.write(data), submit, confirm, runtime.request_timeout_seconds,
+            )
+
+    return await handler.on_approval(request, NativeApprovalReply(pending, send))
 
 
 _HOST_RUNTIME_ENV_KEYS = {

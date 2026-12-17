@@ -19,7 +19,7 @@ from mac_system.agents.process_lifecycle import stop_process_tree
 from mac_system.agents.approval_adapter import UserInputRequest, operation_approval
 from mac_system.agents.local_mcp import MacMCP
 from mac_system.agents.root_runtime import (
-    ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext,
+    NativeApprovalHandler, ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext, request_wire_approval,
     TurnResult, _DELEGATION_GUIDANCE, _isolated_project_process_env, finish_cleanup,
 )
 from mac_system.utils.redaction import redact_text
@@ -391,14 +391,19 @@ class KimiWireThread(ProjectLeadRuntime):
                     "message": "", "display": [],
                 }}
             elif kind == "ApprovalRequest":
-                response = await self._host_request(operation_approval(
+                request = operation_approval(
                     runtime=self, pending=lambda: not self._closing and not self._interrupted
                     and self._process is not None and self._process.returncode is None,
                     item_id=item_id, cwd=str(self.cwd),
                     command=str(payload.get("description") or payload.get("action") or ""),
                     reason="Kimi 请求授权：" + str(payload.get("sender") or ""),
                     choices=("accept", "acceptForSession", "decline"),
-                ))
+                )
+                response = await request_wire_approval(self, request, {
+                    "id": request_id, "result": {"request_id": payload["id"], "response": "approve"},
+                })
+                if response is None:
+                    return
                 decision = {"accept": "approve", "acceptForSession": "approve_for_session"}.get(
                     response.get("decision"), "reject")
                 result = {"request_id": payload["id"], "response": decision}
@@ -424,6 +429,10 @@ class KimiWireThread(ProjectLeadRuntime):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if kind == "ApprovalRequest" and isinstance(self.server_request_handler, NativeApprovalHandler):
+                # The pipe may already have accepted the response. Never reply twice.
+                await self._inbound.put({"closed": f"Kimi approval response failed: {exc}"})
+                return
             await self._write({"id": request_id, "error": {"code": -32603, "message": str(exc)}})
 
     async def notify_completion(self, thread_id, turn_id, text):

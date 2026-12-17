@@ -8026,7 +8026,7 @@ class RootAgentEngine:
                 raise
 
         if reply is None:
-            # SDK and wire adapters consume the returned choice. Commit it with
+            # The SDK callback consumes the returned choice. Commit it with
             # the receipt before returning, without claiming a transport ACK.
             try:
                 if request.callback_pending is None or not reserve():
@@ -8041,7 +8041,7 @@ class RootAgentEngine:
         durable = self.store.ensure(project_id)
         if durable.active_turn_id == project_turn_id and durable.status in {"owner_reviewing", "waiting_user"}:
             self.store.set_turn(project_id, turn_id=project_turn_id, status="running")
-        if reply is not None:
+        if reply is not None and request.callback_pending is None:
             try:
                 await retry_notification(self.service, self.feishu_bridge, receipt)
             except Exception:
