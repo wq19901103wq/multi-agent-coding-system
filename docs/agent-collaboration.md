@@ -1,6 +1,6 @@
 # MAC Agent 怎么协作
 
-> 本文的两张图描述 `codex/rebuild-core` 开发版本。 [开发分支原文](https://github.com/wq19901103wq/multi-agent-coding-system/blob/fbe35b6b72f72dcd2d3c6eae675ee009980aa482/docs/agent-collaboration.md)
+> 本文描述 `codex/rebuild-core` 开发版本。各助手能否担任主助手、接单或继续派工，见[接入手册](coding-agent-integration.md#现有助手能做什么)。
 
 飞书消息进入项目的持久对话，用户只需在这里交流。每个通过 MAC MCP 接单的 Agent 都能把独立的部分继续交给其他人，结果逐级返回。下图中的 Project Lead 表示会话入口。
 
@@ -89,10 +89,10 @@ flowchart TD
 
 图中 MAC MCP 分支适用于 `proactive`。以下原生角色示例仅适用于 Codex 的 `native` 模式。
 
-- **分析、审查、实现、排障**。Lead 通过 Codex 原生 `spawn_agent` 委派独立任务。需要分析取舍可用 `analyst`，需要第二意见可用 `reviewer`，具体实现可用 `worker`，排障可交给通用 Agent。后续需要补充材料时可向同一子会话发消息。
+- **分析、审查、实现、排障**都是任务内容。MAC 按需派工时，Lead 通过 `list_agents` 查看可用助手，用 `delegate_tasks` 交办并收取结果。原生模式沿用当前客户端的工具，例如 Codex 的 `spawn_agent`。
 - **Git**。Lead 只交接工作树、获准文件或精确提交、获准操作、目标分支和既有验证结论。Git Agent 可执行已获授权的提交、推送和合并，回传提交号、远端分支或 PR、合并结果和阻塞。
 - **交付验收**。变更已能验证，或上线后仍欠真实使用证据时，Lead 可交接明确的验收场景、目标版本、入口、可用权限和上线操作 ID。验收 Agent 回传通过、失败、待验证的场景和证据。
-- **上下文**。Git 和交付验收都用 `fork_turns="none"`，只接收明确交接的材料。Git diff、操作日志和详细验收过程留在各自的子会话，Lead 汇总交付结论。每次转派只提供必要的任务上下文。
+- **上下文**。Git 和交付验收只接收明确交接的材料。使用 Codex 原生子会话时设置 `fork_turns="none"`。Git diff、操作日志和详细验收过程留在各自的子会话，Lead 汇总交付结论。每次转派只提供必要的任务上下文。
 
 例如，Lead 修好飞书卡片后，可以请审查 Agent 检查改动，再交给 Git Agent 推送获准的文件。部署后，Lead 可以沿用该次上线操作 ID，委派交付验收 Agent 走一遍实际用户路径。各次委派由 Lead 根据任务决定。
 

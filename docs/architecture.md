@@ -17,32 +17,34 @@ MAC 据此生成会话入口、任务执行器和命令列表。工具定义是�
 用量是否为累计值、是否有可记录的原生子任务事件由适配器声明。接入一个助手不会扩大
 原有的故障接管范围，也不会让它收到其他助手的卡片答复。详见[接入清单](coding-agent-integration.md)。
 
+## Harness 中立如何落地
+
+从一条“修复导出乱码”的消息看，项目、客户端会话和模型请求各有自己的生命周期。项目保留目录、授权、公开历史和交付记录。客户端拥有原生会话和执行循环。模型请求按所用渠道、账号和型号计费，能否再用这个实例依据实际调用结果判断。
+
 ```mermaid
-flowchart LR
-    U["用户 / 飞书"] <--> R["Project Lead Thread\n默认 Codex；持续对话、直接编码、动态委派"]
-    R <--> C["Codex 原生 Child Agent Threads"]
-    R <--> X["MAC 外部 coding-agent 适配器\nClaude Code / Codex / Kimi / Pi"]
-    R --> F["完整汇报卡\n始终先显示并保留"]
-    F --> O
-    R <--> Q["原生提问和审批"]
-    Q --> C0["原问题 / 审批卡\n始终先显示"]
-    Q -->|"项目启用自动审批"| A0["答复原生审批并发送回执"]
-    A0 --> Q
-    C0 --> O["隔离 Project Owner\n人类权威 + 项目证据"]
-    O -->|"低风险、可撤销、有依据"| C1["关闭旧交互"]
-    C1 --> D["最新位置追加 AI 决策卡"]
-    D --> Q
-    O -->|"汇报后可直接决定"| F
-    O -->|"需要用户选择"| S["最新位置追加建议 / 选择卡"]
-    S --> U
-    F -->|"决定需要执行"| R
-    O -->|"偏好 / 授权 / 外部事实 / 不可逆"| U
-    U --> Q
-    E["Codex app-server 事件"] --> P["MAC 持久化与飞书卡片投影"]
-    R --> E
-    C --> E
-    X --> E
+flowchart TD
+    U["飞书消息或卡片操作"] --> H["MAC 项目宿主"]
+    H -->|"项目选择和会话 ID"| S["项目会话适配器"]
+    S <--> R["当前 harness 的原生执行循环"]
+    R <-->|"原生模式，按能力使用"| N["原生子会话"]
+    R <-->|"按需派工模式，MCP"| D["MAC 派工和结果收取"]
+    D <-->|"同一注册表中的任务接口"| W["接单助手的独立会话"]
+    R -->|"公开事件"| P["MAC 任务记录和飞书投递"]
+    D --> P
+    P -->|"问题、审批和结果卡"| U
+    P -->|"完整汇报已送达，启用审阅"| O["Project Owner 独立判断"]
+    O -->|"保存决定和选项"| P
+    P -->|"决定送达且满足续推条件"| H
 ```
+
+| 发生的变化 | 复用什么 | 重新确认什么 |
+| --- | --- | --- |
+| 同一助手在服务重启后继续工作 | 持久项目、已交付的结果、符合条件的原生会话和任务副本 | 身份、权限、是否取消、是否还有时间、工作区基线 |
+| 用户切换助手 | 目录、项目设置和公开历史 | 目标助手的原生会话、能力与凭据。旧会话的审批答复只能返回原请求 |
+| 云端明确拒绝某个模型实例 | 同一客户端的其他可用配置 | 具体受限范围和是否已获接管授权 |
+| 飞书未确认送达 | 已保存的内容及投递标识 | 该投递是否仍有效、是否已有回执、能否安全补发 |
+
+[项目初衷与选型](../README.md#为什么做-mac) · [设计原则](mac-design-principles.md) · [Orca 和 Multica 的源码对照](orca-multica-dispatch-comparison-20261217.md)
 
 ## 系统全景
 
@@ -66,8 +68,8 @@ flowchart TB
     subgraph CORE["执行内核"]
         RA["RootAgentEngine<br/>持久 Project Lead Thread 宿主"]
         RT["ProjectLeadRuntime 注册表<br/>codex / kimi_code / claude_code / dsh"]
-        EXT["外部 CLI provider<br/>run_external_agent / _agents"]
-        CHILD["Codex 原生 Child Agent<br/>analyst / reviewer / git / delivery_acceptance"]
+        EXT["任务适配器与 MAC 派工<br/>list_agents / delegate_tasks"]
+        CHILD["原生模式<br/>按当前助手能力协作"]
     end
     subgraph AUTO["自治层（2026-12-11 停用）"]
         DD["demand_discovery<br/>v1 信号 → 提案卡"]
@@ -171,12 +173,12 @@ outbox 投递；展示模块只接收已观察到的内存状态，不解释协�
 
 | 组件 | 责任 |
 |---|---|
-| Project Lead runtime | 统一提供 thread 创建/续接、turn、steer、interrupt、压缩和关闭能力；具体 provider 由项目持久配置和注册表选择 |
+| Project Lead runtime | 统一创建、续接、运行、中断和关闭会话。当前助手支持时才使用原生追加和压缩 |
 | Codex Project Lead adapter | 当前默认实现；透明传输 app-server thread/turn/event/server-request，不解释业务阶段 |
 | Isolated Project Owner | 每次使用独立临时 Thread；先核对本轮真人指令、ProjectPolicy、用户策略和未完成承诺，再把执行汇报与项目历史作为证据，判断能否代答、纠正方向或推动用户结果；不读源码，不承担技术 Review/Test，不规划实现、不编码、不调度具体工具 |
 | ProjectService | 保存项目、ProjectHistoryRound、Root thread identity、用户规则、Owner 决定、问题、通知、成本和展示投影 |
-| Feishu adapter | 把用户消息 steer 到活跃 turn，或启动新 turn；把原生问题和事件渲染为卡片 |
-| External agent adapter | 把 Claude Code、Codex、Kimi、Pi 等后端包装成 Root Agent 可调用的额外执行工具 |
+| Feishu adapter | 按能力把消息追加到当前轮或保留到下一轮，把原生问题和事件渲染为卡片 |
+| External agent adapter | 由同一份助手注册表构建独立任务执行器，按能力、权限、配置和可用性筛选接单者 |
 | Runtime/hosting | 单一受管服务进程、服务地址、日志、计费与恢复 |
 
 Owner 有两个边界清晰的观察点：Root 通过原生协议提出问题或项目使用普通模式提出审批时先尝试代答；完整结果已经展示后，
@@ -265,10 +267,10 @@ Claude Code 执行轮以当前会话的真人请求原生结果为依据。普�
 有追加输入、主动中断或后台活动时，继续等待原生空闲通知。只有回复正文时，仍需等候
 原生结果。超时日志会记录结果是否到达、最后的会话状态和待确认输入数。
 
-渠道（channel）只挂在 Claude Code 和 DSH 两个执行助手下，是计费账户而非执行者：
+云渠道决定模型请求发送到哪个端点、使用哪份凭据和计费规则。当前 Claude Code 和 DSH 的项目会话提供渠道选择。
 
 - `deepseek` 官方（`api.deepseek.com/anthropic`）与 `volcengine` 火山方舟（ark coding 端点）。
-- `openrouter` 仅供 Claude Code 手动选择。固定使用 OpenRouter Messages 端点和免费模型清单。
+- `openrouter` 用于 Claude Code。项目主助手须手动选择，独立任务可在配置有效且开启免费优先时默认使用。固定使用 OpenRouter Messages 端点和免费模型清单。
   限流、额度及图片能力错误均不触发付费替换。巡检按账号区分免费目录，密钥文件通过 `OPENROUTER_KEY_FILE` 指定。
 - 官方渠道优先用绑定官方端点的 `DEEPSEEK_API_KEY`，也可使用独立的 `ANTHROPIC_*` 官方配置。显式密钥属于火山或其他端点时，禁止转发给官方渠道。没有显式密钥时 DSH 可使用原生凭据存储。
 - 无显式 `/model` 选择时，默认渠道由 `.env` 的 base URL 域名推断，推断只发生在
@@ -287,7 +289,7 @@ Claude Code 执行轮以当前会话的真人请求原生结果为依据。普�
 - 飞书选项卡上的 `"{channel}-{size}"` 只是边界线格式（选项 id），不进存储；
   解析与构造只允许走 `ds_models.parse_ds_choice()` / `compose_ds_choice()` 这一对 API，
   `selection_to_choice()` 负责存储态到线格式的转换。`DS_MODELS` 只映射 DeepSeek 渠道和规格。
-- Kimi 不支持 `/model`。外部 CLI 任务 provider 的模型不在此机制内，固定于各自配置。
+- Kimi 不支持 `/model`。独立任务可从执行者实际可用的型号中选择，默认值与项目主助手分开。
 
 ## 生命周期
 

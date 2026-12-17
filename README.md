@@ -1,60 +1,76 @@
-# MAC System
+# MAC · Multi-Agent Coding System
 
-**在飞书里持续开发、修改和调试本机项目。**
+**在飞书里继续本机的开发工作，按项目选择你熟悉的 Coding Agent。**
 
-MAC 是 coding agent 的移动端项目宿主。它把用户消息送入持久的 Project Lead 对话，把执行进度、
-问题、审批和交付结果投影为飞书卡片，并管理项目目录、会话恢复、用量记录和本机服务。
-项目默认由 Codex 执行，也可选择 Kimi、Claude Code 或 DeepSeek Harness（DSH）。
-各后端沿用自己的原生会话、工具和执行循环。Project Lead 根据任务决定如何执行和分工。
+[安装与首次启动](#安装与首次启动) · [飞书接入](#飞书接入) · [使用示例](#使用示例) · [命令速查](#飞书命令速查) · [接入新助手](docs/coding-agent-integration.md) · [文档导航](#文档导航)
 
-## 导航
+## 为什么做 MAC
 
-- [能做什么](#能做什么)
-- [架构与核心概念](#架构与核心概念)
-- [安装与首次启动](#安装与首次启动)
-- [配置参考](#配置参考)
-- [飞书接入](#飞书接入)
-- [使用示例](#使用示例)
-- [飞书命令速查](#飞书命令速查)
-- [Project Owner 与执行后端](#project-owner-与执行后端)
-- [运行维护与安全](#运行维护与安全)
-- [常见问题与排障](#常见问题与排障)
-- [仓库目录与代码结构](#代码结构)
-- [开发与验证](#开发与验证)
-- [文档导航](#文档导航)
-- [使用许可](#使用许可)
+离开电脑时，测试还在跑。你在手机上看到第一条失败信息，想补一句“先把这个用例修好，别改公开接口”。等修复完成，你还要看改了什么、验证过什么，再决定要不要发布。
+
+MAC 的初衷是让这几句话就能把项目继续做下去。你在飞书里打开一个本机仓库，助手在那台机器上读代码、改文件、跑测试。每次回来，项目仍然记得工作目录、当前会话、已经交付的结果和你做过的决定。你可以同时跟进几个项目，也可以让一个助手把一项独立的检查交给另一个助手。
+
+```text
+/open /Users/me/src/shop
+先复现订单导出时中文乱码的问题，补上失败用例。
+只改 CSV 导出，保留现有接口。修好后给我看测试结果。
+```
+
+普通消息直接进入当前项目的主助手会话。助手支持运行中追加时，补充要求可以进入当前轮。其他情况下，MAC 会保留消息，等当前轮结束再处理。用 `/info` 查看目录和当前状态，用 `/use` 回到另一个项目。
+
+## Harness 中立
+
+这里的 **harness** 指运行编程助手的客户端。它负责维护模型对话、调用工具、处理上下文并决定下一步怎么做。Codex、Claude Code、Kimi Code 和 DeepSeek Harness（DSH）都可以担任 MAC 的项目主助手。
+
+**MAC 保存项目，助手管理自己的执行过程。** MAC 负责项目和目录绑定、飞书交互、权限、任务记录与交付。每种助手只[登记一次](src/mac_system/agents/adapters.py)，按实际能力提供项目会话或接收派工。Codex 是默认选项。
+
+| 你在选什么 | 例子 | 决定什么 |
+| --- | --- | --- |
+| 助手（harness） | Claude Code | 会话怎么续接、能用哪些工具、怎样请求权限 |
+| 云渠道 | OpenRouter | 请求发给谁、使用哪份凭据、适用什么价格和限额 |
+| 模型 | `z-ai/glm-5.3:free` | 实际处理请求的模型 |
+
+例如，Claude Code 可以通过 OpenRouter 使用 GLM。同一个助手换渠道或模型，仍沿用原来的客户端适配器。要比较费用和可用性，需要看具体的渠道和型号。
+
+中立也意味着保留差异。Codex 可以用原生 `turn/steer` 追加要求，DSH 的 ACP 接口暂时要等下一轮。切换助手后仍使用原项目目录和公开记录，目标助手会建立自己的原生会话。不同助手之间不会移植私有对话、缓存或未答复的审批。
+
+## MAC 与 Orca 和 Multica
+
+假设同一个导出问题需要复现、修复和复核。三个项目都能接入多种助手，区别在于你从哪里发起工作、在哪里看结果。
+
+| 项目 | 从哪里开始 | 怎么推进这次修复 | 适合的工作方式 |
+| --- | --- | --- | --- |
+| **MAC** | 飞书中的项目对话 | 在原目录复现并修改，主助手按需派出独立检查，测试结果回到同一聊天 | 离开电脑后，继续跟进自己机器上的项目 |
+| **[Orca](https://github.com/stablyai/orca/tree/8b183e523934370d2f745e2c0aeb88df1c81cfda)** | 仓库、工作区和终端 | 可以在独立 Git worktree 并行试两种修复，由 Coordinator 协调多个工作会话 | 并排查看和操作多个开发环境，比较不同实现 |
+| **[Multica](https://github.com/multica-ai/multica/tree/b9df6ebbd45bb3f3a469806817809c198ebb51d2)** | 团队看板上的 issue | 把问题指派给助手，由执行机器上的 daemon 领取，进展、产物与审阅回到 issue | 人和助手共用任务队列，跟踪负责人和审阅状态 |
+
+MAC 借鉴 Orca 区分“收到请求”和“执行已开始”的做法，也参考 Multica 对任务归属和结果回执的处理。落到上面的例子，飞书暂时发不出测试报告时，MAC 可以补发已保存的报告，避免重新跑一遍测试。MAC 保留单机 SQLite 和原生会话，不依赖另外两套服务。
+
+对比依据为链接中的上游源码快照，未做性能排名。详见[执行与投递对照](docs/orca-multica-20261217.md)和[派工与故障恢复对照](docs/orca-multica-dispatch-comparison-20261217.md)。
 
 ## 能做什么
 
-| 场景 | MAC 的行为 |
+| 要做的事 | 在飞书里怎么操作 |
 | --- | --- |
-| 从零开发项目 | 在系统管理目录创建项目，由完整 coding agent 直接读写、运行和调试 |
-| 维护已有项目 | 打开白名单内的本机目录，后续消息在该目录持续迭代 |
-| 运行中补充要求 | Codex 使用原生 `turn/steer`。DSH 暂无原生 steer，补充消息在当前轮结束后处理 |
-| 多轮协作 | 一轮结束后保留项目和对话，下一条消息继续同一 thread |
-| 提问与审批 | 将原生问题、命令、文件和额外权限审批呈现为可操作卡片 |
-| 按需调用其他助手 | 提供实际可用的外部 CLI 能力，由执行 Agent 按任务需要选择，不按关键词路由 |
-| 查看进度和费用 | 记录执行事件、provider 活动和用量；卡片按时间顺序展示实际状态 |
-| 重启后继续 | 持久保存项目、会话关联和卡片状态，恢复时先检查已完成工作，避免重复执行 |
-
-默认 Codex Root 从第一轮起拥有正常 coding tools、skills 和原生多 Agent 能力。
-子 Agent 的创建、消息、等待和打断由 Codex 原生工具处理，MAC 只承接公开事件与交互。
-
-托管脚本面向 macOS，支持本地调试用的用户级 LaunchAgent 和生产用的系统级 LaunchDaemon。
-部署方式见[服务托管与维护](#服务托管与维护)。
+| 开始一个项目 | `/create` 新建，或用 `/open` 打开允许访问的已有仓库 |
+| 换助手或模型 | 用 `/agent` 查看项目助手，用 `/model` 查看当前助手的可选配置 |
+| 安排独立工作 | `/multi` 查看派工模式、每批任务上限和当前设置来源 |
+| 处理问题与审批 | 查看原问题和权限范围，在卡片上提交选择并收到回执 |
+| 跟踪结果 | 在进度和结果卡查看执行助手、已知模型、用量和验证结论 |
+| 暂停或停止 | `/pause` 暂停项目，`/stop` 中断当前执行，已完成的文件改动保留 |
 
 ## 架构与核心概念
 
 ```mermaid
 flowchart TD
-    User["飞书用户"] -->|"消息、命令、卡片操作"| Access["飞书接入与项目选择"]
-    Access -->|"任务、补充、交互答复"| Lead["Project Lead · 持久会话"]
-    Lead <-->|"统一 runtime 接口"| Provider["原生执行后端 · Codex / Kimi / Claude Code / DSH"]
-    Lead -->|"公开进度、问题、审批、结果"| Outbox["SQLite outbox 与卡片投影"]
-    Outbox -->|"按时间线投递"| User
-    Outbox -->|"Owner 已启用，原卡或完整结果已送达"| Owner["Project Owner · 独立临时会话"]
-    Owner -->|"有依据的代答或已授权续推"| Lead
-    Owner -->|"审阅意见或下一步选择"| Outbox
+    User["飞书用户"] -->|"消息、选择、补充要求"| Host["MAC · 项目目录和会话绑定"]
+    Host <-->|"按助手能力调用"| Lead["Project Lead · 当前助手的原生会话"]
+    Lead <-->|"按需派工、收取结果"| Worker["独立子任务"]
+    Lead -->|"进度、问题、审批、汇报"| Outbox["SQLite · 投递记录与回执"]
+    Outbox -->|"按时间顺序送达"| User
+    Outbox -->|"完整汇报送达且已启用审阅"| Owner["Project Owner · 独立审阅"]
+    Owner -->|"意见与选项"| Outbox
+    Outbox -->|"决定已送达且获准续推"| Host
 ```
 
 | 概念 | 含义 | 什么操作会改变它 |
@@ -81,7 +97,9 @@ Git/worktree 等边界避免并发修改。`/close` 只关闭当前选择，不�
 
 ### Agent 分工与交付验收
 
-- Codex Lead 可用原生多 Agent 工具按需委派分析、实现和审查。配置启用 Git 或交付验收角色后，Lead 可将获准的操作、目标和证据范围交给独立子会话。外部 CLI 则由 Lead 作为工具显式调用。 [Agent 调用关系图](docs/agent-collaboration.md)
+- **Project Lead** 是当前项目的执行助手。它可以直接完成任务，也可以把独立部分交给接单助手，负责收取、整合和验证结果。仓库默认开启 MAC 按需派工，`/multi native` 切回当前助手的原生策略。[Agent 调用关系图](docs/agent-collaboration.md)
+- **子助手** 只接收本次任务需要的信息和权限。MAC 后台派工在服务重启后按任务记录续接，仍可恢复的任务可以连续续接。已有结果直接收取，已取消或已超时的任务保持结束。没有原生会话 ID 时可能按原指令重新执行。
+- **Project Owner** 根据公开汇报和用户要求审阅方向。完整汇报送达后才开始审阅，决定送达且在授权范围内才自动推进。代码质量和发布许可仍需各自的验证。
 - MAC 功能上线前，至少一名未参与实现的 coding agent 必须明确通过本次候选。缺陷退回修正后复审，实质异议暂停发布并交用户裁决。 [功能上线 SOP](docs/release-readiness.md#功能上线-sop)
 - Git 交付以授权范围、提交号、目标分支和远端回执为依据。上线验收可通过项目 ID 和上线操作 ID 关联目标版本、检查场景和结果。进程与 API 验证（T4）、卡片投递回执、真实飞书界面验收（T5）分别记录。 [测试分层](docs/testing-taxonomy.md)
 - 当前仓库配置已停用后台需求发现、对话需求提炼和提案自动委派。Owner 对当前轮的审阅、会话恢复和通知补发由各自的入口处理。 [需求发现与自治层](docs/architecture.md#需求发现与自治层已停用)
@@ -97,6 +115,8 @@ Owner 使用已送达的公开汇报和用户选择判断下一步。具体指�
 
 ## 安装与首次启动
 
+配置变量见[配置参考](#配置参考)。生产环境的托管方式见[运行维护与安全](#运行维护与安全)。已有服务出现异常时，先看[常见问题与排障](#常见问题与排障)。
+
 ### 1. 准备环境
 
 - macOS。以下本地启动步骤使用普通用户的 GUI `launchd` 会话。生产安装见[服务托管与维护](#服务托管与维护)。
@@ -111,7 +131,7 @@ MAC 不附带外部 CLI、认证数据、模型额度或第三方源码。CLI �
 
 ### 2. 获取源码
 
-使用已发布的 MIT 源码版 `v0.1.0`：
+本文说明当前开发分支的能力。下面固定到已发布的 MIT 源码版 `v0.1.0`，可用命令和助手以该版本为准。
 
 ```bash
 git clone --branch v0.1.0 --depth 1 https://github.com/wq19901103wq/multi-agent-coding-system.git
@@ -131,7 +151,7 @@ cd mac-system-source
 将三个附件放在同一目录执行校验。源码包不包含 `.git`、本机凭据、数据库、用户项目或个人
 provider 会话；`release-provenance.json` 说明制包来源。包内 manifest 的候选状态是制包时的
 历史快照，公开发布情况以发布页和随附 provenance 为准。
-如需开发分支，请明确选择分支，不要假设仓库默认分支与上述发布版本一致。
+开发环境如需跟随本文对应的分支，克隆时使用 `--branch codex/rebuild-core`。
 
 ### 3. 安装依赖
 
@@ -368,6 +388,7 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 | `/agent [codex或kimi或claude或dsh]` | — | 查看或切换项目执行助手；不是调用外部审阅任务 |
 | `/model [选项]` | — | 查看或设置当前项目的模型选项，`/model default` 恢复默认 |
 | `/multi` | — | 查看派工模式。`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式 |
+| `/multi limit 16` | — | 设置本项目每批任务上限，数字可换成任意正整数。默认 8 项，含全部下级派工。不同批次可以同时运行。`/multi limit off` 放开，`/multi limit default` 恢复默认 |
 | `/multi emergency` | — | 卡住时单独发送，停用当前项目的 MAC 派工并取消当前执行和排队任务。保留文件和会话，清理未确认时用 `/reset` 重试 |
 | `/owner [on或off]` | `/ow` | 查看、开启或关闭当前项目 Owner |
 | `/new` | `/n` | 保留项目文件，开始新对话；不清空项目管理历史 |
@@ -419,10 +440,10 @@ Owner 的后端接管和格式纠正共用一次审阅时间，最长 600 秒。
 
 ### Project Owner 做什么
 
-Owner 是与执行 Agent 隔离的用户项目代理，不是 Coordinator、Reviewer 或 Tester：
+Owner 代表用户判断项目方向，使用独立的临时会话。
 
 - 普通真人消息直接进入 Root，不经过 Owner 前置分类。
-- 原生问题和审批卡先展示。命中项目自动审批授权的 Codex 命令和文件修改按次放行，额外权限只授予本轮。
+- 原生问题和审批卡先展示。已获一次性授权的操作由 MAC 本地核对并按次放行，无需调用模型。Codex 的额外权限最多授予本轮。
   其他请求由已启用的 Owner 根据用户原话和已有授权尝试代答，依据不足时原卡才等用户处理。
 - 结果展示后独立审阅公开汇报，判断是否补足当前工作、提出明确建议或让用户选择下一步。
 - 只读取带来源的项目原则、公开管理历史和汇报，不读源码、不编码、不调度工具任务。
@@ -452,15 +473,15 @@ MAC 派工默认使用独立会话。派工助手在 `list_agents` 里查看每�
 复杂任务可在 `delegate_tasks` 的单项任务中填写 `model`，不额外调用模型判断难度。
 新任务省略时采用默认模型，同助手重试省略时保留上次选择。默认模型受限时不自动升级。
 
-| 派工助手 | 日常默认 | 高难度任务选项 |
+| 派工助手 | 日常默认 | 其他选择 |
 | --- | --- | --- |
 | Codex | `gpt-6-luna` | 复杂编码用 `gpt-6.2-sol`，极难推理用 `gpt-6.3-astra` |
-| Claude Code、DSH | 火山 Flash 1214 | 沿用已配置的 Flash |
-| Pi | `deepseek-v4-flash` | 沿用 Flash |
+| Claude Code | 启用免费优先且配置有效时用 OpenRouter GLM 5.3 Free | 读图可选 Nemotron Free，依当前渠道和任务能力选择 |
+| DSH | 方舟 Coding 接口使用 Flash 1214 | 以当前接口声明的可选型号为准 |
 
 Kimi 暂停接收 MAC 子任务。恢复额度后仍保持停用，主助手和 Owner 的选择不受影响。
 在 `agent_config.json` 使用 `model` 设置默认值，`alternate_models` 列出其他可选型号，兼容单项 `alternate_model`。
-主助手和 Owner 使用独立配置。OpenRouter 免费入口须主动选择，派工不会自动跨云发送项目内容。
+主助手和 Owner 使用独立配置。主助手使用 OpenRouter 需要手动选择。Claude Code 派工按 `prefer_openrouter_free` 和可用凭据选择，免费请求失败不会自动转付费。Pi 提供独立 CLI，当前未开放 MAC 接单权限。
 
 Claude Code 和 DSH 的 Flash 派工按各自的接口地址匹配 `worker_models_by_endpoint`。
 火山方舟 Coding 接口只提供一个派工候选 `deepseek-v4-1-flash-1214-261214`。
@@ -594,7 +615,9 @@ src/mac_system/
 │   ├── handlers.py            消息、slash command 与交互处理
 │   └── bridge.py / card.py     飞书 API 与卡片构建
 ├── core/
-│   ├── root_agent.py          Project Lead 执行、后端注册和公开事件
+│   ├── root_agent.py          Project Lead 会话生命周期和公开事件
+│   ├── delegation.py          派工记录、重启续接和结果复用
+│   ├── delegation_tools.py    派工工具、权限核对和结果收取
 │   ├── root_sessions.py       原生会话标识与动态工具幂等
 │   ├── root_progress.py       进度模型与展示
 │   ├── project_service.py     项目、目录、交互与管理历史
@@ -603,7 +626,9 @@ src/mac_system/
 │   └── deployment_acceptance.py  按上线操作记录验收交接
 ├── agents/
 │   ├── orchestrator.py        API 与飞书处理器使用的执行接口
-│   ├── root_runtime.py        统一 runtime 接口与 Codex app-server 适配
+│   ├── adapters.py            按助手登记项目会话和独立任务能力
+│   ├── root_runtime.py        统一项目会话接口
+│   ├── codex_runtime.py       Codex app-server 适配
 │   ├── kimi_runtime.py        Kimi Wire 适配
 │   ├── claude_runtime.py      Claude Code SDK 适配
 │   ├── dsh_runtime.py         DeepSeek Harness ACP 适配
@@ -662,6 +687,7 @@ FakeRuntime、注入接口、脚本终态或健康接口不能替代 T5–T9。
 
 | 要了解什么 | 详细文档 |
 | --- | --- |
+| MAC、Orca 和 Multica 的工作方式 | [项目定位与选型](#mac-与-orca-和-multica) · [源码对照](docs/orca-multica-dispatch-comparison-20261217.md) |
 | 系统分层、后端注册、会话生命周期、卡片与恢复 | [架构详解](docs/architecture.md) |
 | Lead 如何委派，Git 和交付验收接收什么，Owner 何时介入 | [Agent 调用关系图](docs/agent-collaboration.md) |
 | 新接一个 Coding Agent 要实现哪些接口，如何注册、续接和验收 | [Coding Agent 接入手册](docs/coding-agent-integration.md) |
