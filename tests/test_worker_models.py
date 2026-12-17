@@ -198,6 +198,63 @@ async def test_retry_and_restored_result_keep_model(root_context, router, monkey
 
 
 @pytest.mark.asyncio
+async def test_worker_restart_during_reopen_then_user_stop(root_context, monkeypatch):
+    from mac_system.core import root_agent as root
+
+    session, engine = root_context
+    project = engine.service.require_project("proj-root")
+    opened = asyncio.Event()
+    native = "123e4567-e89b-12d3-a456-426614174000"
+    directories, completed = [], []
+
+    async def run(provider, task_prompt, worker_session, **kwargs):
+        if task_prompt == "Perform done":
+            completed.append(task_prompt)
+            return "saved answer"
+        assert worker_session.resume_id == (native if directories else None)
+        directories.append(worker_session.private_directory())
+        if len(directories) != 2:  # Second shutdown hits before the CLI confirms its session.
+            worker_session.started(native)
+        opened.set()
+        await asyncio.Event().wait()
+
+    _dispatch_fixture(root_context, "codex", run)
+    engine.runtime.providers["new_worker"].supports_worker_resume = True
+    history = engine.store.begin_turn(project.id, user_request="read").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    _, dispatch = engine._delegation_tools(project)
+    tasks = set()
+    ctx = ToolContext("thread", "turn", "start", dispatch.name, tasks)
+    await dispatch.handler({"action": "start", "tasks": [_job("done", "new_worker"), _job("live", "new_worker")]}, ctx)
+    for turn in ("turn2", "turn3", "turn4"):
+        result = await dispatch.handler({"action": "result", "task_name": "done", "wait_seconds": 5}, ctx)
+        assert result["results"][0]["message"] == "saved answer"
+        await asyncio.wait_for(opened.wait(), 5)
+        opened.clear()
+        if turn == "turn4":
+            await dispatch.handler({"action": "cancel", "task_name": "live"}, ctx)
+            stopped = await dispatch.handler({"action": "result", "task_name": "live", "wait_seconds": 5}, ctx)
+            assert stopped["status"] == "cancelled"
+        handle = root._RootHandle(None, asyncio.get_running_loop(), "codex", shutdown_round_id=history)
+        monkeypatch.setitem(root._ROOT_THREADS, project.id, handle)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        monkeypatch.delitem(root._ROOT_THREADS, project.id)
+        session.expire_all()
+        engine.store.set_turn(project.id, turn_id=turn, status="running")
+        recovery = DispatchRecovery("thread", history)
+        _, dispatch = engine._delegation_tools(project, recovery=recovery)
+        recovery.start("thread", turn)
+        tasks = recovery.tasks
+        ctx = ToolContext("thread", turn, "collect", dispatch.name)
+    assert (await dispatch.handler({"action": "result", "task_name": "live"}, ctx))["status"] == "cancelled"
+    assert directories == [directories[0]] * 3 and not directories[0].exists()
+    assert completed == ["Perform done"]
+    assert not tasks
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("root_context", ["pooled"], indirect=True)
 async def test_quota_is_visible_before_slow_card_returns(root_context, router, monkeypatch):
     from mac_system.agents.orchestrator import AgentOrchestrator
@@ -381,7 +438,7 @@ async def test_codex_worker_resumes_exact_thread_and_unsubmitted_draft(root_cont
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from mac_system.core import root_agent as root
-    from mac_system.core.root_sessions import recover_interrupted_external_agents
+    from mac_system.core.root_sessions import recover_interrupted_external_agents, recover_interrupted_native_turns
     from mac_system.agents import runtime
 
     session, engine = root_context
@@ -419,9 +476,14 @@ async def test_codex_worker_resumes_exact_thread_and_unsubmitted_draft(root_cont
             path.write_text("part one\n")
         else:
             assert cmd[-3:-1] == ("resume", native) and "finish only what remains" in cmd[-1]
-            assert calls[0][0] == cwd and calls[0][1] != env["MAC_MCP_TOKEN"]
-            assert path.read_text() == "part one\n"
-            path.write_text("part one\npart two\n")
+            assert calls[0][0] == cwd and all(token != env["MAC_MCP_TOKEN"] for _, token in calls)
+            if len(calls) == 1:
+                assert path.read_text() == "part one\n"
+                path.write_text("part one\npart two\n")
+            else:
+                assert path.read_text() == "part one\npart two\n"
+                path.write_text("part one\npart two\npart three\n")
+        if len(calls) == 2:
             proc.stdout.feed_data(b'{"type":"item.completed","item":{"type":"agent_message","text":"done"}}\n'
                                   b'{"type":"turn.completed"}\n')
             proc.stdout.feed_eof()
@@ -431,36 +493,46 @@ async def test_codex_worker_resumes_exact_thread_and_unsubmitted_draft(root_cont
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     await dispatch.handler({"action": "start", "tasks": [_job("draft", "codex", "draft.txt")]},
                            ToolContext("thread", "turn", "start", dispatch.name, tasks))
-    await asyncio.wait_for(saved.wait(), 5)
-    session.expire_all()
-    job = engine.store.get_agent(project.id, "draft")
-    assert job.status == "running" and job.native_session_id == native
-    running = job.result
-    handle = root._RootHandle(None, asyncio.get_running_loop(), "codex", shutdown_round_id=history)
-    monkeypatch.setitem(root._ROOT_THREADS, project.id, handle)
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    monkeypatch.delitem(root._ROOT_THREADS, project.id)
-    session.expire_all()
-    if not graceful:
-        # Only the pre-cancellation database image and private directory survive a hard exit.
-        job.status, job.result = "running", running
-        session.commit()
-        assert recover_interrupted_external_agents(session) == [job.id]
-    assert Path(calls[0][0]).exists()
-    engine.store.set_turn(project.id, turn_id="turn2", status="running")
-    recovery = DispatchRecovery("thread", history)
-    _, restored = engine._delegation_tools(project, recovery=recovery)
-    recovery.start("thread", "turn2")
+    for turn in ("turn2", "turn3"):
+        await asyncio.wait_for(saved.wait(), 5)
+        saved.clear()
+        session.expire_all()
+        job = engine.store.get_agent(project.id, "draft")
+        assert job.status == "running" and job.native_session_id == native
+        running = job.result
+        handle = root._RootHandle(None, asyncio.get_running_loop(), "codex", shutdown_round_id=history)
+        monkeypatch.setitem(root._ROOT_THREADS, project.id, handle)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        monkeypatch.delitem(root._ROOT_THREADS, project.id)
+        session.expire_all()
+        if graceful:
+            engine.store.finish_active_history_round(project.id, status="interrupted")
+            engine.store.set_turn(project.id, turn_id=None, status="idle")
+            assert engine.store.mark_shutdown_interrupted_for_recovery(project.id, history)
+        else:
+            # Only the pre-cancellation database image and private directory survive a hard exit.
+            job.status, job.result = "running", running
+            session.commit()
+            assert recover_interrupted_external_agents(session) == [job.id]
+        assert Path(calls[0][0]).exists()
+        recover_interrupted_native_turns(session)
+        history = engine.store.begin_turn(project.id, user_request="write",
+                                          request_origin="system_recovery").active_history_round_id
+        engine.store.set_turn(project.id, turn_id=turn, status="running")
+        recovery = DispatchRecovery("thread", history)
+        _, restored = engine._delegation_tools(project, recovery=recovery)
+        recovery.start("thread", turn)
+        tasks = recovery.tasks
     try:
         reply = await restored.handler({"action": "result", "task_name": "draft", "wait_seconds": 5},
-                                       ToolContext("thread", "turn2", "collect", restored.name))
+                                       ToolContext("thread", "turn3", "collect", restored.name))
         assert reply["success"], reply
-        assert "-original\n+part one\n+part two" in reply["results"][0]["patch"]
+        assert "-original\n+part one\n+part two\n+part three" in reply["results"][0]["patch"]
         assert (workspace / "draft.txt").read_text() == "original\n"
-        assert len(calls) == 2 and not Path(calls[0][0]).exists()
+        assert len(calls) == 3 and not Path(calls[0][0]).exists()
         session.expire_all()
-        assert job.native_session_id == native and job.result["resume"]["attempt"] == 1
+        assert job.native_session_id == native and job.result["resume"]["attempt"] == 2
     finally:
         await recovery.close()

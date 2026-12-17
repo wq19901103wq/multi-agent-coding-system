@@ -131,13 +131,17 @@ def restart_dispatch_budget(saved: dict, requested: int, limit: int, parent_dead
         raise ValueError("原任务已超时或超过当前时限")
     # A hard exit has no stop timestamp. Charge the gap conservatively, as for old records.
     started = saved.get("started", saved["expires"] - requested)
-    spent = max(0, saved.get("interrupted_at", now) - started)
+    spent = saved.get("spent_seconds", 0) + max(0, saved.get("interrupted_at", now) - started)
     seconds = min(requested, limit - spent)
     if parent_deadline is not None:
         seconds = min(seconds, parent_deadline - monotonic())
     if seconds <= 0:
         raise ValueError("父任务或子任务已无续跑时间")
-    return {**saved, "attempt": 1, "remaining_seconds": ceil(remaining), "expires": now + seconds}
+    renewed = {**saved, "attempt": saved.get("attempt", 0) + 1, "started": now, "spent_seconds": spent,
+               "remaining_seconds": ceil(remaining), "expires": now + seconds}
+    # A later crash must not reuse the stop time of an earlier shutdown.
+    renewed.pop("interrupted_at", None)
+    return renewed
 
 
 @dataclass
@@ -351,7 +355,9 @@ def restored_call(row: AgentSession) -> dict:
 def restartable(row: AgentSession) -> bool:
     data = row.result
     resume = data.get("resume") or {}
-    return (row.status == "failed" and bool(data.get("interrupted")) and resume.get("attempt") == 0
+    attempt = resume.get("attempt")
+    return (row.status == "failed" and bool(data.get("interrupted"))
+            and type(attempt) is int and attempt >= 0
             and isinstance(resume.get("expires"), (int, float))
             and not data.get("cancelled") and not data.get("execution_success")
             and "success" not in data and "timeout_limit_seconds" not in data)

@@ -8956,14 +8956,15 @@ async def test_mcp_explicit_access_and_scoped_file_edit(root_context):
     assert calls == [("claude_code", "Perform read"), ("claude_code", "Perform edit")]
 
 
-def test_mcp_restart_requires_unfinished_first_attempt():
-    row = AgentSession(status="failed", result={"interrupted": True, "resume": {"attempt": 0, "expires": 1200}})
+@pytest.mark.parametrize("attempt", [0, 1, 17])
+def test_mcp_restart_requires_unfinished_interruption(attempt):
+    row = AgentSession(status="failed", result={"interrupted": True, "resume": {"attempt": attempt, "expires": 1200}})
     original = row.result
     assert delegation.restartable(row)
     for changes in (
         {"cancelled": True}, {"success": False}, {"success": True}, {"execution_success": True},
         {"timeout_limit_seconds": 10}, {"interrupted": False}, {"resume": None},
-        {"resume": {"attempt": 0}}, {"resume": {"expires": 1200}}, {"resume": {"attempt": 1, "expires": 1200}},
+        {"resume": {"attempt": 0}}, {"resume": {"expires": 1200}}, {"resume": {"attempt": -1, "expires": 1200}},
     ):
         row.result = {**original, **changes}
         assert not delegation.restartable(row), changes
@@ -8977,7 +8978,8 @@ def test_mcp_restart_dispatch_budget(monkeypatch):
     budget = delegation.restart_dispatch_budget
     prior = {"attempt": 0, "started": 200, "interrupted_at": 1000, "expires": 1200}
     # The service cap charges 800s of work, excluding 100s of known downtime.
-    assert budget(prior, 1000, 1200, None)["expires"] == 1500
+    first = budget(prior, 1000, 1200, None)
+    assert first["expires"] == 1500 and first["attempt"] == 1
     assert budget(prior, 1000, 1200, 137)["expires"] == 1137
     # Old records and crashes have no reliable stop time.
     assert budget({"expires": 1200}, 1000, 1200, None)["expires"] == 1400
@@ -8989,6 +8991,16 @@ def test_mcp_restart_dispatch_budget(monkeypatch):
     with pytest.raises(ValueError, match="父任务"):
         budget(prior, 1000, 1200, 100)
     assert prior["attempt"] == 0 and prior["expires"] == 1200
+    # A second planned restart charges only the additional 100s of work.
+    monkeypatch.setattr(delegation, "time", lambda: 1300)
+    second = budget({**first, "interrupted_at": 1200}, 1000, 1200, None)
+    assert second["attempt"] == 2 and second["expires"] == 1600
+    assert "interrupted_at" not in second
+    # A crash after that must not reset the total or reuse the previous stop time.
+    monkeypatch.setattr(delegation, "time", lambda: 1400)
+    assert budget(second, 1000, 1200, None)["expires"] == 1600
+    with pytest.raises(ValueError, match="已无续跑时间"):
+        budget(second, 1000, 1000, None)
 
 
 @pytest.mark.asyncio

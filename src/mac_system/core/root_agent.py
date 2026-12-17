@@ -4164,12 +4164,13 @@ class RootAgentEngine:
                                 isolated_workspace(workspace, list(paths), parent=snapshot, checkpoint=checkpoint)
                             )
                             workspace = snapshot.path
-                            if resume and not resume["attempt"]:
+                            if resume and not checkpoint:
                                 # Bind the host's original base before granting the worker access.
                                 resume = {**resume, "snapshot": snapshot.checkpoint()}
                                 tool_store.update_agent(agent, status="running", latest_message=initial_activity,
                                                         result={**agent.result, "resume": resume})
 
+                            if resume:
                                 def retain_interrupted_copy(exc_type, exc, traceback):
                                     if isinstance(exc, asyncio.CancelledError):
                                         snapshot.keep_for_restart = self._worker_restarting(project.id, resume["round"])
@@ -4191,8 +4192,8 @@ class RootAgentEngine:
                             options["worker_session"] = native
 
                             def close_worker_session(exc_type, exc, traceback):
-                                if (not isinstance(exc, asyncio.CancelledError) or resume["attempt"]
-                                        or not native.confirmed or not self._worker_restarting(project.id, resume["round"])):
+                                if (not isinstance(exc, asyncio.CancelledError) or not native.resume_id
+                                        or not self._worker_restarting(project.id, resume["round"])):
                                     native.close()
 
                             stack.push(close_worker_session)

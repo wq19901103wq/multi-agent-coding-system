@@ -88,7 +88,7 @@ ADAPTERS["example_cli"] = CodingAgent(
 | [DSH](../src/mac_system/agents/dsh_worker.py) | 沿用原工作目录和 `session-<UUID>` 的持久会话及检查点 |
 | [Pi](../src/mac_system/agents/pi_worker.py) | 用 `--session-dir` 和 `--session` 指定原会话文件 |
 
-[宿主](../src/mac_system/core/root_agent.py) 核对当前项目会话是否允许派工。[任务记录与恢复](../src/mac_system/core/delegation.py) 按原轮次、线程、工作目录和父任务找回直接派出的任务，沿用原批次计数。已结束的任务只恢复可收取的结果。只有首次被重启中断、尚有时间且未取消的任务才能领取一次续跑机会。缺少恢复依据、已超时或已有执行结果时不自动重跑。显式 `retry_of` 会创建新任务。
+[宿主](../src/mac_system/core/root_agent.py) 核对当前项目会话是否允许派工。[任务记录与恢复](../src/mac_system/core/delegation.py) 按原轮次、线程、工作目录和父任务找回直接派出的任务，沿用原批次计数。每次服务重启都可续接被中断、尚有时间且未取消的任务，恢复次数只作记录。同一次中断只允许一个执行者领取。再次中断时保留原会话目录、隔离副本和最初的基线，累计计算执行用时。已结束的任务只恢复可收取的结果。缺少恢复依据、已取消或已超时的任务不自动重跑。显式 `retry_of` 会创建新任务。
 
 新派工、重试和续跑通过 [DelegationTools](../src/mac_system/core/delegation_tools.py) 共用执行者、文件范围、模型可用性和所需工具检查。续跑还要核对原渠道与原生会话能力。[隔离工作区](../src/mac_system/agents/delegation_workspace.py) 保存并核对原副本和基线，恢复后仍要审阅补丁并验证。只保存了派工记录、没有原生 ID 的任务可能按原指令重新执行，不能保证接上进程内临时状态。
 
@@ -139,7 +139,7 @@ ADAPTERS["example_cli"] = CodingAgent(
 | --- | --- | --- |
 | 一次登记 | 仅有 `session` 时可切换项目助手，仅有 `task` 时不出现项目命令。两者都有时，停用任务运行时仍能打开项目会话。核对 ID、别名和状态卡一致。 | [注册与入口](../tests/test_coding_agent_adapters.py) |
 | 隔离执行 | 按实际权限进入 `list_agents`，权限为空时不出现。验证已开放的读写范围、下级派工、冲突、取消、超时和用量。明确不可用的实例在卡片送达前退出候选。 | [派工](../tests/test_root_agent.py)、[隔离](../tests/test_delegation_workspace.py)、[模型与额度](../tests/test_worker_models.py) |
-| 原生续接 | 任务完成前中断，恢复时核对同一 ID、新 MCP 凭据和未交回的草稿。换错 ID、丢失会话、基线变更时不能静默新开或覆盖。已交回结果按原任务名领取。 | [通用运行时](../tests/test_runtime.py)、[Claude Code](../tests/test_claude_worker_resume.py)、[DSH](../tests/test_dsh_worker.py) |
+| 原生续接 | 任务完成前连续中断两次，每次恢复时核对同一 ID、新 MCP 凭据和未交回的草稿。换错 ID、丢失会话、基线变更时不能静默新开或覆盖。已交回结果按原任务名领取，用户停止后不再续接。 | [连续重启](../tests/test_worker_models.py)、[通用运行时](../tests/test_runtime.py)、[Claude Code](../tests/test_claude_worker_resume.py)、[DSH](../tests/test_dsh_worker.py) |
 | 项目会话 | 验证多轮、追加消息或排到下一轮、提问、审批、取消、重启恢复和项目隔离。支持 MAC 派工时再验证完工提醒与协作模式切回。 | [主会话](../tests/test_root_runtime.py)、[接管](../tests/test_lead_failover.py) |
 | Owner | 验证会话隔离、决策格式、错误回传和失败不放行。 | [Owner](../tests/test_project_owner.py)、[故障处理](../tests/test_owner_failover.py) |
 
