@@ -114,7 +114,7 @@ Project；不得继续显示或使用旧 Project 的目录、Thread、问题或�
 | 执行助手 | `/agent` | — | 查看或切换项目主助手，旧助手对话不迁移 |
 | 模型 | `/model` | — | 查看或设置所选助手的模型，实际切换模型时开始新对话 |
 | Project Owner | `/owner` | `/ow` | 查看状态；加 `on` / `off` 可按当前项目启用或关闭 |
-| 项目派工 | `/multi` | — | 支持派工的主助手共用。加数字设置上限，`limit default` 恢复默认并发，`native` 回退，`proactive` 恢复按需派工，`default` 恢复两项默认值。保留原会话 |
+| 项目派工 | `/multi` | — | 查看助手、模型、派工方式和并发说明。`native` 回退，`proactive` 恢复按需派工，`default` 恢复默认模式。保留原会话。MAC 不设本地并发名额 |
 | 应急回退 | `/multi emergency` | — | 单独发送，不引用消息。立即停用当前项目的 MAC 派工，取消当前执行和排队任务，保留文件和原会话。清理未确认时保持隔离，用 `/reset` 重试 |
 | 新对话 | `/new` | `/n`、`/newthread` | 在当前 Project 中开始新 Thread；目录不变 |
 | 关闭 | `/close` | `/unbind`、`/u` | 取消当前选择；不删除 Project、目录或 Thread |

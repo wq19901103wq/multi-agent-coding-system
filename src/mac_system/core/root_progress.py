@@ -345,7 +345,8 @@ def _collaboration_summary(state: _ProgressState, *, final: bool = False) -> str
             status = "已返回"
         elif execution.status == "running" and ended:
             status = "尚无完成回报"
-        row = f"- {execution.display} · {status}"
+        model_label = f"{execution.display} · {execution.model}" if execution.model else execution.display
+        row = f"- {model_label} · {status}"
         if execution.retry_of:
             row += f" · 原任务 {execution.retry_of}"
         activity = execution.public_update or (None if final else execution.activity)
@@ -674,10 +675,11 @@ def _progress_card_view(
                 "interrupted": "⏹",
                 "running": "▶️",
             }.get(step.status, "•")
-            execution = []
-            if step.executor != f"{state.root_provider_name} Root":
-                execution.append(step.executor)
-            suffix = f" · {' · '.join(execution)}" if execution else ""
+            executor = step.executor.removesuffix(" Root")
+            execution_label = f"{executor} · {step.model}" if step.model else executor
+            suffix = f" · {execution_label}" if (
+                executor != state.root_provider_name or step.model
+            ) else ""
             return f"{icon} {step.title}{suffix}"
 
         visible_big_steps = state.big_steps[-_VISIBLE_BIG_STEPS:]
@@ -723,7 +725,11 @@ def _progress_card_view(
     executor = state.executor.removesuffix(" Root")
     execution_label = "当前执行" if state.status == "running" else "执行"
     duration_label = "已用" if state.status == "running" else "用时"
-    footer = [f"{execution_label}：{executor} · {duration_label} {elapsed}"]
+    current_model = state.model
+    if state.executor == f"{state.root_provider_name} Root" and not current_model:
+        current_model = state.root_model
+    executor_label = f"{executor} · {current_model}" if current_model else executor
+    footer = [f"{execution_label}：{executor_label} · {duration_label} {elapsed}"]
     if state.status != "running":
         footer.append(activity_line)
     details = [("Agent 与用量详情", _agent_detail_lines(state), False)]

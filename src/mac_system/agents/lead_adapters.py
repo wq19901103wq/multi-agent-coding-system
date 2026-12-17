@@ -116,7 +116,7 @@ async def lead_models(settings, provider, cwd):
         if provider == "claude_code" and openrouter.read_key(settings):
             models.extend({
                 "model": f"openrouter-{alias}", "displayName": f"OpenRouter · {name}",
-                "description": "免费入口，可能限流。仅手动选择，不自动切到付费渠道。",
+                "description": "免费入口，可能限流。主助手手动选择，不自动切到付费渠道。",
             } for alias, name in openrouter.MODELS.items())
         return models
     if provider == CodexAppServerThread.provider_id:
@@ -166,7 +166,13 @@ def worker_display(provider):
 
 def worker_model(provider, profile, settings):
     configured = settings.claude_model if provider == ClaudeCodeThread.provider_id else None
-    return configured or str(profile.get("model") or "").strip() or None
+    return str(profile.get("model") or "").strip() or configured or None
+
+
+def worker_channel(settings, provider, model):
+    if openrouter.is_free_worker(provider, model):
+        return "openrouter"
+    return backend_channel(settings, provider, {})
 
 
 def backend_channel(settings, provider, context):

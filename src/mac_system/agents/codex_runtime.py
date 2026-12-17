@@ -92,6 +92,12 @@ def _codex_mcp_only() -> dict[str, Any]:
     # Codex 0.177.3 spec_plan.rs gates the native tool set independently
     # of v2's mode hint and thread identity. Apply this to exec workers too.
     return {"enabled": True, "disable_native_tools": True,
+            # The native v2 thread limit belongs to spawn_agent, which is disabled.
+            "root_agent_usage_hint_text": (
+                "Earlier Codex slot counts apply only to native spawn_agent, disabled here. "
+                "MAC delegation has no local concurrency slots. max_tasks_per_call limits "
+                "one submission only. Independent batches can overlap."
+            ),
             "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE}
 
 

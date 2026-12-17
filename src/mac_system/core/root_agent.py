@@ -47,11 +47,12 @@ from mac_system.agents.approval_adapter import (
     ApprovalRequest, UserInputRequest, _request_user_input_response,
 )
 from mac_system.agents.delegation_workspace import INLINE_PATCH_BYTES
+from mac_system.agents.openrouter import is_free_worker
 from mac_system.agents.lead_adapters import (
     ASYNC_CARD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, QUOTA_FALLBACKS, VISION_TARGET,
     alternate_model, backend_channel, build_lead_registry, changed_model_context,
     classify_handoff, lead_backend_model, lead_models, native_error_info, quota_fallback, selected_model,
-    worker_display, worker_model,
+    worker_channel, worker_display, worker_model,
 )
 from mac_system.agents.ds_models import DS_PROVIDERS, is_quota_failure, is_vision_failure
 from mac_system.agents.process_lifecycle import snapshot_host_execution, host_execution_has_exited
@@ -830,9 +831,10 @@ def _compact_text(value: Any, *, limit: int = 4_000) -> str | None:
 
 
 _SELECTION_GUIDANCE = (
-    "Honor the user's explicit agent and model. Otherwise prefer the lowest-cost capable agent "
-    "and its default model. Reserve premium models for unusually difficult tasks. "
-    "If the default is unavailable, do not silently upgrade."
+    "Honor explicit agent, channel and model choices. Prefer the lowest-cost capable model: "
+    "Claude Code with free OpenRouter GLM for routine work or free Nemotron for images when listed. "
+    "Respect project data restrictions. Never silently upgrade or retry a free job on a paid route. "
+    "Reserve premium models for unusually difficult tasks."
 )
 
 _WORKER_MODEL_FIELD = {
@@ -886,6 +888,7 @@ def _provider_selection_guidance(
     return "\n".join(lines)
 
 
+MAX_TASKS_PER_CALL = 4
 _DEFAULT_BATCH_BUDGET = 8
 
 
@@ -1903,12 +1906,15 @@ class RootAgentEngine:
                         )
                 current = monotonic()
                 provider_name = self.lead_runtime_registry.display_name(begun.provider)
+                initial_model = lead_backend_model(self.settings, begun.provider, project.context)
                 progress_state = _ProgressState(
                     started_monotonic=current,
                     last_event_monotonic=current,
                     last_event_at=datetime.now().astimezone(),
                     label="正在准备项目上下文",
                     root_provider_name=provider_name,
+                    root_model=initial_model,
+                    model=initial_model,
                     executor=f"{provider_name} Root",
                 )
                 # Short native Codex turns may answer directly without a
@@ -1919,6 +1925,7 @@ class RootAgentEngine:
                     progress_state,
                     current_user_request,
                     executor=f"{provider_name} Root",
+                    model=initial_model,
                 )
                 self._progress[project_id] = progress_state
                 self._queue_progress_snapshot(
@@ -2697,6 +2704,8 @@ class RootAgentEngine:
                 progress_state.root_usage = {}
                 progress_state.root_provider_name = provider_name
                 progress_state.executor = f"{provider_name} Root"
+                progress_state.root_model = progress_state.model = lead_backend_model(
+                    self.settings, provider, project.context)
                 _start_progress_big_step(progress_state, "故障后接续任务", executor=progress_state.executor)
             try:
                 root = await self._root_thread(
@@ -2721,8 +2730,9 @@ class RootAgentEngine:
             if self.lead_runtime_registry.capabilities(provider).cumulative_usage:
                 timing.token_baseline = self._latest_token_totals(project.id, root.thread_id)
             active_model = getattr(root, "active_model", None)
-            progress_state.root_model = active_model
-            progress_state.model = active_model
+            progress_state.root_model = progress_state.model = active_model or progress_state.root_model
+            if progress_state.big_steps and progress_state.big_steps[-1].executor == f"{provider_name} Root":
+                progress_state.big_steps[-1].model = progress_state.root_model
             if not pinned_thread_id and not channel_retried and not starting_handoff:
                 # Proactive: a fresh quota mark from an earlier failure means
                 # this backend will fail again; switch before wasting a turn.
@@ -2755,6 +2765,10 @@ class RootAgentEngine:
                 if recovery:
                     timing.dispatch_recovery = None
                     await recovery.close()
+            # Some clients first report their model during the turn.
+            progress_state.root_model = getattr(root, "active_model", None) or progress_state.root_model
+            if progress_state.executor == f"{provider_name} Root":
+                progress_state.model = progress_state.root_model
             quota_detail = str(runtime_error) if runtime_error is not None else (
                 (_turn_failure_detail(result) or "") if result is not None and result.status == "failed" else "")
             quota_switch = False
@@ -3922,9 +3936,9 @@ class RootAgentEngine:
         with Session(self.bind) as session:
             for name in providers:
                 profile = profiles.get(name) or {}
-                channel = backend_channel(self.settings, name, {})
-                models = profile.get("models") or [worker_model(name, profile, self.settings)]
-                usable = [m for m in models if unusable_backend(session, name, channel, m) is None]
+                models = profile.get("models", [worker_model(name, profile, self.settings)])
+                usable = [m for m in models if unusable_backend(
+                    session, name, worker_channel(self.settings, name, m), m) is None]
                 if not usable:
                     continue
                 if profile.get("models") and usable != models:
@@ -3938,14 +3952,14 @@ class RootAgentEngine:
         model = self.runtime.resolve_worker_model(provider, requested)
         name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
         with Session(self.bind) as session:
-            if unusable_backend(session, provider, backend_channel(self.settings, provider, {}), name):
+            if unusable_backend(session, provider, worker_channel(self.settings, provider, name), name):
                 raise ValueError("Model unavailable after quota rejection. Refresh the agent list and choose an available model.")
         return model
 
     def _delegation_tools(self, project: Project, scope: _DispatchScope | None = None,
                           *, recovery: _DispatchRecovery | None = None) -> list[DynamicTool]:
         limit = max(10, self.settings.agent_timeout_seconds)
-        batch_size = 4
+        batch_size = MAX_TASKS_PER_CALL
         budget = _DEFAULT_BATCH_BUDGET
         text = {"type": "string", "minLength": 1, "pattern": r"\S"}
         fields = {
@@ -4390,6 +4404,9 @@ class RootAgentEngine:
                     if requested_model is None and prior.call["provider"] == task["assignee"]:
                         requested_model = prior.call.get("model")
                 model = self._resolve_worker_model(task["assignee"], requested_model)
+                if (previous and is_free_worker(prior.call["provider"], prior.call.get("model"))
+                        and not is_free_worker(task["assignee"], model)):
+                    raise ValueError("A free OpenRouter task cannot be retried on a paid route.")
                 requires = task.get("requires", inherited_tools)
                 if requires and not set(requires).issubset(self.runtime.delegation_tools_for(task["assignee"])):
                     raise ValueError("Assignee lacks required tools. Supply the inputs or report the limitation.")
@@ -5099,8 +5116,8 @@ class RootAgentEngine:
                 if persisted_agent.status != "running" or persisted_agent.result.get("spawn_tool_call_id") != tool_call_id:
                     raise RuntimeError("Worker attempt is no longer current")
                 # Commit the exact attempt and its backend observation together.
-                channel = backend_channel(self.settings, provider, {})
                 name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
+                channel = worker_channel(self.settings, provider, name)
                 if ((result.success and unusable_backend(result_session, provider, channel, name))
                         or (not result.success and is_quota_failure(failure_detail))):
                     record_backend_status(result_session, provider, channel,
@@ -6045,6 +6062,7 @@ class RootAgentEngine:
                 questions,
                 self.lead_runtime_registry.display_name(ASYNC_CARD_PROVIDER),
                 ASYNC_USER_INPUT_STAGE,
+                executor_label=self._card_executor(project),
                 project_name=self._project_display_name(project),
                 chat_id=project.feishu_chat_id,
                 chat_type=project.feishu_chat_type,
@@ -7628,7 +7646,7 @@ class RootAgentEngine:
             page=1 if newer else int(report_card.get("page") or 1),
             total=1 if newer else int(report_card.get("total") or 1),
             color=str(report_card.get("color") or "blue"),
-            footer=[visible_status, execution_status_text],
+            footer=[*report_card.get("footer", []), visible_status, execution_status_text],
             details=details,
             owner_review=owner_review,
         )
@@ -7723,6 +7741,7 @@ class RootAgentEngine:
             questions,
             self.lead_runtime_registry.display_name(self.store.ensure(project.id).provider),
             "native_approval",
+            executor_label=self._card_executor(project),
             state="ROOT_AGENT_WAITING_USER",
             project_name=self._project_display_name(project),
             chat_id=project.feishu_chat_id,
@@ -7755,6 +7774,14 @@ class RootAgentEngine:
 
     def _approval_provider(self, project_id: str) -> str:
         return self.lead_runtime_registry.display_name(self.store.ensure(project_id).provider)
+
+    def _card_executor(self, project: Project) -> str:
+        state = self._progress.get(project.id)
+        if state:
+            return f"{state.root_provider_name} · {state.root_model or '模型未报告'}"
+        provider = self.store.settings_view(project).provider
+        model = lead_backend_model(self.settings, provider, project.context)
+        return f"{self.lead_runtime_registry.display_name(provider)} · {model or '模型未报告'}"
 
     def _native_file_changes(
         self, project_id: str, scope: tuple[str, str, str],
@@ -7984,6 +8011,7 @@ class RootAgentEngine:
                 card = build_question_batch_card(
                     interaction_id, interaction_id, questions,
                     self._approval_provider(project.id), "native_approval",
+                    executor_label=self._card_executor(project),
                     state="ROOT_AGENT_WAITING_USER",
                     project_name=self._project_display_name(project),
                     chat_id=grant["chat_id"], chat_type="p2p",
@@ -8114,6 +8142,7 @@ class RootAgentEngine:
                     questions,
                     self._approval_provider(project.id),
                     "native_approval",
+                    executor_label=self._card_executor(project),
                     state="ROOT_AGENT_WAITING_USER",
                     project_name=self._project_display_name(project),
                     chat_id=project.feishu_chat_id,
@@ -8350,6 +8379,7 @@ class RootAgentEngine:
                 questions,
                 "root_agent",
                 "conversation",
+                executor_label=self._card_executor(project),
                 state="ROOT_AGENT_WAITING_USER",
                 project_name=self._project_display_name(project),
                 chat_id=project.feishu_chat_id,
@@ -8618,11 +8648,13 @@ class RootAgentEngine:
             return []
 
         chunks = split_markdown_sections(content) if color == "blue" else [content]
+        footer = ([f"执行：{state.root_provider_name} · {state.root_model or '模型未报告'}"]
+                  if state else [])
         notices = []
         for page, chunk in enumerate(chunks, start=1):
             key = f"{prefix}:{page}" if color == "blue" else prefix
             payload = {
-                "card": build_content_card(title, chunk, page=page, total=len(chunks), color=color),
+                "card": build_content_card(title, chunk, page=page, total=len(chunks), color=color, footer=footer),
                 "projection_key": key,
                 "subject_type": "root_turn",
                 "subject_id": result.turn_id,
@@ -8635,6 +8667,7 @@ class RootAgentEngine:
                     "title": title,
                     "content": content,
                     "last_page": chunk,
+                    "footer": footer,
                     "total": len(chunks),
                     "color": color,
                     "user_request": user_request,

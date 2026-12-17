@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from mac_system.agents import verification_shell
+from mac_system.agents import openrouter, verification_shell
 from mac_system.agents.ds_models import is_quota_failure
 from mac_system.agents.runtime import (
     AgentRuntimeResult, _ProcessRuntime, _ACTIVE_PROCESSES, _ACTIVE_PROCESS_LOCK,
@@ -185,6 +185,7 @@ class ClaudeCodeRuntime(_ProcessRuntime):
         anthropic_default_haiku_model: str | None = None,
         claude_code_effort_level: str | None = None,
         api_timeout_ms: int | None = None,
+        openrouter_key_file: Path | None = None,
     ):
         self.claude_bin = Path(claude_bin)
         self._processes: dict[str, asyncio.subprocess.Process] = {}
@@ -197,11 +198,12 @@ class ClaudeCodeRuntime(_ProcessRuntime):
         self.anthropic_default_haiku_model = anthropic_default_haiku_model
         self.claude_code_effort_level = claude_code_effort_level
         self.api_timeout_ms = api_timeout_ms
+        self.openrouter_key_file = openrouter_key_file
 
     def provider_for(self, agent_type: str) -> str:
         return "claude_code"
 
-    def _env(self) -> dict[str, str]:
+    def _env(self, runtime_env: dict[str, str] | None = None) -> dict[str, str]:
         env = os.environ.copy()
         if self.anthropic_api_key:
             env["ANTHROPIC_API_KEY"] = self.anthropic_api_key
@@ -242,6 +244,10 @@ class ClaudeCodeRuntime(_ProcessRuntime):
         env["MAC_TOOL_TOTAL_TIMEOUT_MS"] = MAC_TOOL_TOTAL_TIMEOUT_MS
         # Disable non-essential traffic to reduce overhead.
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        env.update(runtime_env or {})
+        if openrouter.is_free_worker("claude_code", self.model):
+            # Override inherited endpoint, credentials and auxiliary models together.
+            env.update(openrouter.model_env(self, self.model))
         return env
 
     def build_command(
@@ -398,8 +404,7 @@ class ClaudeCodeRuntime(_ProcessRuntime):
                 return []
             return scan_output_files(worktree)
 
-        process_env = self._env()
-        process_env.update(runtime_env or {})
+        process_env = self._env(runtime_env)
         if mcp_endpoint:
             cmd.remove("--dangerously-skip-permissions")
             process_env["MAC_MCP_TOKEN"] = mcp_endpoint["headers"][0]["value"].removeprefix("Bearer ")
@@ -684,6 +689,9 @@ class ClaudeCodeRuntime(_ProcessRuntime):
             logs = "\n".join(stdout_lines + ["--- stderr ---"] + stderr_lines)
 
             if result_event:
+                if openrouter.is_free_worker("claude_code", self.model):
+                    # The CLI's Anthropic price estimate is not an OpenRouter charge.
+                    result_event["total_cost_usd"] = 0
                 # Detect API-level errors (e.g. DeepSeek 402 Insufficient Balance,
                 # rate limits, network failures) before attempting JSON parse.
                 # Claude Code CLI surfaces these as ``is_error: true`` plus a

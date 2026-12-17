@@ -1,4 +1,4 @@
-"""Opt-in free OpenRouter routes for Claude Code's native Messages client."""
+"""Free OpenRouter routes for Claude Code's native Messages client."""
 
 from pathlib import Path
 
@@ -11,6 +11,10 @@ MODELS = {
     "nemotron": "nvidia/nemotron-3.5-super-vl:free",
     "free": "openrouter/free",
 }
+
+
+def is_free_worker(provider: str, model: str | None) -> bool:
+    return provider == "claude_code" and model in MODELS.values()
 
 
 def read_key(settings) -> str | None:
@@ -44,11 +48,17 @@ def free_models(key: str) -> list[str]:
 def runtime(settings, provider, alias):
     if provider != "claude_code" or alias not in MODELS:
         raise RuntimeError("请在 Claude Code 的 /model 中选择 OpenRouter 免费模型。")
+    model = MODELS[alias]
+    return model, model_env(settings, model)
+
+
+def model_env(settings, model: str) -> dict[str, str]:
+    if model not in MODELS.values():
+        raise RuntimeError("无效的 OpenRouter 免费模型。")
     key = read_key(settings)
     if not key:
         raise RuntimeError("OpenRouter 密钥文件不可用，请检查 OPENROUTER_KEY_FILE。")
-    model = MODELS[alias]
-    return model, {
+    return {
         "ANTHROPIC_BASE_URL": BASE,
         "ANTHROPIC_AUTH_TOKEN": key,
         "ANTHROPIC_API_KEY": "",

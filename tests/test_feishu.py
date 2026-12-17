@@ -949,7 +949,7 @@ async def test_agent_command_switches_future_project_lead_without_running_turn(c
     assert ctx.orchestrator.providers_set == [(project.id, "kimi_code")]
     assert ctx.orchestrator.scheduled == []
     rendered = str(ctx.bridge.cards[-1][2])
-    assert "Codex → Kimi" in rendered
+    assert "Codex · gpt-6.2-sol → Kimi Code · 助手默认模型" in rendered
     assert "下一条普通消息" in rendered
 
 
@@ -967,7 +967,7 @@ async def test_agent_command_switches_to_claude_or_dsh(ctx, command, provider, l
 
     assert ctx.orchestrator.providers_set == [(project.id, provider)]
     assert ctx.orchestrator.scheduled == []
-    assert f"Codex → {label}" in str(ctx.bridge.cards[-1][2])
+    assert f"Codex · gpt-6.2-sol → {label}" in str(ctx.bridge.cards[-1][2])
     assert "下一条普通消息" in str(ctx.bridge.cards[-1][2])
 
 
@@ -2543,13 +2543,16 @@ async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch
     ctx.service.upsert_pending_intent("ou-user", None, "awaiting_description", chat_id="oc-chat")
     assert "跟随全局默认" in await send("/multi")
     assert ctx.service.get_pending_intent("ou-user", "oc-chat") is None
-    assert "并发上限" not in await send("/multi status")
+    status = await send("/multi status")
+    assert "MAC 不设本地并发上限" in status and "每次最多提交 4 个任务" in status
+    assert "Codex · gpt-6.2-sol" in status
     for invalid in ("8", "limit default", "1.5", "8 extra"):
         assert "设置未更改" in await send("/multi " + invalid)
     assert "delegation_concurrency" not in selected.context
     assert "原生策略 `native`" in await send("/multi native")
     assert "设置未更改" in await send("/multi typo")
-    assert "原生策略 `native`" in await send("/multi status")
+    status = await send("/multi status")
+    assert "原生策略 `native`" in status and "并发由助手原生设置决定" in status
     assert selected.context["codex_multi_agent_mode"] == "native"
     assert "codex_multi_agent_mode" not in other.context
     store = RootSessionStore(ctx.service.session)

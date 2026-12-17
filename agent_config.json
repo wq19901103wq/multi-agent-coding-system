@@ -10,7 +10,8 @@
     "claude_code": {
       "enabled": true,
       "mode": "headless_cli",
-      "description": "External Claude Code CLI for an independent implementation or review when using a separate provider adds value."
+      "prefer_openrouter_free": true,
+      "description": "Claude Code CLI. Prefer the listed OpenRouter free GLM for routine work, Nemotron for images. openrouter/free selects a variable free model. Never switch a failed free task to paid."
     },
     "kimi_code": {
       "enabled": true,

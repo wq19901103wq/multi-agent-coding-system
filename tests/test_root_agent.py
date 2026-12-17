@@ -1386,6 +1386,11 @@ async def test_root_uses_native_codex_environment_and_multi_agent(
         "features.multi_agent_v2": {
             "enabled": True,
             "disable_native_tools": True,
+            "root_agent_usage_hint_text": (
+                "Earlier Codex slot counts apply only to native spawn_agent, disabled here. "
+                "MAC delegation has no local concurrency slots. max_tasks_per_call limits "
+                "one submission only. Independent batches can overlap."
+            ),
             "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE,
         },
         "features.default_mode_request_user_input": True,
@@ -2902,7 +2907,7 @@ async def test_native_collaboration_visible_in_feishu_progress_and_result(
     assert "并行执行：2 个 Agent · 2 运行中" in root_agent_module._progress_card_view(state).current
     await observe("turn/completed", "child-a", "a-1", turn={"id": "a-1", "status": "completed"})
     await engine._flush_progress_snapshots(project.id)
-    assert "Codex 子 Agent 1 · 已返回 · 已核对确认卡投递路径。" in str(bridge.updates[-1][1])
+    assert "Codex 子 Agent 1 · gpt-test · 已返回 · 已核对确认卡投递路径。" in str(bridge.updates[-1][1])
 
     await observe(
         "item/completed", "child-a", "a-1", item={
@@ -2946,8 +2951,9 @@ async def test_native_collaboration_visible_in_feishu_progress_and_result(
     result_card = str(bridge.cards[-1][2])
     assert "最终核对结果。" in result_card
     assert "本轮协作" in result_card
-    assert "Codex 子 Agent 1 · 已返回 · 已核对确认卡投递路径。" in result_card
-    assert "Codex 子 Agent 2 · 失败" in result_card
+    assert "Codex 子 Agent 1 · gpt-test · 已返回 · 已核对确认卡投递路径。" in result_card
+    assert "Codex 子 Agent 2 · gpt-test · 失败" in result_card
+    assert "执行：Codex · " in result_card
     all_cards = str((bridge.cards, bridge.updates))
     for internal in ("root-thread", "child-a", "child-b", "/internal/", "内部委派原文", "内部回传原文", "工具原始输出"):
         assert internal not in all_cards
@@ -7432,6 +7438,11 @@ def test_codex_delegation_mode_round_trip(root_context, tmp_path, expose_roles):
     expected = {
         "enabled": True,
         "disable_native_tools": True,
+        "root_agent_usage_hint_text": (
+            "Earlier Codex slot counts apply only to native spawn_agent, disabled here. "
+            "MAC delegation has no local concurrency slots. max_tasks_per_call limits "
+            "one submission only. Independent batches can overlap."
+        ),
         "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE,
     }
     assert active == expected
@@ -8845,6 +8856,7 @@ def test_codex_mcp_worker_uses_native_tool_host(tmp_path, verify, writer):
         feature = tomllib.loads(next(item for item in command if item.startswith("features.multi_agent_v2=")))
         mode = feature["features"]["multi_agent_v2"]
         assert mode["enabled"] is True and mode["disable_native_tools"] is True
+        assert "no local concurrency slots" in mode["root_agent_usage_hint_text"]
         assert mode["multi_agent_mode_hint_text"] == _DELEGATION_GUIDANCE
         config = tomllib.loads(next(item for item in command if item.startswith("mcp_servers.mac=")))
         expected = {"list_agents", "delegate_tasks"}

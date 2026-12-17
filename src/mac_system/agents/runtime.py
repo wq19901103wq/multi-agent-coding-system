@@ -439,6 +439,8 @@ class AgentRuntime(ABC):
         """Only accept a model advertised for this worker and its current route."""
         profile = self.provider_profiles().get(provider, {})
         if requested is None:
+            if "models" in profile and not profile.get("model"):
+                raise ValueError("Model unavailable. Choose an available model explicitly.")
             return profile.get("model") if profile.get("models") else None
         if not isinstance(requested, str) or requested not in profile.get("models", ()):
             raise ValueError("Model unavailable for this assignee. Choose an exact id from profile.models.")
@@ -996,10 +998,11 @@ class RuntimeRouter(AgentRuntime):
         logger.info("runtime route agent_type=%s provider=%s", agent_type, provider)
         try:
             worker = self.providers[provider]
-            if (requested := kwargs.pop("model", None)) is not None:
+            requested = kwargs.pop("model", None)
+            if requested is not None or agent_type == "external":
                 model = self.resolve_worker_model(provider, requested)
                 # Bind this invocation only. Keep the shared process registry for cancellation.
-                if model != getattr(worker, "model", None):
+                if model and model != getattr(worker, "model", None):
                     worker = copy(worker)
                     worker.model = model
             result = await worker.execute(agent_type, *args, **kwargs)
@@ -1033,6 +1036,7 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
     # Concrete workers import shared helpers from this module, so resolve them
     # at call time instead of module import time.
     from mac_system.agents.claude_worker import ClaudeCodeRuntime
+    from mac_system.agents import openrouter
     from mac_system.agents.codex_worker import CodexRuntime
     from mac_system.agents.ds_models import ds_worker_models
     from mac_system.agents.kimi_worker import KimiCodeRuntime
@@ -1049,6 +1053,7 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
         anthropic_default_haiku_model=settings.anthropic_default_haiku_model,
         claude_code_effort_level=settings.claude_code_effort_level,
         api_timeout_ms=settings.api_timeout_ms,
+        openrouter_key_file=getattr(settings, "openrouter_key_file", None),
     )
     providers: dict[str, AgentRuntime] = {"claude_code": claude}
     runtime_cfg = agent_config.get("runtimes", {})
@@ -1114,6 +1119,12 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
             if isinstance(choice, str) and choice.strip() and choice.strip() not in models:
                 models.append(choice.strip())
         provider_profiles[name].update(model=worker.model, models=models)
+    if runtime_cfg.get("claude_code", {}).get("prefer_openrouter_free") and claude.openrouter_key_file:
+        profile = provider_profiles["claude_code"]
+        free = list(openrouter.MODELS.values()) if openrouter.read_key(claude) else []
+        # A configured but unreadable free key must not make paid execution implicit.
+        profile.update(model=openrouter.MODELS["glm-5.3"] if free else None,
+                       models=free + [m for m in profile.get("models", []) if m not in free])
     return RuntimeRouter(
         providers,
         assignments,

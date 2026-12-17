@@ -26,7 +26,7 @@ def router(tmp_path):
     binary = tmp_path / "cli"
     binary.touch()
     settings = Settings(
-        _env_file=None, CODEX_BIN=binary, CLAUDE_BIN=binary, KIMI_BIN=binary, PI_BIN=binary,
+        _env_file=None, OPENROUTER_KEY_FILE=None, CODEX_BIN=binary, CLAUDE_BIN=binary, KIMI_BIN=binary, PI_BIN=binary,
         DSH_BIN=binary, DSH_HOME=tmp_path, DEEPSEEK_BASE_URL=ARK,
         DEEPSEEK_API_KEY="fixture", ANTHROPIC_BASE_URL=ARK + "/",
         CLAUDE_MODEL=FLASH, AGENT_CONFIG_PATH=tmp_path / "agent_config.json",
@@ -209,3 +209,94 @@ async def test_quota_settles_attempt_and_hides_only_rejected_model(root_context,
     assert engine._resolve_worker_model("codex", ASTRA) == ASTRA
     assert (await send("get2", action="result", task_name="attempt"))["status"] == "failed"
     assert len(session.exec(select(AgentSession)).all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_claude_free_worker_isolated_from_paid_quota_and_credentials(root_context, tmp_path, monkeypatch):
+    from mac_system.agents import openrouter
+    from mac_system.agents.billing import billing_cloud
+    from mac_system.core.provider_status import record_backend_status, unusable_backend
+
+    session, engine = root_context
+    _, roster, send = _dispatch_fixture(root_context, "codex", None)
+    key = tmp_path / "router.key"
+    key.write_text("sk-or-test-only")
+    config = load_agent_config(Path(__file__).resolve().parents[1] / "agent_config.json")
+    settings = Settings(_env_file=None, OPENROUTER_KEY_FILE=key, CLAUDE_BIN=key,
+                        ANTHROPIC_BASE_URL=ARK, ANTHROPIC_AUTH_TOKEN="ark-only", CLAUDE_MODEL=FLASH)
+    engine.settings.anthropic_base_url = ARK
+    engine.runtime = router = build_agent_runtime(settings, config)
+    provider = "claude_code"
+    glm, vision, free = openrouter.MODELS.values()
+    profile = router.provider_profiles()[provider]
+    assert profile["model"] == glm and profile["models"] == [glm, vision, free, ARK_FLASH]
+    assert billing_cloud(settings, provider, profile=profile) == "openrouter"
+    assert "sk-or-" not in str(profile)
+    ctx = ToolContext("thread", "turn", "lookup", "list_agents")
+
+    def available():
+        return next(item["profile"] for item in roster({}, ctx)["agents"] if item["id"] == provider)
+
+    record_backend_status(session, provider, "volcengine", "quota_exhausted", model=ARK_FLASH)
+    assert available()["models"] == [glm, vision, free]
+    worker = router.providers[provider]
+    calls = []
+
+    async def run(self, agent_type, **kwargs):
+        calls.append(self.model)
+        env = self._env({"ANTHROPIC_API_KEY": "wrong", "ANTHROPIC_BASE_URL": ARK})
+        assert env["ANTHROPIC_BASE_URL"] == openrouter.BASE
+        assert env["ANTHROPIC_API_KEY"] == "" and env["ANTHROPIC_AUTH_TOKEN"] == "sk-or-test-only"
+        assert env["ANTHROPIC_MODEL"] == env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == self.model
+        assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == self.model
+        assert self.model in self._build_command(tmp_path / "input", ["Read"], [])
+        if self.model == glm:
+            return AgentRuntimeResult(False, None, [], "", None, failure={"message": "quota exceeded"})
+        return AgentRuntimeResult(True, None, [], "", None, raw_result=self.model)
+
+    monkeypatch.setattr(type(worker), "execute", run)
+    await send("s", _job("free-text", provider), action="start")
+    result = await send("get", action="result", task_name="free-text", wait_seconds=5)
+    assert result["status"] == "failed" and calls == [glm]
+    assert available()["model"] is None and available()["models"] == [vision, free]
+    assert unusable_backend(session, provider, "openrouter", glm)
+    assert not unusable_backend(session, provider, "volcengine", glm)
+    with pytest.raises(ValueError, match="Model unavailable"):
+        await send("silent", _job("silent", provider), action="start")
+    with pytest.raises(ValueError, match="paid route"):
+        await send("paid", dict(_job("paid", "codex"), retry_of="free-text"), action="start")
+    replies = await send("v", dict(_job("vision", provider), model=vision), dict(_job("router", provider), model=free))
+    assert replies["success"] and set(calls) == {glm, vision, free}
+    assert worker._env()["ANTHROPIC_AUTH_TOKEN"] == "ark-only"
+    key.write_text("invalid")
+    with pytest.raises(RuntimeError, match="密钥"):
+        await router.execute("external", preferred_provider=provider)
+    with pytest.raises(ValueError, match="Model unavailable"):
+        build_agent_runtime(settings, config).resolve_worker_model(provider)
+
+
+@pytest.mark.asyncio
+async def test_mac_submission_size_does_not_limit_concurrent_workers(root_context):
+    started, release = set(), asyncio.Event()
+    ready = asyncio.Event()
+
+    async def run(provider, **kwargs):
+        started.add(kwargs["task_id"])
+        if len(started) == 5:
+            ready.set()
+        await release.wait()
+        return "ok"
+
+    _, roster, send = _dispatch_fixture(root_context, "codex", run)
+    limit = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))["max_tasks_per_call"]
+    assert limit == 4
+    tasks = [_job(f"independent-{i}", "codex") for i in range(5)]
+    try:
+        await send("batch1", *tasks[:limit], action="start")
+        await send("batch2", *tasks[limit:], action="start")
+        await asyncio.wait_for(ready.wait(), 5)
+    finally:
+        release.set()
+        for i, task in enumerate(tasks):
+            result = await send(f"get-{i}", action="result", task_name=task["task_name"], wait_seconds=5)
+            assert result["status"] == "completed"

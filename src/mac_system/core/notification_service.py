@@ -479,6 +479,7 @@ def _reconcile_staged_root_report(
             report_card={
                 "title": report["title"],
                 "content": report["last_page"],
+                "footer": report.get("footer", []),
                 **({"plain_report": True} if payload.get("plain_report") else {}),
                 "page": report["total"],
                 "total": report["total"],

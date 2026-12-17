@@ -115,11 +115,11 @@ def _receipts(project_id, *, sqlite):
         a.provider, a.status, a.created_at.label("start"), a.updated_at.label("end"),
         a.result["cost"].label("cost"), case((uncertain, "unconfirmed"), else_=integration).label("integration"),
         a.result["interrupted"].as_boolean().label("interrupted"), literal(None).label("tokens"),
-        (a.latest_message == "已取消").label("cancelled"),
+        (a.latest_message == "已取消").label("cancelled"), a.result["model"].as_string().label("model"),
     ).where(a.project_id == project_id)
     native = select(
         literal("原生子任务"), t.turn_id, t.thread_id, t.provider, t.status, t.started_at,
-        t.finished_at, literal(None), literal(None), literal(None), t.tokens, literal(False),
+        t.finished_at, literal(None), literal(None), literal(None), t.tokens, literal(False), literal(None),
     ).where(t.project_id == project_id, t.thread_id != "")
     root = select().select_from(h).outerjoin(t, and_(
         t.project_id == h.project_id, t.thread_id == "", t.turn_id == h.id,
@@ -140,7 +140,7 @@ def _receipts(project_id, *, sqlite):
         tokens = func.coalesce(t.tokens, profiles.c.tokens)
     root = root.add_columns(
         literal("会话"), h.id, literal(""), t.provider, h.report_status, h.started_at,
-        h.completed_at, literal(None), literal(None), literal(None), tokens, literal(False),
+        h.completed_at, literal(None), literal(None), literal(None), tokens, literal(False), literal(None),
     )
     return union_all(external, native, root).subquery()
 
@@ -191,7 +191,8 @@ def _details(session, project_id, r):
 
 
 def _executor(r):
-    return _safe(worker_display(r.provider) or "助手未记录", 32) + " · " + r.kind
+    name = _safe(worker_display(r.provider) or "助手未记录", 32)
+    return " · ".join([name, *([_safe(r.model)] if r.model else []), r.kind])
 
 
 def _amount(value):

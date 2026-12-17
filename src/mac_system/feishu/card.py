@@ -734,13 +734,14 @@ def build_question_batch_card(
     owner_reviewing: bool = False,
     via_wechat: bool = False,
     checking_policy: bool = False,
+    executor_label: str | None = None,
 ) -> dict[str, Any]:
     """Render Codex `request_user_input` as a state-synchronized card."""
 
     selected_options = selected_options or {}
     submitted_answers = submitted_answers or {}
     is_native_approval = stage == "native_approval"
-    executor = agent if is_native_approval and agent in {"Claude Code", "Kimi", "DeepSeek Harness"} else "Codex"
+    executor = executor_label or (agent if agent in {"Claude Code", "Kimi", "DeepSeek Harness"} else "Codex")
     is_submitted = bool(submitted_answers)
     all_submitted = is_submitted and all(
         (question.get("question_id") or question.get("db_id") or "")
