@@ -3844,6 +3844,7 @@ class ProjectService:
         provider_message_id: str | None = None,
         error: str | None = None,
         retryable: bool = True,
+        commit: bool = True,
     ) -> NotificationOutbox:
         row = self.session.get(NotificationOutbox, notification_id, populate_existing=True)
         if row is None:
@@ -3863,7 +3864,8 @@ class ProjectService:
         row.last_error = error
         row.updated_at = _now()
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return row
 
     def prune_sent_progress_notifications(

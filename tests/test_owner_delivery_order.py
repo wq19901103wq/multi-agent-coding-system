@@ -12,6 +12,7 @@ from mac_system.api import main
 from mac_system.core import root_agent as root
 from mac_system.core.notification_service import retry_notification
 from mac_system.core.project_service import ProjectService
+from mac_system.feishu.bridge import FeishuBridge
 from mac_system.models import NotificationOutbox, Project, ProjectDecision, ProjectOwnerReview
 from tests.test_root_agent import root_context
 
@@ -78,7 +79,14 @@ async def test_owner_result_and_outbox_commit_together(
         assert not service.list_recoverable_project_owner_reviews()
         assert not service.delivered_owner_turns()
         if with_options:
-            bridge = SimpleNamespace(_send_interactive=AsyncMock(side_effect=["decision", "options"]))
+            delivered = {}
+
+            async def accept(recipient, card, *, receive_id_type, delivery_uuid):
+                assert delivery_uuid
+                return delivered.setdefault(delivery_uuid, "options" if len(delivered) else "decision")
+
+            bridge = Mock(spec=FeishuBridge)
+            bridge._send_interactive = AsyncMock(side_effect=accept)
             with Session(session.get_bind()) as restarted:
                 recovered = ProjectService(restarted)
                 options = restarted.get(NotificationOutbox, choice.id)
@@ -86,11 +94,27 @@ async def test_owner_result_and_outbox_commit_together(
                 assert [n.id for n in recovered.list_retryable_notifications(min_age_seconds=0)] == [notice.id]
                 assert await retry_notification(recovered, bridge, restarted.get(NotificationOutbox, notice.id)) == "decision"
                 assert [n.id for n in recovered.list_retryable_notifications(min_age_seconds=0)] == [choice.id]
+                # Feishu accepted the post. Interrupt exactly between the receipt
+                # update and the projection that makes the real button clickable.
+                with monkeypatch.context() as crash:
+                    crash.setattr(recovered, "upsert_card_projection", Mock(side_effect=asyncio.CancelledError))
+                    with pytest.raises(asyncio.CancelledError):
+                        await retry_notification(recovered, bridge, options)
+                restarted.rollback()
+                assert options.status == "sending" and not options.provider_message_id
+                assert not restarted.get(ProjectDecision, advice.id).card_message_id
+            with Session(session.get_bind()) as restarted:
+                recovered = ProjectService(restarted)
+                assert recovered.recover_inflight_notifications()["retryable_updates"] == 1
+                options = restarted.get(NotificationOutbox, choice.id)
                 assert await retry_notification(recovered, bridge, options) == "options"
                 assert await retry_notification(recovered, bridge, options) == "options"
                 assert "保持原方案" in str(bridge._send_interactive.await_args.args[1])
-                assert bridge._send_interactive.await_count == 2
+                assert bridge._send_interactive.await_count == 3
+                assert list(delivered.values()) == ["decision", "options"]
                 assert restarted.get(ProjectDecision, advice.id).card_message_id == "options"
+                assert recovered.claim_owner_choice(advice.id, "保持原方案", "user", "feishu", message_id="options")
+                assert not recovered.claim_owner_choice(advice.id, "保持原方案", "user", "feishu", message_id="options")
     else:
         assert review.status == "running" and notice is None
         assert (decision.execution_rounds == 1 if existing else decision is None)

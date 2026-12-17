@@ -269,8 +269,10 @@ async def deliver_card(
             last_error=str(exc)[:1000],
         )
         raise
+    # The projection commit below also binds buttons to this message. Until
+    # then a crash must leave a recoverable claim, never an unbound sent card.
     finished = service.finish_notification(
-        claimed.id, provider_message_id=message_id or update_message_id
+        claimed.id, provider_message_id=message_id or update_message_id, commit=False
     )
     if finished.status == "cancelled":
         return None
