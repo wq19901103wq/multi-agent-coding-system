@@ -46,6 +46,7 @@ class DshACPThread(ProjectLeadRuntime):
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
         self._turn_lock = asyncio.Lock()
+        self._interrupted = False
         self._terminal = asyncio.Event()
         self._terminal.set()
         self._requests = 0
@@ -212,7 +213,8 @@ class DshACPThread(ProjectLeadRuntime):
                     decisions.append("decline")
                 decisions.append("cancel")
                 response = await self._host_request(operation_approval(
-                    provider=self.display_name, thread_id=self.thread_id, turn_id=self.active_turn_id,
+                    runtime=self, pending=lambda: not self._interrupted and self._process is not None
+                    and self._process.returncode is None,
                     item_id=call_id, cwd=str(self.cwd),
                     reason=f"DeepSeek Harness 请求使用 {call.get('title', 'tool')}",
                     command=f"{call.get('title', 'tool')} " + json.dumps(call.get("rawInput", {}), ensure_ascii=False),
@@ -234,6 +236,7 @@ class DshACPThread(ProjectLeadRuntime):
             if self._process is None or not self.thread_id:
                 raise ProjectLeadRuntimeError("DSH session is not connected")
             self.active_turn_id = turn_id = str(uuid4())
+            self._interrupted = False
             self._terminal.clear()
             events, tool_calls, busy_tools, requests = [], {}, set(), set()
             pending_text = None
@@ -337,6 +340,7 @@ class DshACPThread(ProjectLeadRuntime):
             return False
         if turn_id is not None and turn_id != self.active_turn_id:
             raise ProjectLeadRuntimeError("DSH active turn changed")
+        self._interrupted = True
         await self._write({"method": "session/cancel", "params": {"sessionId": self.thread_id}})
         try:
             await asyncio.wait_for(self._terminal.wait(), self.request_timeout_seconds)
@@ -345,6 +349,7 @@ class DshACPThread(ProjectLeadRuntime):
         return True
 
     async def close(self):
+        self._interrupted = True
         async with self._close_lock:
             process = self._process
             try:

@@ -87,6 +87,7 @@ class KimiWireThread(ProjectLeadRuntime):
         self._stderr = None
         self._pending = {}
         self._closing = False
+        self._interrupted = False
         self._sequence = 0
         self._prompt_id = None
         self._prompt_start: asyncio.Event | None = None
@@ -246,6 +247,7 @@ class KimiWireThread(ProjectLeadRuntime):
                 return TurnResult(self.thread_id or "", "", "interrupted", None, ())
             self._prompt_start = start_cancelled
             self.active_turn_id = str(uuid4())
+            self._interrupted = False
             turn_id = self.active_turn_id
             self._terminal.clear()
             events, parts, requests, tool_ids = [], [], set(), {}
@@ -390,9 +392,10 @@ class KimiWireThread(ProjectLeadRuntime):
                 }}
             elif kind == "ApprovalRequest":
                 response = await self._host_request(operation_approval(
-                    provider=self.display_name, thread_id=self.thread_id, turn_id=self.active_turn_id,
+                    runtime=self, pending=lambda: not self._closing and not self._interrupted
+                    and self._process is not None and self._process.returncode is None,
                     item_id=item_id, cwd=str(self.cwd),
-                    command=str(payload.get("description") or payload.get("action") or "未提供命令"),
+                    command=str(payload.get("description") or payload.get("action") or ""),
                     reason="Kimi 请求授权：" + str(payload.get("sender") or ""),
                     choices=("accept", "acceptForSession", "decline"),
                 ))
@@ -441,6 +444,7 @@ class KimiWireThread(ProjectLeadRuntime):
             return True
         if not self.active_turn_id:
             return True
+        self._interrupted = True
         await self._request("cancel")
         try:
             await asyncio.wait_for(self._terminal.wait(), self.request_timeout_seconds)
@@ -449,6 +453,7 @@ class KimiWireThread(ProjectLeadRuntime):
             return False
 
     async def close(self):
+        self._closing = True
         async with self._close_lock:
             await finish_cleanup(self._close())
 

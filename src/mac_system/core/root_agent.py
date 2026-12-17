@@ -7864,26 +7864,27 @@ class RootAgentEngine:
         questions: list[dict[str, Any]],
         response_builder: Callable[[dict[str, str]], dict[str, Any]],
         request: ApprovalRequest,
-        reply: NativeApprovalReply,
+        reply: NativeApprovalReply | None,
         grant: dict[str, str],
         card_message_id: str,
         *, project_turn_id: str | None,
-    ) -> bool:
+    ) -> dict[str, Any] | None:
         question = questions[0]
         question_id = question["question_id"]
         options = question["options"]
         if request.authorization is None or request.matches_grant is None:
-            return False
+            return None
         for option in options:
             choice = option["key"]
             response = response_builder({question_id: choice})
             if request.matches_grant(response):
                 break
         else:
-            return False
+            return None
 
         source = "approval_policy"
-        note = "✅ 已按项目设置自动处理，审批响应已写入本机执行进程的输入管道"
+        note = ("✅ 已按项目设置自动处理，审批响应已写入本机执行进程的输入管道"
+                if reply is not None else "✅ 已按项目设置自动处理，仅允许本次操作")
         turn_id = request.turn_id or project_turn_id
         authority_refs = [grant["authority_ref"]]
         project_id = project.id
@@ -7919,22 +7920,27 @@ class RootAgentEngine:
                 )
             ).first() is not None
 
-        def submit(write_to_transport: Callable[[], None]) -> bool:
+        def reserve() -> bool:
             nonlocal decision
-            try:
-                if (
-                    not self.service.claim_question_interaction(
-                        interaction_id, resolution_source=source, commit=False,
-                    )
-                    or request.authorization(self.service, project_id) != grant
-                    or not original_card_is_pending()
-                ):
-                    self.session.rollback()
-                    return False
-                decision = self.service.create_project_decision(
-                    project_id, **decision_fields, impact="", status="send_uncertain",
-                    commit=False,
+            if (
+                not self.service.claim_question_interaction(
+                    interaction_id, resolution_source=source, commit=False,
                 )
+                or request.authorization(self.service, project_id) != grant
+                or not original_card_is_pending()
+            ):
+                self.session.rollback()
+                return False
+            decision = self.service.create_project_decision(
+                project_id, **decision_fields, impact="", status="send_uncertain", commit=False,
+            )
+            decision.actor = source
+            return True
+
+        def submit(write_to_transport: Callable[[], None]) -> bool:
+            try:
+                if not reserve():
+                    return False
                 # Commit the claim and audit before the pipe can receive bytes.
                 self.session.commit()
 
@@ -8019,17 +8025,28 @@ class RootAgentEngine:
                 self.session.rollback()
                 raise
 
-        if not await reply.send(response, submit, confirm):
-            return False
+        if reply is None:
+            # SDK and wire adapters consume the returned choice. Commit it with
+            # the receipt before returning, without claiming a transport ACK.
+            try:
+                if request.callback_pending is None or not reserve():
+                    return None
+                confirm()
+            except Exception:
+                self.session.rollback()
+                raise
+        elif not await reply.send(response, submit, confirm):
+            return None
 
         durable = self.store.ensure(project_id)
         if durable.active_turn_id == project_turn_id and durable.status in {"owner_reviewing", "waiting_user"}:
             self.store.set_turn(project_id, turn_id=project_turn_id, status="running")
-        try:
-            await retry_notification(self.service, self.feishu_bridge, receipt)
-        except Exception:
-            logger.warning("Automatic approval receipt delivery failed", exc_info=True)
-        return True
+        if reply is not None:
+            try:
+                await retry_notification(self.service, self.feishu_bridge, receipt)
+            except Exception:
+                logger.warning("Automatic approval receipt delivery failed", exc_info=True)
+        return response
 
     async def _request_native_approval(
         self,
@@ -8042,12 +8059,18 @@ class RootAgentEngine:
         project = self.service.require_project(project_id)
         if not request.request_key:
             raise RuntimeError("Native approval request is incomplete")
+        def closed() -> bool:
+            return request.callback_pending is not None and not request.callback_pending(self.service, project_id)
+
+        if closed():
+            return {"decision": "decline"}
         request_key = f"{request.request_key}:{uuid4().hex}"
         changes = self._native_file_changes(project_id, request.file_scope) if request.file_scope else None
         questions, response_builder = request.describe(self._approval_provider(project.id), changes)
         questions = [{**question, "request_kind": "approval"} for question in questions]
+        can_reply = reply is not None or request.callback_pending is not None
         grant = (request.authorization(self.service, project_id)
-                 if reply is not None and request.authorization is not None else None)
+                 if can_reply and request.authorization is not None else None)
         owner_first = bool(
             request.owner_eligible
             and self.feishu_bridge is not None
@@ -8081,17 +8104,19 @@ class RootAgentEngine:
         with _PENDING_USER_REQUESTS_GUARD:
             _PENDING_USER_REQUESTS[interaction_id] = pending
         # Native child approvals name their own turn, not the project MCP binding.
-        request_turn_id = self.store.ensure(project_id).active_turn_id
+        request_turn_id = (request.turn_id if request.callback_pending is not None
+                           else self.store.ensure(project_id).active_turn_id)
         card_delivered = False
         progress_suspended = False
         progress_state = self._progress.get(project_id)
         try:
-            self.store.set_turn(
-                project.id,
-                turn_id=request_turn_id,
-                status="owner_reviewing" if owner_first else "waiting_user",
-                reason=questions[0]["question"],
-            )
+            if grant is None:
+                self.store.set_turn(
+                    project.id,
+                    turn_id=request_turn_id,
+                    status="owner_reviewing" if owner_first else "waiting_user",
+                    reason=questions[0]["question"],
+                )
 
             if self.feishu_bridge is not None and project.feishu_chat_id:
                 progress_suspended = await self._suspend_progress_for_interaction(
@@ -8108,6 +8133,7 @@ class RootAgentEngine:
                     chat_id=project.feishu_chat_id,
                     chat_type=project.feishu_chat_type,
                     owner_reviewing=owner_first,
+                    checking_policy=grant is not None,
                 )
                 card_message_id = await self._deliver_native_interaction_card(
                     interaction=interaction,
@@ -8123,34 +8149,44 @@ class RootAgentEngine:
                         "subject_id": interaction.id,
                         "lifecycle_status": "pending",
                         "resulting_state": (
-                            "owner_reviewing" if owner_first else "waiting_user"
+                            "running" if grant else "owner_reviewing" if owner_first else "waiting_user"
                         ),
                     },
                 )
                 card_delivered = True
-                if owner_first:
-                    self.store.set_turn(
-                        project.id,
-                        turn_id=request_turn_id,
-                        status="owner_reviewing",
-                        reason=f"AI Project Owner 正在审阅：{questions[0]['question']}",
-                    )
 
+            if closed():
+                return {"decision": "decline"}
             if future.done():
                 return await future
-            if card_delivered and reply is not None:
-                if grant is not None and await self._apply_automatic_native_approval(
+            if card_delivered and grant is not None:
+                approved = await self._apply_automatic_native_approval(
                     project, interaction, questions, response_builder, request, reply,
                     grant, card_message_id, project_turn_id=request_turn_id,
-                ):
-                    return None
+                )
+                if approved is not None:
+                    return None if reply is not None else approved
+                if closed():
+                    return {"decision": "decline"}
+                if not owner_first:
+                    self.store.set_turn(project_id, turn_id=request_turn_id, status="waiting_user",
+                                        reason=questions[0]["question"])
+            if card_delivered and reply is not None:
                 if not reply.is_pending():
                     return None
                 if future.done():
                     return await future
             if card_delivered and owner_first:
+                self.store.set_turn(
+                    project.id,
+                    turn_id=request_turn_id,
+                    status="owner_reviewing",
+                    reason=f"AI Project Owner 正在审阅：{questions[0]['question']}",
+                )
                 try:
                     owner_result = await self._project_owner_decide(project, questions)
+                    if closed():
+                        return {"decision": "decline"}
                     if future.done():
                         return await future
                     owner_response = await self._apply_project_owner_decision(

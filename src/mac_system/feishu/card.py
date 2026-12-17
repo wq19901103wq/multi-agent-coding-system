@@ -733,12 +733,14 @@ def build_question_batch_card(
     owner_decision: dict[str, Any] | None = None,
     owner_reviewing: bool = False,
     via_wechat: bool = False,
+    checking_policy: bool = False,
 ) -> dict[str, Any]:
     """Render Codex `request_user_input` as a state-synchronized card."""
 
     selected_options = selected_options or {}
     submitted_answers = submitted_answers or {}
     is_native_approval = stage == "native_approval"
+    executor = agent if is_native_approval and agent in {"Claude Code", "Kimi", "DeepSeek Harness"} else "Codex"
     is_submitted = bool(submitted_answers)
     all_submitted = is_submitted and all(
         (question.get("question_id") or question.get("db_id") or "")
@@ -853,7 +855,7 @@ def build_question_batch_card(
                 {
                     "tag": "markdown",
                     "content": (
-                        f"项目：{_compact_label(project_name)} · 执行：Codex"
+                        f"项目：{_compact_label(project_name)} · 执行：{executor}"
                     ),
                     "text_size": "notation",
                 }
@@ -894,7 +896,9 @@ def build_question_batch_card(
             {"tag": "markdown", "content": f"**影响说明**：{impact}"}
         )
     if not is_submitted:
-        if owner_reviewing:
+        if checking_policy:
+            elements.append({"tag": "markdown", "content": "正在本地核对项目授权，无需调用模型。"})
+        elif owner_reviewing:
             elements.append(
                 {
                     "tag": "markdown",
@@ -1074,8 +1078,7 @@ def build_question_batch_card(
         ("微信已作答" if via_wechat else "已提交")
         if all_submitted
         else (
-            "Owner 审阅中"
-            if owner_reviewing
+            "自动审批中" if checking_policy else "Owner 审阅中" if owner_reviewing
             else f"需要确认 {len(questions)} 个问题"
         )
     )
@@ -1083,7 +1086,7 @@ def build_question_batch_card(
         elements.append(
             {
                 "tag": "markdown",
-                "content": f"项目：{_compact_label(project_name)} · 执行：Codex",
+                "content": f"项目：{_compact_label(project_name)} · 执行：{executor}",
                 "text_size": "notation",
             }
         )

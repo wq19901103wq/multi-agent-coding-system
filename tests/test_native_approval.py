@@ -1,6 +1,8 @@
 """Approval grants, delivery races and native request lifetimes."""
 import asyncio
 import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -8,7 +10,11 @@ from sqlalchemy import event
 from sqlmodel import Session, select
 
 import mac_system.core.root_agent as root_agent_module
+from mac_system.agents.approval_adapter import operation_approval
+from mac_system.agents.claude_runtime import ClaudeCodeThread, PermissionResultAllow
 from mac_system.agents.codex_approvals import codex_request
+from mac_system.agents.dsh_runtime import DshACPThread
+from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.root_runtime import NativeApprovalReply
 from mac_system.core.root_agent import resolve_root_user_input
 from mac_system.models import (
@@ -66,6 +72,135 @@ def authorized_native_approval(root_context):
     return project.id
 
 
+def enable_once(session, project_id):
+    project = session.get(Project, project_id)
+    grant = dict(project.approval_config["authorization"])
+    del grant["commands"]
+    project.approval_config = {"mode": "auto", "authorization": {**grant, "scope": "native_once"}}
+    session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter,binary", [
+    (ClaudeCodeThread, "claude_bin"), (KimiWireThread, "kimi_bin"), (DshACPThread, "dsh_bin"),
+])
+async def test_callback_approval_uses_native_once_without_model(
+    root_context, authorized_native_approval, monkeypatch, tmp_path, adapter, binary,
+):
+    session, engine = root_context
+    pid = authorized_native_approval
+    enable_once(session, pid)
+    runtime = adapter(**{binary: "unused"}, cwd=tmp_path, tools=[],
+                      server_request_handler=lambda request: engine._on_server_request(pid, request))
+    engine.store.ensure(pid, provider=runtime.provider_id)
+    engine.store.set_native_thread(pid, "thread")
+    engine.store.set_turn(pid, turn_id="turn-1", status="running")
+    runtime.thread_id, runtime.active_turn_id = "thread", "turn-1"
+    runtime._process = SimpleNamespace(returncode=None)
+    runtime._write = AsyncMock()
+    cards = []
+
+    class Bridge:
+        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
+            assert recipient == "oc-chat"
+            if not cards:
+                assert session.exec(select(ProjectDecision)).first() is None
+                assert "自动审批中" in str(card) and "Owner 审阅中" not in str(card)
+            cards.append(str(card))
+            return f"om-{len(cards)}"
+
+    engine.feishu_bridge = Bridge()
+    monkeypatch.setattr(engine, "_project_owner_decide", AsyncMock(side_effect=pytest.fail.Exception("Owner")))
+    if adapter is ClaudeCodeThread:
+        result = await runtime._permission("Bash", {"command": "pwd"},
+                                           SimpleNamespace(tool_use_id="call", description="Bash"))
+        assert isinstance(result, PermissionResultAllow)
+        assert not result.updated_permissions
+    elif adapter is KimiWireThread:
+        await runtime._answer({"id": "req", "params": {
+            "type": "ApprovalRequest", "payload": {"id": "call", "description": "pwd"},
+        }})
+        assert runtime._write.await_args.args[0]["result"]["response"] == "approve"
+    else:
+        await runtime._permission({"id": "req", "params": {
+            "sessionId": "thread", "toolCall": {"toolCallId": "call"},
+            "options": [{"kind": "allow_always", "optionId": "forever"},
+                        {"kind": "allow_once", "optionId": "once"}],
+        }}, {"call": {"title": "bash", "rawInput": {"command": "pwd"}}})
+        assert runtime._write.await_args.args[0]["result"]["outcome"]["optionId"] == "once"
+    assert len(cards) == 1
+    decision = session.exec(select(ProjectDecision)).one()
+    assert decision.actor == "approval_policy" and decision.status == "applied"
+    assert decision.answer_payload == {"decision": "accept"}
+    assert not decision.actor_model and not decision.actor_usage
+    assert session.exec(select(QuestionAnswer)).one().source_refs == ["human-instruction"]
+    assert engine.store.ensure(pid).status == "running"
+    receipt = session.exec(select(NotificationOutbox).where(NotificationOutbox.status == "pending")).one()
+    await root_agent_module.retry_notification(engine.service, engine.feishu_bridge, receipt)
+    await root_agent_module.retry_notification(engine.service, engine.feishu_bridge, receipt)
+    assert len(cards) == 2 and "仅允许本次操作" in cards[1]
+    assert all(runtime.display_name in card for card in cards)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "commands", "identity", "no_once", "missing", "revoked", "interrupted", "thread", "provider", "turn",
+])
+async def test_callback_never_approves_outside_grant_or_live_turn(
+    root_context, authorized_native_approval, monkeypatch, case,
+):
+    session, engine = root_context
+    pid = authorized_native_approval
+    engine.store.ensure(pid, provider="kimi_code")
+    engine.store.set_native_thread(pid, "thread")
+    engine.store.set_turn(pid, turn_id="turn-1", status="running")
+    if case != "commands":
+        enable_once(session, pid)
+    if case == "identity":
+        session.get(UserIdentityLink, "identity-link").human_id = "different"
+        session.commit()
+    runtime = SimpleNamespace(provider_id="dsh" if case == "provider" else "kimi_code",
+                              display_name="Kimi", active_turn_id="turn-1",
+                              thread_id="other" if case == "thread" else "thread", stopped=False)
+    request = operation_approval(
+        runtime=runtime, pending=lambda: not runtime.stopped, item_id="call", reason="shell",
+        cwd="/repo", command="" if case == "missing" else "git status",
+        choices=("acceptForSession", "decline") if case == "no_once" else ("accept", "decline"),
+    )
+    if case in {"commands", "identity", "no_once", "missing"}:
+        assert request.authorization(engine.service, pid) is None
+        return
+
+    class Bridge:
+        async def _send_interactive(self, *args, **kwargs):
+            if case == "revoked":
+                session.get(Project, pid).approval_config = {"mode": "normal"}
+                session.commit()
+            elif case == "turn":
+                engine.store.set_turn(pid, turn_id="new", status="running")
+            else:
+                runtime.stopped = True
+            return "om-first"
+
+    engine.feishu_bridge = Bridge()
+    monkeypatch.setattr(engine, "_project_owner_decide", AsyncMock(side_effect=pytest.fail.Exception("Owner")))
+    if case == "revoked":
+        reminded = asyncio.Event()
+        monkeypatch.setattr(engine.service, "is_project_owner_enabled", lambda _: False)
+        monkeypatch.setattr(root_agent_module, "queue_wechat_reminder", lambda *a, **kw: reminded.set())
+        task = asyncio.create_task(engine._on_server_request(pid, request))
+        await asyncio.wait_for(reminded.wait(), 1)
+        assert engine.store.ensure(pid).status == "waiting_user"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert await engine._on_server_request(pid, request) == {"decision": "decline"}
+        assert engine.store.ensure(pid).active_turn_id == ("new" if case == "turn" else "turn-1")
+    assert session.exec(select(ProjectDecision)).first() is None
+    assert session.exec(select(QuestionAnswer)).first() is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("root_context", ["pooled"], indirect=True)
 @pytest.mark.parametrize(
@@ -83,11 +218,7 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
     engine.store.set_turn(project_id, turn_id="turn-1", status="running")
     permissions = {"network": {"enabled": True}}
     if kind != "command":
-        project = session.get(Project, project_id)
-        grant = dict(project.approval_config["authorization"])
-        del grant["commands"]
-        project.approval_config = {"mode": "auto", "authorization": {**grant, "scope": "native_once"}}
-        session.commit()
+        enable_once(session, project_id)
     expected_response = ({"permissions": permissions, "scope": "turn"}
                          if kind == "permissions" else {"decision": "accept"})
 
@@ -98,7 +229,7 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
             deliveries.append((recipient, card))
             if len(deliveries) == 1:
                 assert session.exec(select(ProjectDecision)).first() is None
-                assert "Owner 审阅中" in str(card)
+                assert "自动审批中" in str(card) and "Owner 审阅中" not in str(card)
                 return "om-original"
             decision = session.exec(select(ProjectDecision)).one()
             assert decision.status == "applied"

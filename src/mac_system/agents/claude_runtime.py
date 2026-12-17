@@ -424,13 +424,12 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                 return PermissionResultAllow(updated_input={**arguments, "answers": {
                     q["question"]: ", ".join(answers[str(i)]["answers"])
                     for i, q in enumerate(native_questions)}})
-            # Send the exact native operation; do not infer permission from its
-            # name or replay another provider's approval policy.
+            # Only the native one-use allow response is eligible for a project grant.
             response = await self._host_request(operation_approval(
-                provider=self.display_name, thread_id=self.thread_id, turn_id=self.active_turn_id,
+                runtime=self, pending=lambda: not self._closed and not self._interrupted,
                 item_id=context.tool_use_id, cwd=str(self.cwd),
                 reason=context.description or f"Claude Code 请求使用 {name}",
-                command=(arguments.get("command") or "未提供命令") if name == "Bash"
+                command=(arguments.get("command") or "") if name == "Bash"
                         else f"{name} {json.dumps(arguments, ensure_ascii=False)}",
                 choices=("accept", "decline", "cancel"),
             ))

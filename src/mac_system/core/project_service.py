@@ -449,7 +449,28 @@ class ProjectService:
                 return None
         elif method not in {"item/fileChange/requestApproval", "item/permissions/requestApproval"}:
             return None
+        return self._bound_approval_grant(project_id, method, params)
 
+    def is_current_operation(
+        self, project_id: str, provider: str, thread_id: str, turn_id: str,
+    ) -> bool:
+        """A one-shot callback belongs to the current project Lead only."""
+        if not provider or not thread_id or not turn_id:
+            return False
+        return self.session.exec(select(RootAgentSession.id).where(
+            RootAgentSession.project_id == project_id,
+            RootAgentSession.provider == provider,
+            RootAgentSession.native_thread_id == thread_id,
+            RootAgentSession.active_turn_id == turn_id,
+            RootAgentSession.status.in_(("running", "waiting_user", "owner_reviewing")),
+        )).first() is not None
+
+    def get_operation_approval_authorization(self, project_id: str) -> dict[str, str] | None:
+        return self._bound_approval_grant(project_id, None, {})
+
+    def _bound_approval_grant(
+        self, project_id: str, method: str | None, params: dict[str, Any],
+    ) -> dict[str, str] | None:
         rows = self.session.exec(
             select(Project, ProjectChat, ProjectUser, UserIdentityLink)
             .join(ProjectChat, ProjectChat.project_id == Project.id)
@@ -468,7 +489,7 @@ class ProjectService:
             return None
         project, binding, member, identity = rows[0]
         config = project.approval_config
-        if not isinstance(config, dict) or config.get("mode") != "auto":
+        if project.status != "active" or not isinstance(config, dict) or config.get("mode") != "auto":
             return None
         grant = config.get("authorization")
         if not isinstance(grant, dict) or not all(
