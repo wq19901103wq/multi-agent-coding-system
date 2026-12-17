@@ -5,7 +5,7 @@ from mac_system.agents.ds_models import DS_PROVIDERS, effective_channel, selecti
 
 
 CLOUDS = {"kimi": "Kimi", "openai": "OpenAI", "deepseek": "DeepSeek 官方",
-          "volcengine": "火山方舟", "anthropic": "Anthropic"}
+          "volcengine": "火山方舟", "anthropic": "Anthropic", "openrouter": "OpenRouter"}
 
 
 def billing_cloud(settings, provider: str, *, project_context=None, profile=None) -> str | None:

@@ -23,6 +23,7 @@ from tests.test_root_agent import root_context
 
 def settings(**overrides):
     return Settings(_env_file=None, **{
+        "PROJECT_LEAD_FAILOVER_PROVIDER": "",
         "DEEPSEEK_API_KEY": "official-test-key",
         "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
         "ANTHROPIC_BASE_URL": "https://old.example",
@@ -295,7 +296,8 @@ async def test_kimi_quota_failure_auto_switches_provider_and_retries_turn(root_c
     context = session.get(Project, "proj-root").context
     assert context["execution_provider"] == "claude_code"
     assert read_ds_selection(context, "claude_code") == ("deepseek", "flash")
-    assert any("Kimi quota" in (row.message or "")
+    assert context["quota_failover"]["original_provider"] == "kimi_code"
+    assert any("Temporary quota takeover" in (row.message or "")
                for row in session.exec(select(EventLog).where(EventLog.project_id == "proj-root")))
 
 
@@ -372,7 +374,8 @@ async def test_kimi_switch_skips_channels_marked_quota_exhausted(root_context):
     # Volcengine is configured but freshly marked; the switch must fall back
     # to the official channel and persist that explicit selection.
     record_backend_status(session, "claude_code", "volcengine", "quota_exhausted")
-    assert await engine._auto_switch_kimi_provider(project, _KIMI_LIMIT_DETAIL) is True
+    observed = engine._backend_observation(project, "kimi_code")
+    assert await engine._auto_switch_quota(project, _KIMI_LIMIT_DETAIL, observed) is True
     context = session.get(Project, "proj-root").context
     assert engine.store.ensure("proj-root").provider == "claude_code"
     assert context[channel_context_key("claude_code")] == "deepseek"
@@ -390,7 +393,8 @@ async def test_kimi_quota_failure_without_usable_target_keeps_project_unchanged(
     project = session.get(Project, "proj-root")
     before_provider = engine.store.ensure("proj-root").provider
     before_context = dict(project.context or {})
-    assert await engine._auto_switch_kimi_provider(project, _KIMI_LIMIT_DETAIL) is False
+    observed = engine._backend_observation(project, "kimi_code")
+    assert await engine._auto_switch_quota(project, _KIMI_LIMIT_DETAIL, observed) is False
     assert engine.store.ensure("proj-root").provider == before_provider
     assert engine.store.ensure("proj-root").native_thread_id == "keep-kimi-thread"
     assert session.get(Project, "proj-root").context == before_context
@@ -433,7 +437,8 @@ async def test_quota_failure_without_alternative_keeps_project_unchanged(root_co
     session.add(project)
     session.commit()
     before = dict(project.context)
-    assert await engine._auto_switch_ds_channel(project, "402 Insufficient Balance") is False
+    observed = engine._backend_observation(project, "dsh")
+    assert await engine._auto_switch_quota(project, "402 Insufficient Balance", observed) is False
     assert engine.store.ensure("proj-root").native_thread_id == "keep-thread"
     assert session.get(Project, "proj-root").context == before
 
@@ -470,7 +475,8 @@ async def test_saved_ds_choice_cannot_redirect_kimi_handoff_to_exhausted_channel
     project.context = write_ds_selection(project.context, "claude_code", "volcengine", "flash")
     record_backend_status(session, "claude_code", "deepseek", "quota_exhausted", model="deepseek-v4-pro")
     record_backend_status(session, "claude_code", "volcengine", "quota_exhausted", model="deepseek-v4-flash")
-    assert await engine._auto_switch_kimi_provider(project, _KIMI_LIMIT_DETAIL)
+    observed = engine._backend_observation(project, "kimi_code")
+    assert await engine._auto_switch_quota(project, _KIMI_LIMIT_DETAIL, observed)
     assert engine._backend_observation(project, "claude_code") == ("claude_code", "deepseek", "deepseek-v4-flash")
     await engine.set_lead_provider(project.id, "claude_code")
     assert unusable_backend(session, "claude_code", "deepseek", "deepseek-v4-pro")

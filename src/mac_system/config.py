@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     dsh_home: Path | None = Field(default=None, alias="DSH_HOME")
     deepseek_api_key: str | None = Field(default=None, alias="DEEPSEEK_API_KEY")
     deepseek_base_url: str | None = Field(default=None, alias="DEEPSEEK_BASE_URL")
+    openrouter_key_file: Path | None = Field(default=None, alias="OPENROUTER_KEY_FILE")
     volcengine_api_key: str | None = Field(default=None, alias="VOLCENGINE_API_KEY")
     volcengine_base_url: str = Field(
         default="https://ark.cn-beijing.volces.com/api/coding", alias="VOLCENGINE_BASE_URL"

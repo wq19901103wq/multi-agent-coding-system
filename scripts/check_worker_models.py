@@ -43,9 +43,23 @@ def scope_key():
     return key
 
 
+def account_scope(endpoint, key):
+    return hmac.digest(scope_key(), f"{endpoint}\0{key}".encode(), "sha256").hex()[:32]
+
+
 def scoped_ds_catalog(base, key):
-    scope = hmac.digest(scope_key(), f"{base}\0{key}".encode(), "sha256").hex()[:32]
+    scope = account_scope(base, key)
     return AccountCatalog(ds_catalog(base, key), scope)
+
+
+def openrouter_catalog(settings):
+    from mac_system.agents.openrouter import free_models, read_key
+
+    key = read_key(settings)
+    if not key:
+        raise ValueError("OpenRouter key unavailable")
+    scope = account_scope("https://openrouter.ai/api/v1", key)
+    return AccountCatalog(free_models(key), scope)
 
 
 def ds_catalog(base, key):
@@ -126,6 +140,8 @@ def channel_readers(settings, profiles):
             fetch = lambda: []
         workers[name] = cloud
         channels.setdefault(cloud, fetch)
+    if getattr(settings, "openrouter_key_file", None):
+        channels["openrouter"] = partial(openrouter_catalog, settings)
     return channels, workers
 
 
@@ -173,7 +189,7 @@ def snapshot(settings, profiles, delegation, previous, now):
         members = sorted(name for name, route in bindings.items() if route == channel)
         choices = sorted({m for name in members for m in profiles[name].get("models", [])})
         old = previous.get("channels", {}).get(channel, {})
-        if "channels" not in previous:
+        if members and "channels" not in previous:
             # Migrate only sources that the old monitor queried online.
             prior = previous.get("workers", {}).get(members[0], {})
             if prior.get("source") == "provider" and channel in {"openai", "kimi", "volcengine"}:

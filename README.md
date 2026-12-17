@@ -389,8 +389,19 @@ MAC 当场保存设置，当前轮继续执行，下一轮自动应用。同一�
 官方与火山方舟之间选择计费渠道，并选择 Flash 或 Pro 规格。Kimi 使用其原生配置。
 更换选项后，下一条消息在同一项目目录开启新对话，Owner 继续使用独立的审阅配置。
 
-Claude Code 或 DSH 遇到计费额度错误时，MAC 可切到已配置且可用的备用渠道的 Flash 规格，
-并发送通知。没有可用备用渠道时保留当前选择并报告错误。
+配置 `OPENROUTER_KEY_FILE` 指向本机私有密钥文件后，在 `/agent claude` 下用 `/model`
+选择 OpenRouter。可选 `openrouter-glm-5.3`、`openrouter-nemotron`、`openrouter-free`。
+最后一项由 OpenRouter 在免费模型中自动选择。使用时项目请求会发送到 OpenRouter 及其模型提供方。
+这些入口可能限流，只能手动选用，失败不自动转到付费渠道。`/model default` 恢复助手的默认配置。
+目录巡检只读账户的免费模型列表，不会自动增加选项或改变项目、Owner 和子助手的配置。
+
+### 额度受限时临时接管
+
+Claude Code 或 DSH 用 DeepSeek 时遇到额度错误，MAC 优先检查其他已配置渠道的 Flash。
+启用故障接管后，Kimi 明确拒绝并发、额度耗尽，或上述渠道均不可用时，MAC 可临时交给可用的 Codex。
+若 Codex 不可用，Kimi 仍可按已有配置找 Claude Code 或 DSH。没有可用助手就报告失败。
+接管会保留原选择并通知，每轮最多切换一次。原实例确认可用后，下一轮自动切回并通知。
+新的 `/agent` 或 `/model` 选择优先。已经调用工具时，不在新渠道直接重放请求。
 
 ### 助手可用状态
 

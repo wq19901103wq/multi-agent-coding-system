@@ -1691,6 +1691,7 @@ class RootAgentEngine:
         async with self._edit_turn_settings(project_id) as (row, pending, context):
             if row.provider == provider:
                 self._clear_chosen_backend(provider, context)
+            context.pop("quota_failover", None)
             pending["provider"] = provider
             return row.next_provider, provider
 
@@ -2631,6 +2632,7 @@ class RootAgentEngine:
                 context.update(updated)
             else:
                 self._clear_chosen_backend(provider, context)
+            context.pop("quota_failover", None)
             return old_model, model
 
     def _clear_chosen_backend(self, provider, context, *, commit=True):
@@ -2641,7 +2643,7 @@ class RootAgentEngine:
         self, project, trigger, progress_state, *, expected_thread_id: str | None = None,
         recovery_thread_id: str | None = None,
     ):
-        """Host-visible, one-way takeover after native recovery is exhausted.
+        """One host-visible takeover per turn after native recovery is exhausted.
 
         Only runtime failures cross this boundary. Delivery/Owner/DB errors
         after a successful turn can never cause a second execution.
@@ -2725,20 +2727,11 @@ class RootAgentEngine:
                             self._handoff_public_context(project, text),
                             reason=stale.detail, quota_override=True, original_model=observed[2],
                         )
-                    if provider_now in DS_PROVIDERS:
-                        quota_switch = await self._auto_switch_ds_channel(
-                            project, stale.detail or "该渠道近期额度受限")
-                        switch_label = "当前渠道额度受限，已切换渠道重试"
-                    elif provider_now in QUOTA_FALLBACKS:
-                        quota_switch = await self._auto_switch_kimi_provider(
-                            project, stale.detail or "Kimi 近期额度受限")
-                        switch_label = "Kimi 额度受限，已切换助手重试"
-                    else:
-                        quota_switch = False
-                    if quota_switch:
+                    if await self._auto_switch_quota(project, stale.detail or "额度或并发受限", observed):
                         channel_retried = True
-                        self._update_progress(project.id, label=switch_label, detail="")
-                        return await execute(text, starting_handoff=starting_handoff)
+                        if not handoff_round_is_active():
+                            return interrupted_handoff()
+                        return await execute(self._handoff_public_context(project, text, provider_now))
                     raise ProjectLeadRuntimeError(f"{provider_now} 已标记额度受限，当前无可用接管目标。")
             if starting_handoff:
                 with _ROOT_THREADS_GUARD:
@@ -2758,7 +2751,6 @@ class RootAgentEngine:
             quota_detail = str(runtime_error) if runtime_error is not None else (
                 (_turn_failure_detail(result) or "") if result is not None and result.status == "failed" else "")
             quota_switch = False
-            switch_label = ""
             quota_error = result is not None and result.status == "failed" and classify_handoff(provider, result)[1]
             if quota_error or (quota_detail and is_quota_failure(quota_detail)):
                 provider_now = self.store.ensure(project.id).provider
@@ -2774,17 +2766,16 @@ class RootAgentEngine:
                                        "commandExecution", "fileChange", "dynamicToolCall", "mcpToolCall", "nativeToolCall"
                                    } for e in result.events)
                 )
-                if can_retry and provider_now in DS_PROVIDERS:
-                    quota_switch = await self._auto_switch_ds_channel(project, quota_detail)
-                    switch_label = "当前渠道额度受限，已切换渠道重试"
-                elif can_retry and provider_now in QUOTA_FALLBACKS:
-                    quota_switch = await self._auto_switch_kimi_provider(project, quota_detail)
-                    switch_label = "Kimi 额度受限，已切换助手重试"
+                if can_retry and timing.first_tool is None:
+                    quota_switch = await self._auto_switch_quota(project, quota_detail, obs)
             if quota_switch:
                 channel_retried = True
-                self._update_progress(project.id, label=switch_label, detail="")
-                return await execute(text)
-            if not pinned_thread_id and not starting_handoff and not channel_retried and quota_detail and is_vision_failure(quota_detail):
+                if not handoff_round_is_active():
+                    return interrupted_handoff()
+                return await execute(self._handoff_public_context(project, text, provider_now))
+            if (not pinned_thread_id and not starting_handoff and not channel_retried
+                    and is_vision_failure(quota_detail)
+                    and backend_channel(self.settings, provider, project.context) != "openrouter"):
                 # A text-only model rejected image input. Switching billing
                 # channel cannot help (the model still cannot see), so move
                 # the project to a vision-capable execution provider.
@@ -2872,7 +2863,7 @@ class RootAgentEngine:
         try:
             root, result = await execute(trigger)
         except (ProjectLeadRuntimeError, OSError) as exc:
-            if pinned_thread_id:
+            if pinned_thread_id or channel_retried:
                 raise
             failure_detail = str(exc)
             quota_override = is_quota_failure(failure_detail)
@@ -2883,7 +2874,7 @@ class RootAgentEngine:
             # Retain the adapter's bounded native retries and its successful
             # result. Interrupted/declined turns and normal task failures stay
             # with their provider; only structured infrastructure errors move.
-            if not pinned_thread_id and result.status == "failed":
+            if not pinned_thread_id and not channel_retried and result.status == "failed":
                 eligible, quota_error = classify_handoff(self.store.ensure(project.id).provider, result)
                 failure_detail = _turn_failure_detail(result) or ""
                 quota_override = (
@@ -2926,12 +2917,16 @@ class RootAgentEngine:
 
         marker = (project.context or {}).get("quota_failover")
         original = marker.get("original_provider") if isinstance(marker, dict) else None
-        if not original or original == HANDOFF_TARGET:
+        # Older takeovers always ran on Kimi. An explicit reverse takeover
+        # keeps the same recovery condition without changing who may start one.
+        temporary = marker.get("temporary_provider", HANDOFF_TARGET) if original else None
+        if (not original or original not in self.lead_runtime_registry.available_providers()
+                or not temporary):
             return
-        if unusable_backend(self.session, original, None, marker.get("original_model")) is not None:
+        if unusable_backend(self.session, original, marker.get("original_channel"), marker.get("original_model")) is not None:
             return
         durable = self.store.ensure(project.id)
-        if durable.provider != HANDOFF_TARGET:
+        if durable.provider != temporary:
             # An explicit user switch already restored the provider; only the
             # stale marker needs removal.
             context = {**(project.context or {})}
@@ -2941,10 +2936,16 @@ class RootAgentEngine:
             self.session.add(project)
             self.session.commit()
             return
+        round_id = durable.active_history_round_id
         with _ROOT_THREADS_GUARD:
             handle = _ROOT_THREADS.get(project.id)
         if handle is not None:
             await self._release_root(project.id, handle.runtime)
+            self.session.refresh(durable)
+            self.session.refresh(project)
+            if (durable.provider != temporary or durable.active_history_round_id != round_id
+                    or project.id in _ROOT_STOPS or project.id in _PROJECT_RESETTING):
+                raise ProjectThreadChangedError("项目执行已变化，取消本次回切。")
         previous = durable.provider
         durable.provider = original
         durable.native_thread_id = None
@@ -2954,6 +2955,10 @@ class RootAgentEngine:
         durable.updated_at = _now()
         context = {**(project.context or {})}
         context.pop("quota_failover", None)
+        if original in DS_PROVIDERS and "original_choice" in marker:
+            _, restored = changed_model_context(self.settings, original, context, marker["original_choice"])
+            if restored is not None:
+                context = restored
         context["execution_provider"] = original
         context["project_lead_provider"] = original
         project.context = context
@@ -2966,38 +2971,28 @@ class RootAgentEngine:
             "Temporary quota failover reverted after quota recovery",
             {"from_provider": previous, "to_provider": original},
         )
-        self.session.commit()
-        await self._publish_quota_restore(project, original)
-
-    async def _publish_quota_restore(self, project, original_provider: str) -> None:
-        """User-visible card confirming the automatic revert to the original."""
-
-        if self.feishu_bridge is None or not project.feishu_chat_id:
-            return
-        label = self.lead_runtime_registry.display_name(original_provider)
-        key = f"quota-restore:{project.id}:{datetime.now().astimezone().date().isoformat()}"
-        await deliver_card(
-            self.service, self.feishu_bridge, dedupe_key=key,
-            recipient_id=project.feishu_chat_id, recipient_type="chat_id",
-            intent_type="report",
-            card=build_content_card(
-                f"[{self._project_display_name(project)}] 配额已恢复，已自动切回原助手",
-                f"原助手 {label} 的配额已恢复，本项目已自动切回 `{original_provider}`，"
-                "可继续直接使用。\n临时接管期间由 Kimi 完成的工作与记录均已保留。",
-                color="green",
-            ), project_id=project.id, projection_key=key, subject_type="root_agent",
-            subject_id=project.id, lifecycle_status="published", resulting_state="running",
+        label = self.lead_runtime_registry.display_name(original)
+        substitute = self.lead_runtime_registry.display_name(previous)
+        notice = self._stage_switch_notice(
+            project, f"quota-restore:{original}",
+            f"[{self._project_display_name(project)}] 已自动切回 {label}",
+            f"{label} 已恢复可用。临时接管期间由 {substitute} 完成的工作与记录均已保留。",
+            color="green",
         )
+        self.session.commit()
+        await self._send_switch_notice(notice)
 
-    def _handoff_public_context(self, project, trigger):
+    def _handoff_public_context(self, project, trigger, previous=None):
         # Only the current project's public management history, never native
         # rollouts, reasoning, tool output or another project's conversations.
         history = reversed(self.service.get_project_history_rounds(project.id, limit=5, newest_first=True))
         public = [{"instructions": row.user_instructions,
                    "report": row.report_content if row.report_ref else "",
                    "report_status": row.report_status} for row in history]
+        intro = (f"MAC 自动接管：原 {worker_display(previous)} 执行已停止。请在新会话接续同一项目。\n"
+                 if previous else "MAC 自动接管：原 Codex 执行已停止。你在新的 Kimi 会话中接续同一项目。\n")
         return (
-            "MAC 自动接管：原 Codex 执行已停止。你在新的 Kimi 会话中接续同一项目。\n"
+            intro +
             "先只读核实当前工作区、已完成工作和公开状态；不得重复已完成的外部或不可逆操作。"
             "不确定某项操作是否完成时先核查，无法核查就提问。用户原话优先于旧报告和 Owner 转述。\n"
             f"工作区：{project.workspace_path}\n"
@@ -3034,117 +3029,100 @@ class RootAgentEngine:
 
         name = model.strip() if isinstance(model, str) else None
         configured = lead_backend_model(self.settings, provider, project.context)
-        return provider, backend_channel(self.settings, provider, project.context), configured or name
+        model_id = (name or configured) if provider == HANDOFF_SOURCE else (configured or name)
+        return provider, backend_channel(self.settings, provider, project.context), model_id
 
     def _backend_unavailable(self, provider, channel):
         # Both alternate_model and quota_fallback select the Flash instance.
         from mac_system.agents.ds_models import ds_model_name
         return unusable_backend(self.session, provider, channel, ds_model_name("flash")) is not None
 
-    async def _auto_switch_ds_channel(self, project, quota_detail: str) -> bool:
-        """Move a Claude/DSH project to another configured billing channel.
-
-        Runs inside the project turn lock after a quota/billing failure, which
-        occurs before any model output. Persists the new channel like ``/model``
-        (fresh native thread) and notifies the user; never silently changes
-        billing. Returns False when no alternate channel is usable.
-        """
-
-        provider = self.store.ensure(project.id).provider
-        if provider not in DS_PROVIDERS:
+    async def _auto_switch_quota(self, project, detail, observed):
+        """Choose one eligible replacement. Codex-origin handoffs use run_handoff."""
+        provider, channel, model = observed
+        if channel == "openrouter":
+            return False
+        if provider not in DS_PROVIDERS and provider not in QUOTA_FALLBACKS:
             return False
         self.session.expire_all()
         project = self.service.require_project(project.id)
-        old_choice = selected_model(provider, project.context)
-        replacement = alternate_model(
-            self.settings, provider, project.context, self._backend_unavailable,
-        )
-        if replacement is None:
-            await self._publish_ds_quota_alert(project, provider, quota_detail, None)
+        row = self.store.ensure(project.id)
+        if row.provider != provider:
             return False
+        round_id = row.active_history_round_id
+        registered = self.lead_runtime_registry.available_providers()
+        context = dict(project.context or {})
+        alternate = (alternate_model(self.settings, provider, context, self._backend_unavailable)
+                     if provider in DS_PROVIDERS else None)
+        if alternate:
+            choice, context = alternate
+            target = provider
+        elif (self.settings.project_lead_failover_provider == HANDOFF_TARGET
+              and HANDOFF_SOURCE in registered
+              and not unusable_backend(self.session, *self._backend_observation(project, HANDOFF_SOURCE))):
+            target, choice = HANDOFF_SOURCE, None
+        else:
+            replacement = quota_fallback(self.settings, provider, registered, context, self._backend_unavailable)
+            if replacement is None:
+                if provider in DS_PROVIDERS:
+                    await self._publish_ds_quota_alert(project, provider, detail, None)
+                else:
+                    await self._publish_switch_notice(
+                        project, f"quota-unavailable:{provider}", "助手额度或并发受限",
+                        f"{worker_display(provider)} 已受限，当前没有可用的接管助手。本轮已停止。",
+                    )
+                return False
+            target, _, context = replacement
+            choice = selected_model(target, context)
+
         with _ROOT_THREADS_GUARD:
             handle = _ROOT_THREADS.get(project.id)
         if handle is not None:
             await self._release_root(project.id, handle.runtime)
-        self.store.clear_native_thread(project.id)
-        new_choice, next_context = replacement
+        # A stop or a human switch may have won while the old writer was closing.
+        self.session.refresh(row)
+        self.session.refresh(project)
+        if (row.provider != provider or row.active_history_round_id != round_id
+                or project.id in _ROOT_STOPS or project.id in _PROJECT_RESETTING):
+            raise ProjectThreadChangedError("项目执行已变化，取消本次接管。")
+        context = dict(project.context or {})
+        if choice:
+            _, updated = changed_model_context(self.settings, target, context, choice)
+            if updated is not None:
+                context = updated
+        if unusable_backend(self.session, target, backend_channel(self.settings, target, context),
+                            lead_backend_model(self.settings, target, context)):
+            return False
+
+        now = _now()
+        marker = dict((project.context or {}).get("quota_failover") or {
+            "original_provider": provider, "original_channel": channel, "original_model": model,
+            "original_choice": selected_model(provider, project.context),
+        })
+        marker.update(temporary_provider=target, switched_at=now.isoformat())
+        row.provider, row.native_thread_id, row.provider_handoff = target, None, None
+        row.active_turn_id = None
+        row.last_error = None
+        row.updated_at = project.updated_at = now
         project.context = {
-            **next_context,
-            "root_thread_reset_pending": True,
+            **context, "execution_provider": target, "project_lead_provider": target,
+            "quota_failover": marker,
         }
-        project.updated_at = _now()
-        self.session.add(project)
+        self.session.add_all([project, row])
         await self.service.log_event(
-            project.id,
-            "WARNING",
-            "DS channel auto-switched after quota exhaustion",
-            {
-                "provider": provider,
-                "previous_choice": old_choice,
-                "new_choice": new_choice,
-                "quota_detail": redact_text(quota_detail)[:300],
-                "old_thread_reset": True,
-            },
+            project.id, "WARNING", "Temporary quota takeover",
+            {"from_provider": provider, "to_provider": target, "choice": choice,
+             "original_provider": marker["original_provider"], "history_round_id": round_id},
+        )
+        target_label = worker_display(target) + (f"（{choice}）" if choice else "")
+        notice = self._stage_switch_notice(
+            project, f"quota-takeover:{target}:{choice or 'default'}",
+            f"[{self._project_display_name(project)}] {target_label} 临时接管",
+            f"{worker_display(provider)} 的额度或并发受限。{target_label} 将接续未完成的工作。"
+            "原选择已保留，确认恢复可用后在下一轮切回。",
         )
         self.session.commit()
-        await self._publish_ds_quota_alert(project, provider, quota_detail, new_choice)
-        return True
-
-    async def _auto_switch_kimi_provider(self, project, quota_detail: str) -> bool:
-        """Move a Kimi project to a DS assistant with a usable billing channel.
-
-        Runs inside the project turn lock after a quota/concurrency failure,
-        which occurs before any model output. Persists the switch like an
-        explicit ``/agent`` choice (the project stays on the new assistant)
-        and notifies the user; never silently changes assistants.
-        """
-
-        provider = self.store.ensure(project.id).provider
-        if provider not in QUOTA_FALLBACKS:
-            return False
-        self.session.expire_all()
-        project = self.service.require_project(project.id)
-        replacement = quota_fallback(
-            self.settings, provider, self.lead_runtime_registry.available_providers(),
-            project.context, self._backend_unavailable,
-        )
-        if replacement is None:
-            await self._publish_kimi_quota_alert(project, quota_detail, None)
-            return False
-        with _ROOT_THREADS_GUARD:
-            handle = _ROOT_THREADS.get(project.id)
-        if handle is not None:
-            await self._release_root(project.id, handle.runtime)
-        durable = self.store.ensure(project.id)
-        previous = durable.provider
-        target, target_channel, context = replacement
-        durable.provider = target
-        durable.native_thread_id = None
-        durable.provider_handoff = None
-        durable.restart_recovery_pending = False
-        durable.last_error = None
-        durable.updated_at = _now()
-        project.context = {
-            **context,
-            "execution_provider": target,
-            "project_lead_provider": target,
-        }
-        project.updated_at = _now()
-        self.session.add(durable)
-        self.session.add(project)
-        await self.service.log_event(
-            project.id,
-            "WARNING",
-            "Lead provider auto-switched after Kimi quota exhaustion",
-            {
-                "from_provider": previous,
-                "to_provider": target,
-                "channel": target_channel,
-                "quota_detail": redact_text(quota_detail)[:300],
-            },
-        )
-        self.session.commit()
-        await self._publish_kimi_quota_alert(project, quota_detail, target)
+        await self._send_switch_notice(notice)
         return True
 
     async def _auto_switch_vision_provider(self, project, vision_detail: str) -> bool:
@@ -3207,19 +3185,23 @@ class RootAgentEngine:
             # The durable outbox owns delivery. A network error cannot undo a switch.
             logger.warning("Switch notice delivery failed: %s", notice.id, exc_info=True)
 
-    async def _publish_switch_notice(self, project, event, title, body):
+    def _stage_switch_notice(self, project, event, title, body, *, color="orange"):
         if not project.feishu_chat_id:
             return
         row = self.store.ensure(project.id)
         turn = row.active_history_round_id or row.active_turn_id or generate_id("switch")
         key = f"{event}:{project.id}:{turn}"
-        notice = self.service.enqueue_notification(
-            dedupe_key=key, project_id=project.id, recipient_id=project.feishu_chat_id,
+        return self.service.enqueue_notification(
+            dedupe_key=key, project_id=project.id, recipient_id=project.feishu_chat_id, commit=False,
             recipient_type="chat_id", intent_type="report",
-            payload={"card": build_content_card(title, body, color="orange"),
+            payload={"card": build_content_card(title, body, color=color),
                      "projection_key": key, "subject_type": "root_agent", "subject_id": project.id,
                      "lifecycle_status": "published", "resulting_state": "running"},
         )
+
+    async def _publish_switch_notice(self, project, event, title, body):
+        notice = self._stage_switch_notice(project, event, title, body)
+        self.session.commit()
         await self._send_switch_notice(notice)
 
     async def _publish_vision_alert(self, project, vision_detail, new_provider):
@@ -3241,25 +3223,6 @@ class RootAgentEngine:
                 "\n请稍后重试，或在该项目发送 `/agent` 手动切换到支持图片的助手。"
             )
         await self._publish_switch_notice(project, f"vision-alert:{new_provider}", title, body)
-
-    async def _publish_kimi_quota_alert(self, project, quota_detail, new_provider):
-        """User-visible card for a Kimi quota failure and any automatic switch."""
-
-        if new_provider is not None:
-            title = f"[{self._project_display_name(project)}] Kimi 额度受限，已自动切换助手"
-            body = (
-                f"Kimi 返回额度/并发错误（{_compact_text(redact_text(quota_detail), limit=300)}）。"
-                f"已自动切换到 `{new_provider}`（deepseek-v4-flash），本轮正在新助手上重试，无需操作。"
-                "\n本项目之后继续使用新助手，不会自动切回；如需换回 Kimi，发送 `/agent kimi`。"
-            )
-        else:
-            title = f"[{self._project_display_name(project)}] Kimi 额度受限告警"
-            body = (
-                f"Kimi 返回额度/并发错误（{_compact_text(redact_text(quota_detail), limit=300)}），"
-                "且没有其他已配置可用渠道的助手。"
-                "\n请稍后重试，或在该项目发送 `/agent claude` / `/agent dsh` 手动切换。"
-            )
-        await self._publish_switch_notice(project, f"kimi-quota-alert:{new_provider}", title, body)
 
     async def _publish_ds_quota_alert(self, project, provider, quota_detail, new_choice):
         """User-visible billing alert; also the record of an automatic switch."""
@@ -5862,6 +5825,7 @@ class RootAgentEngine:
                     "fileChange",
                     "dynamicToolCall",
                     "mcpToolCall",
+                    "nativeToolCall",
                     "webSearch",
                     "collabAgentToolCall",
                     "subAgentActivity",

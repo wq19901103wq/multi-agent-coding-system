@@ -1,5 +1,6 @@
 import json
 import shutil
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -85,6 +86,74 @@ def settings():
     return SimpleNamespace(anthropic_base_url=check.ARK + "/", deepseek_base_url=check.ARK,
                            anthropic_auth_token="fixture", anthropic_api_key=None,
                            deepseek_api_key="fixture", pi_bin="pi", kimi_bin="kimi")
+
+
+@pytest.fixture
+def openrouter(monkeypatch):
+    module = SimpleNamespace(read_key=Mock(return_value="test-key"),
+                             free_models=Mock(return_value=["example/model:free"]))
+    monkeypatch.setitem(sys.modules, "mac_system.agents.openrouter", module)
+    return module
+
+
+def test_openrouter_requires_explicit_binding(settings, openrouter):
+    assert check.snapshot(settings, {}, {}, {}, "first")["channels"] == {}
+    settings.openrouter_key_file = None
+    assert check.snapshot(settings, {}, {}, {}, "second")["channels"] == {}
+    openrouter.read_key.assert_not_called()
+    openrouter.free_models.assert_not_called()
+
+
+def test_openrouter_without_key_skips_fetch(settings, openrouter, tmp_path):
+    settings.openrouter_key_file = tmp_path / "unused"
+    openrouter.read_key.return_value = None
+    report = check.snapshot(settings, {}, {}, {}, "initial")
+    assert report["channels"]["openrouter"]["status"] == "unverified"
+    assert "models" not in report["channels"]["openrouter"]
+    openrouter.read_key.assert_called_once_with(settings)
+    openrouter.free_models.assert_not_called()
+
+
+def test_openrouter_is_only_a_channel(settings, openrouter, monkeypatch, tmp_path):
+    profiles = {"dsh": {"models": ["existing"]}}
+    monkeypatch.setattr(check, "ds_catalog", lambda *args: ["existing"])
+    legacy = {"workers": {"dsh": {"source": "provider", "models": ["old"]}}}
+    baseline = check.snapshot(settings, profiles, profiles, legacy, "initial")
+    settings.openrouter_key_file = tmp_path / "unused"
+    report = check.snapshot(settings, profiles, profiles, legacy, "initial")
+    row = report["channels"].pop("openrouter")
+    assert report == baseline
+    assert row["models"] == ["example/model:free"] and row["status"] == "ok"
+    assert row["workers"] == row["choices"] == row["missing"] == []
+    assert "test-key" not in json.dumps(row)
+    openrouter.free_models.assert_called_once_with("test-key")
+
+
+def test_openrouter_retains_catalog_on_failure_and_rebaselines_on_key_change(
+    settings, openrouter, tmp_path,
+):
+    settings.openrouter_key_file = tmp_path / "unused"
+    first = check.snapshot(settings, {}, {}, {}, "first")
+    openrouter.free_models.return_value = ["example/added:free"]
+    second = check.snapshot(settings, {}, {}, first, "second")
+    cached = second["channels"]["openrouter"]
+    assert cached["last_change"]["added"] == ["example/added:free"]
+
+    openrouter.free_models.side_effect = TimeoutError("private error detail")
+    failed = check.snapshot(settings, {}, {}, second, "offline")
+    row = failed["channels"]["openrouter"]
+    assert row["status"] == "unverified" and row["error"] == "TimeoutError"
+    for field in ("models", "scope", "last_change", "checked_at"):
+        assert row[field] == cached[field]
+
+    openrouter.read_key.return_value = "replacement-key"
+    openrouter.free_models.side_effect = None
+    openrouter.free_models.return_value = ["example/new:free"]
+    fresh = check.snapshot(settings, {}, {}, failed, "changed")
+    row = fresh["channels"]["openrouter"]
+    assert row["models"] == ["example/new:free"] and row["scope"] != cached["scope"]
+    assert "last_change" not in row and fresh["workers"] == {}
+    assert "replacement-key" not in json.dumps(fresh)
 
 
 def test_same_channel_shared_only_on_same_account(settings, monkeypatch):

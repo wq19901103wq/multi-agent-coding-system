@@ -212,16 +212,19 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
   关键词路由或在 adapter 内静默 fallback。provider 的原生事件与审批必须由 adapter 映射到 MAC 的
   公共事件和交互边界。
 - 用户明确固定项目执行助手时，可在项目 context 设置 `execution_provider`。该项目的
-  新 Lead 会话、独立 Owner 和旧外部 CLI 目录/调用均以这一 provider 为首选，且 Lead 仍禁用
-  自动跨 provider 故障接管；未设置的项目仍沿用现有配置。独立 Owner 是例外：它在本次只读
+  新 Lead 会话、独立 Owner 和旧外部 CLI 目录/调用均以这一 provider 为首选。用户已授权的
+  故障接管适用于明确选过助手的项目。独立 Owner 在本次只读
   审阅的通道故障时仍可按故障接管顺序换道并公开通知，但不会把固定项写回项目，也不改变
   Root/CLI 的 provider。已有会话必须先确认旧 runtime 及写入子进程停止，显式归档接管记录并
   清除旧 provider 的 native thread ID，不能把旧 ID 交给另一 provider 续接。
 
 ### 用户授权的故障接管
 
-- `PROJECT_LEAD_FAILOVER_PROVIDER=kimi_code` 显式启用一次 Codex → Kimi 接管，默认留空。
-  一次指每个 Codex 执行周期；用户明确切回 Codex 后，旧接管记录归档，不阻挡新的故障接管。
+- `PROJECT_LEAD_FAILOVER_PROVIDER=kimi_code` 显式启用 Codex → Kimi 接管，默认留空。
+  开启后 Kimi 明确遇到并发或额度拒绝时，宿主也可临时交给可用的 Codex。Claude Code 和 DSH
+  使用 DeepSeek 时优先找可用备用渠道，没有时可交给 Codex。每轮最多切换一次。
+  宿主按实例标记不可用，保留原选择并公开接管。检测到原实例成功或用户手动恢复后，在下一轮切回。
+  用户重新选择助手或模型会取消原回切计划。工具已执行的请求不得直接重放。
   同一开关也覆盖独立 Owner 审阅：runtime 构造、模型调用超时、连接失败或原生重试耗尽时，
   确认旧进程停止后，按「项目 `execution_provider`（或 `PROJECT_OWNER_PROVIDER`）→
   `PROJECT_LEAD_FAILOVER_PROVIDER` → 其余已注册 Owner provider」的顺序换道，每个 provider
@@ -238,7 +241,7 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
   工作区与完成状态，不重复已完成的外部或不可逆操作。
 - `KimiWireThread` 使用 Kimi CLI 原生 Wire 1.3、持久 session、工具、steer/cancel、审批和
   提问能力；不启用 `--yolo`。接管通知和最终答案走 outbox，答案发送失败只补发已保存结果。
-  服务重启复用同一 Kimi UUID；接管后的项目继续使用 Kimi，不自动切回或循环切换。
+  服务重启复用同一 Kimi UUID。一般连接故障接管继续使用 Kimi，额度临时接管按原实例状态回切。
 - 此能力覆盖 Project Lead provider 故障，不替代 MAC 宿主的进程监护，也不保证全局网络故障
   时备用模型可用。备用失败原样展示；Project Owner 仍使用其独立后端。
 
@@ -261,6 +264,8 @@ Claude Code 执行轮以当前会话的真人请求原生结果为依据。普�
 渠道（channel）只挂在 Claude Code 和 DSH 两个执行助手下，是计费账户而非执行者：
 
 - `deepseek` 官方（`api.deepseek.com/anthropic`）与 `volcengine` 火山方舟（ark coding 端点）。
+- `openrouter` 仅供 Claude Code 手动选择。固定使用 OpenRouter Messages 端点和免费模型清单。
+  限流、额度及图片能力错误均不触发付费替换。巡检按账号区分免费目录，密钥文件通过 `OPENROUTER_KEY_FILE` 指定。
 - 官方渠道优先用绑定官方端点的 `DEEPSEEK_API_KEY`，也可使用独立的 `ANTHROPIC_*` 官方配置。显式密钥属于火山或其他端点时，禁止转发给官方渠道。没有显式密钥时 DSH 可使用原生凭据存储。
 - 无显式 `/model` 选择时，默认渠道由 `.env` 的 base URL 域名推断，推断只发生在
   `ds_models.effective_channel()` 这一个入口。
@@ -269,7 +274,7 @@ Claude Code 执行轮以当前会话的真人请求原生结果为依据。普�
 模型选择按助手分两类，持久化在 `project.context`：
 
 - Codex：真·模型选择（gpt-6.x 目录），key 为 `lead_model`，内置默认 `gpt-6.2-sol`。
-- Claude/DSH：模型恒为 `deepseek-v4-{flash,pro}`（`ds_models.ds_model_name()` 派生），
+- Claude/DSH：DeepSeek 模型为 `deepseek-v4-{flash,pro}`，Claude 的 OpenRouter 选项由 `openrouter.MODELS` 映射至原生 ID。
   选择的实际是"渠道+规格"组合，持久化为两个 key：`lead_channel_{provider}` 与
   `lead_size_{provider}`；两 key 缺失表示"助手默认接口和模型"（由 `.env` 决定）。
   旧组合 key `lead_model_{provider}` 已废弃：`ds_models.read_ds_selection()` 读取端兼容，
@@ -277,7 +282,7 @@ Claude Code 执行轮以当前会话的真人请求原生结果为依据。普�
   `scripts/migrate_ds_selection_keys.py --apply` 一次性迁完。
 - 飞书选项卡上的 `"{channel}-{size}"` 只是边界线格式（选项 id），不进存储；
   解析与构造只允许走 `ds_models.parse_ds_choice()` / `compose_ds_choice()` 这一对 API，
-  `selection_to_choice()` 负责存储态到线格式的转换。`DS_MODELS` 是渠道、规格的唯一映射。
+  `selection_to_choice()` 负责存储态到线格式的转换。`DS_MODELS` 只映射 DeepSeek 渠道和规格。
 - Kimi 不支持 `/model`。外部 CLI 任务 provider 的模型不在此机制内，固定于各自配置。
 
 ## 生命周期

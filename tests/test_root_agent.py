@@ -2554,6 +2554,38 @@ async def test_quota_failover_stays_taken_over_while_original_marked(root_contex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovered", [False, True])
+async def test_temporary_codex_respects_original_kimi_availability(root_context, recovered):
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    project.context = {
+        **project.context, "execution_provider": "codex", "project_lead_provider": "codex",
+        "quota_failover": {"original_provider": "kimi_code", "temporary_provider": "codex",
+                           "original_model": "kimi-code/k3.1-pro"},
+    }
+    session.commit()
+    engine.store.set_native_thread(project.id, "temporary-codex-thread")
+    record_backend_status(session, "kimi_code", None, "quota_exhausted", "concurrency")
+    if recovered:
+        record_backend_status(session, "kimi_code", None, "ok", model="kimi-code/k3.1-pro")
+    await engine._maybe_restore_quota_failover(project)
+    row = engine.store.ensure(project.id)
+    assert row.provider == project.context["execution_provider"] == ("kimi_code" if recovered else "codex")
+    assert row.native_thread_id == (None if recovered else "temporary-codex-thread")
+    assert bool(project.context.get("quota_failover")) is not recovered
+    notices = session.exec(select(NotificationOutbox)).all()
+    if recovered:
+        assert len(notices) == 1 and notices[0].status == "pending"
+        assert "已自动切回 Kimi" in str(notices[0].payload)
+        assert "由 Codex 完成" in str(notices[0].payload)
+    else:
+        assert not notices
+
+
+@pytest.mark.asyncio
 async def test_quota_failover_restores_after_original_mark_cleared(root_context, monkeypatch):
     """A cleared mark is a probe of recovery: the takeover reverts to the
     original provider on the next turn with a fresh thread and a notice."""

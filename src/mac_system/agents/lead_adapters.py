@@ -1,6 +1,7 @@
 """Register built-in coding agents and map project settings to their native clients."""
 from __future__ import annotations
 
+from mac_system.agents import openrouter
 from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
 from mac_system.agents.codex_adapter import build_codex, codex_models, handoff_error
 from mac_system.agents.ds_models import (
@@ -73,6 +74,7 @@ def build_claude(settings, context):
         claude_bin=settings.claude_bin, cwd=context.cwd, tools=list(context.tools),
         event_handler=context.event_handler, server_request_handler=context.server_request_handler,
         model=model, env=env,
+        setting_sources=[] if env.get("ANTHROPIC_BASE_URL") == openrouter.BASE else None,
         append_system_prompt=(
             _DELEGATION_GUIDANCE if context.multi_agent_mode == "proactive" else None
         ),
@@ -110,7 +112,13 @@ def selected_model(provider, context):
 
 async def lead_models(settings, provider, cwd):
     if provider in DS_PROVIDERS:
-        return ds_model_catalog(settings)
+        models = ds_model_catalog(settings)
+        if provider == "claude_code" and openrouter.read_key(settings):
+            models.extend({
+                "model": f"openrouter-{alias}", "displayName": f"OpenRouter · {name}",
+                "description": "免费入口，可能限流。仅手动选择，不自动切到付费渠道。",
+            } for alias, name in openrouter.MODELS.items())
+        return models
     if provider == CodexAppServerThread.provider_id:
         return await codex_models(settings, cwd)
     raise RuntimeError("当前执行助手不支持 /model；不会替你切换执行助手。")
@@ -120,6 +128,8 @@ def changed_model_context(settings, provider, context, choice):
     """Validate before detaching. None means keep the existing native session."""
     old = selected_model(provider, context)
     updated = dict(context or {})
+    if choice and choice.startswith("openrouter-") and provider != "claude_code":
+        raise RuntimeError("请先切换到 Claude Code 再选择 OpenRouter 免费模型。")
     if provider in DS_PROVIDERS:
         selection = parse_ds_choice(choice) if choice else (None, None)
         if selection is None:
@@ -168,7 +178,9 @@ def backend_channel(settings, provider, context):
 
 def lead_backend_model(settings, provider, context):
     if provider in DS_PROVIDERS:
-        _, size = read_ds_selection(context, provider)
+        channel, size = read_ds_selection(context, provider)
+        if channel == "openrouter":
+            return openrouter.MODELS[size]
         if size:
             return ds_model_name(size)
         return settings.claude_model if provider == ClaudeCodeThread.provider_id else None

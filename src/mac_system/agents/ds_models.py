@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from mac_system.agents import openrouter
+
 
 DS_PROVIDERS = {"claude_code", "dsh"}
 DS_CHANNELS = ("deepseek", "volcengine")
@@ -47,6 +49,10 @@ def read_ds_selection(context: dict | None, provider: str) -> tuple[str | None, 
     context = context or {}
     channel = context.get(channel_context_key(provider))
     size = context.get(size_context_key(provider))
+    if channel == "openrouter":
+        if provider != "claude_code" or size not in openrouter.MODELS:
+            raise RuntimeError("无效的 OpenRouter 免费模型设置。")
+        return channel, size
     if channel in DS_CHANNELS:
         return channel, size if size in DS_SIZES else "flash"
     parsed = parse_ds_choice(context.get(model_context_key(provider)))
@@ -70,7 +76,8 @@ def write_ds_selection(
         context.pop(channel_context_key(provider), None)
         context.pop(size_context_key(provider), None)
         return context
-    if channel not in DS_CHANNELS or size not in DS_SIZES:
+    if (parse_ds_choice(f"{channel}-{size}") != (channel, size)
+            or (channel == "openrouter" and provider != "claude_code")):
         raise RuntimeError(f"未知 DS 渠道/规格组合：{channel}-{size}")
     context[channel_context_key(provider)] = channel
     context[size_context_key(provider)] = size
@@ -107,6 +114,10 @@ def parse_ds_choice(choice: str | None) -> tuple[str, str] | None:
 
     if choice and choice in DS_MODELS:
         return DS_MODELS[choice]
+    if choice and choice.startswith("openrouter-"):
+        alias = choice.removeprefix("openrouter-")
+        if alias in openrouter.MODELS:
+            return "openrouter", alias
     return None
 
 
@@ -114,7 +125,7 @@ def compose_ds_choice(channel: str, size: str) -> str:
     """The single place that builds a persisted DS choice string."""
 
     choice = f"{channel}-{size}"
-    if choice not in DS_MODELS:
+    if parse_ds_choice(choice) != (channel, size):
         raise RuntimeError(f"未知 DS 渠道/规格组合：{choice}")
     return choice
 
@@ -246,6 +257,8 @@ def alternate_channel(
     """
 
     current = effective_channel(settings, provider, choice)
+    if current == "openrouter":
+        return None
     candidates = []
     try:
         official_usable = bool(official_ds_key(settings)) or provider == "dsh"
@@ -268,6 +281,8 @@ def ds_model_runtime(settings, provider: str, choice: str) -> tuple[str, dict[st
     if parsed is None:
         raise RuntimeError("未知 DS 模型选项，请发送 `/model` 选择渠道和型号。")
     channel, size = parsed
+    if channel == "openrouter":
+        return openrouter.runtime(settings, provider, size)
     model = ds_model_name(size)
     if channel == "volcengine":
         if not settings.volcengine_api_key:

@@ -71,6 +71,8 @@ def takeover(root_context, monkeypatch):
 
         async def run_turn(self, text):
             calls.append((self.provider, 'run', text))
+            if control.get("after_tool") == self.provider:
+                engine._turn_timings["proj-root"].first_tool = 1
             outcome = control[self.provider]
             if isinstance(outcome, Exception):
                 raise outcome
@@ -425,3 +427,92 @@ async def test_switch_alert_replay_is_scoped_to_round_and_target(takeover):
     assert len(bridge.cards) == 3
     rows = session.exec(select(NotificationOutbox)).all()
     assert len(rows) == 3 and all(row.status == "sent" and row.attempt_count == 1 for row in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [False, True])
+async def test_kimi_quota_hands_off_to_codex_once(takeover, marked):
+    from mac_system.core.provider_status import record_backend_status, unusable_backend
+
+    session, engine, calls, control = takeover
+    project = session.get(Project, "proj-root")
+    project.context = {**project.context, "execution_provider": "kimi_code"}
+    session.commit()
+    engine.store.ensure(project.id, provider="kimi_code")
+    detail = "403 - You've reached your concurrent request limit."
+    control.update(kimi_code=ProjectLeadRuntimeError(detail), codex="completed")
+    if marked:
+        record_backend_status(session, "kimi_code", None, "quota_exhausted", detail)
+    result = await engine.run(project.id, "继续未完成的对照")
+    assert result.status == "completed"
+    assert unusable_backend(session, "kimi_code", None)
+    assert calls.index(("kimi_code", "close")) < calls.index(("codex", "build"))
+    runs = [c for c in calls if c[1] == "run"]
+    assert [c[0] for c in runs] == (["codex"] if marked else ["kimi_code", "codex"])
+    assert "继续未完成的对照" in runs[-1][2] and "不得重复" in runs[-1][2]
+    marker = project.context["quota_failover"]
+    assert (marker["original_provider"], marker["temporary_provider"]) == ("kimi_code", "codex")
+    assert engine.store.ensure(project.id).provider == project.context["execution_provider"] == "codex"
+    notice = session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key.startswith("quota-takeover:"))).one()
+    assert notice.status == "sent" and notice.attempt_count == 1
+    assert session.exec(select(ProjectHistoryRound)).one().report_ref
+    if marked:
+        await engine.set_lead_provider(project.id, "codex")
+    else:
+        await engine.set_lead_model(project.id, "gpt-6.3-astra")
+    assert "quota_failover" not in project.context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_quota_target_failure_never_cycles(takeover, blocked):
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine, calls, control = takeover
+    project = session.get(Project, "proj-root")
+    project.context = {**project.context, "execution_provider": "kimi_code"}
+    session.commit()
+    engine.store.ensure(project.id, provider="kimi_code")
+    control["kimi_code"] = ProjectLeadRuntimeError("You have exceeded the weekly usage quota")
+    if blocked:
+        record_backend_status(session, "codex", None, "quota_exhausted", model="gpt-6.2-sol")
+    with pytest.raises(ProjectLeadRuntimeError):
+        await engine.run(project.id, "继续")
+    runs = [c[0] for c in calls if c[1] == "run"]
+    assert runs == (["kimi_code"] if blocked else ["kimi_code", "codex"])
+
+
+@pytest.mark.asyncio
+async def test_exhausted_ds_channel_can_reach_codex_and_keeps_original_choice(takeover):
+    from mac_system.core.provider_status import record_backend_status
+    from tests.test_ds_models import settings
+
+    session, engine, _, _ = takeover
+    engine.settings = settings(PROJECT_LEAD_FAILOVER_PROVIDER="kimi_code", VOLCENGINE_API_KEY=None)
+    engine.store.ensure("proj-root", provider="dsh")
+    project = session.get(Project, "proj-root")
+    project.context = {**project.context, "lead_channel_dsh": "deepseek", "lead_size_dsh": "pro"}
+    session.commit()
+    observed = engine._backend_observation(project, "dsh")
+    record_backend_status(session, *observed[:2], "quota_exhausted", model=observed[2])
+    assert await engine._auto_switch_quota(project, "quota exceeded", observed)
+    marker = project.context["quota_failover"]
+    assert marker["original_choice"] == "deepseek-pro" and marker["temporary_provider"] == "codex"
+    assert engine.store.ensure(project.id).provider == "codex"
+
+
+@pytest.mark.asyncio
+async def test_quota_after_tool_does_not_replay_the_request(takeover):
+    from mac_system.core.provider_status import unusable_backend
+
+    session, engine, calls, control = takeover
+    project = session.get(Project, "proj-root")
+    project.context = {**project.context, "execution_provider": "kimi_code"}
+    session.commit()
+    engine.store.ensure(project.id, provider="kimi_code")
+    control.update(kimi_code=ProjectLeadRuntimeError("quota exceeded"), after_tool="kimi_code")
+    with pytest.raises(ProjectLeadRuntimeError, match="quota exceeded"):
+        await engine.run(project.id, "保留已完成操作")
+    assert unusable_backend(session, "kimi_code", None)
+    assert [c[0] for c in calls if c[1] == "run"] == ["kimi_code"]

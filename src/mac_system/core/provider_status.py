@@ -97,12 +97,13 @@ def status_lines(session: Session, settings) -> list[str]:
     """One human-readable line per configured backend, for the ``/agent`` card."""
 
     from mac_system.agents.ds_models import DS_PROVIDERS, official_ds_key
+    from mac_system.agents.openrouter import read_key
 
     rows = status_overview(session)
     now = datetime.utcnow()
     names = {"codex": "Codex", "kimi_code": "Kimi",
              "claude_code": "Claude Code", "dsh": "DSH"}
-    channels = {"deepseek": "官方", "volcengine": "火山"}
+    channels = {"deepseek": "官方", "volcengine": "火山", "openrouter": "OpenRouter"}
 
     def label(provider: str, channel: str | None, model: str | None = None) -> str:
         parts = [part for part in (channels.get(channel or ""), model) if part]
@@ -137,4 +138,6 @@ def status_lines(session: Session, settings) -> list[str]:
             lines.extend(line(provider, "deepseek"))
         if settings.volcengine_api_key:
             lines.extend(line(provider, "volcengine"))
+    if read_key(settings):
+        lines.extend(line("claude_code", "openrouter"))
     return lines
