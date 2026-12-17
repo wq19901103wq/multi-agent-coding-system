@@ -14,7 +14,7 @@
       "description": "Claude Code CLI. Prefer the listed OpenRouter free GLM for routine work, Nemotron for images. openrouter/free selects a variable free model. Never switch a failed free task to paid."
     },
     "kimi_code": {
-      "enabled": true,
+      "enabled": false,
       "mode": "headless_cli",
       "model": "kimi-code/kimi-for-coding",
       "alternate_model": "kimi-code/k3.1-pro",

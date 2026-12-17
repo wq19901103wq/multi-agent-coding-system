@@ -455,10 +455,10 @@ MAC 派工默认使用独立会话。派工助手在 `list_agents` 里查看每�
 | 派工助手 | 日常默认 | 高难度任务选项 |
 | --- | --- | --- |
 | Codex | `gpt-6-luna` | 复杂编码用 `gpt-6.2-sol`，极难推理用 `gpt-6.3-astra` |
-| Kimi | `kimi-code/kimi-for-coding` | `kimi-code/k3.1-pro` |
 | Claude Code、DSH | 火山 Flash 1214 | 沿用已配置的 Flash |
 | Pi | `deepseek-v4-flash` | 沿用 Flash |
 
+Kimi 暂停接收 MAC 子任务。恢复额度后仍保持停用，主助手和 Owner 的选择不受影响。
 在 `agent_config.json` 使用 `model` 设置默认值，`alternate_models` 列出其他可选型号，兼容单项 `alternate_model`。
 主助手和 Owner 使用独立配置。OpenRouter 免费入口须主动选择，派工不会自动跨云发送项目内容。
 

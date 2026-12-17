@@ -13,7 +13,7 @@
 | 常规编码、目标明确的修改 | OpenAI 订阅 | `gpt-6-luna` | 示例 0.1725 积分，适合容易验收的任务 |
 | 常规编码、批处理 | 火山方舟 | `deepseek-v4-1-flash-1214-261214` | 个人版限时 0.75 AFP 系数，取决于套餐余量 |
 | 常规编码、按量计费 | DeepSeek 官方 | `deepseek-v4-flash` | 示例低峰 $0.00777，高峰 $0.01554，需独立凭据 |
-| 使用已有会员权益 | Kimi 会员 | `kimi-code/kimi-for-coding` | 有可用权益时用标准版，难题才考虑 `kimi-code/k3.1-pro` |
+| 主助手可选 | Kimi 会员 | `kimi-code/kimi-for-coding` | 暂停接收 MAC 子任务 |
 | 需要电脑操作的视觉任务 | OpenAI 订阅 | `gpt-6.1-terra` | 示例 1.6125 积分，需要实际操作权限 |
 | 跨模块调试、复杂实现和审阅 | OpenAI 订阅 | `gpt-6.2-sol` | 示例 3.225 积分 |
 | 高难度竞态、架构取舍 | OpenAI 订阅 | `gpt-6.3-astra` | 示例 12.9 积分，按需使用 |
@@ -27,7 +27,6 @@
 | 助手 | 日常默认 | 其他已配选项 | 使用边界 |
 | --- | --- | --- | --- |
 | Codex | `gpt-6-luna` | `gpt-6.2-sol`、`gpt-6.3-astra` | 选择只影响该次派工 |
-| Kimi Code | `kimi-code/kimi-for-coding` | `kimi-code/k3.1-pro` | 普通版对应 K2.8 Preview。Pro 用于难题，会员权益和可用性单独核对 |
 | Claude Code | `z-ai/glm-5.3:free` | `nvidia/nemotron-3.5-super-vl:free`、`openrouter/free`、`deepseek-v4-1-flash-1214-261214` | 前两项经 OpenRouter。火山方舟的 1214 需要显式选择。按实际渠道和型号独立记录限制 |
 | DSH | `deepseek-v4-1-flash-1214-261214` | 无 | 与 Claude Code 共用火山渠道时，渠道额度耗尽会同时受影响 |
 | Pi | `deepseek-v4-flash` | 无 | 独立外部 CLI，沿用 Pi 支持的本地型号，未接入主动派工 |

@@ -23,6 +23,8 @@ ARK_FLASH = "deepseek-v4-1-flash-1214-261214"
 @pytest.fixture
 def router(tmp_path):
     config = load_agent_config(Path(__file__).resolve().parents[1] / "agent_config.json")
+    # Exercise the optional Kimi adapter even while production delegation is off.
+    config["runtimes"]["kimi_code"]["enabled"] = True
     binary = tmp_path / "cli"
     binary.touch()
     settings = Settings(
@@ -32,6 +34,27 @@ def router(tmp_path):
         CLAUDE_MODEL=FLASH, AGENT_CONFIG_PATH=tmp_path / "agent_config.json",
     )
     return build_agent_runtime(settings, config)
+
+
+@pytest.mark.asyncio
+async def test_kimi_can_lead_but_cannot_receive_mac_tasks(root_context, tmp_path):
+    session, engine = root_context
+    _, roster, send = _dispatch_fixture(root_context, "kimi_code", None)
+    binary = tmp_path / "cli"
+    binary.touch()
+    config = load_agent_config(Path(__file__).resolve().parents[1] / "agent_config.json")
+    settings = Settings(_env_file=None, OPENROUTER_KEY_FILE=None, KIMI_BIN=binary, CODEX_BIN=binary)
+    engine._agent_config = config
+    engine.runtime = build_agent_runtime(settings, config)
+    assert "kimi_code" in engine.lead_runtime_registry.available_providers()
+    assert "kimi_code" not in engine.runtime.available_providers()
+    ctx = ToolContext("thread", "turn", "lookup", "list_agents")
+    candidates = {item["id"] for item in roster({}, ctx)["agents"]}
+    assert "codex" in candidates and "kimi_code" not in candidates
+    for paths in ((), ("example.py",)):
+        with pytest.raises(ValueError, match="Assignee or access unavailable"):
+            await send("stale", _job("old-choice", "kimi_code", *paths), action="start")
+    assert not session.exec(select(AgentSession)).all()
 
 
 @pytest.mark.asyncio
