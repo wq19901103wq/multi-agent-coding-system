@@ -435,8 +435,8 @@ def test_adapter_identity_for_progress_and_approval(root_context, provider, name
     assert engine._approval_provider("proj-root") == name
 
 
-@pytest.mark.parametrize("fallback,expected", [("", 2), ("kimi_code", 1)])
-def test_continuation_settings_apply_only_to_codex_lead(root_context, fallback, expected):
+@pytest.mark.parametrize("fallback", ["", "kimi_code"])
+def test_continuation_settings_apply_only_to_codex_lead(root_context, fallback):
     _session, engine = root_context
     engine.settings = Settings(
         _env_file=None,
@@ -453,7 +453,7 @@ def test_continuation_settings_apply_only_to_codex_lead(root_context, fallback, 
     codex = engine.lead_runtime_registry.create("codex", context)
     kimi = engine.lead_runtime_registry.create("kimi_code", context)
 
-    assert codex.continuation_max_attempts == expected
+    assert codex.continuation_max_attempts == 2
     assert codex.continuation_wait_budget_seconds == 90
     assert codex.continuation_jitter_ratio == 0.25
     assert not hasattr(kimi, "continuation_max_attempts")
@@ -3068,6 +3068,9 @@ def test_native_activity_detail_shows_tool_identity_without_arguments_or_output(
 
 
 def test_native_retry_error_updates_progress_without_ending_turn():
+    assert "找到可接管" in _native_status_card(
+        "mac/continuationRetry", {"phase": "handoff_available", "attempt": 1},
+    )[0]
     assert _native_status_card("turn/started", {}) == (
         "Codex 已开始处理本轮消息。",
         "purple",

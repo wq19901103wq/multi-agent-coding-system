@@ -194,7 +194,7 @@ async def _deliver_wechat_choice(account: FeishuBotAccount, project_id: str, dat
 async def _schedule_account_recovery(
     account: FeishuBotAccount, project_id: str, snapshot: dict,
 ) -> None:
-    from mac_system.core.auto_recovery import build_disconnected_recovery_trigger, stamp_recovery_attempt
+    from mac_system.core.auto_recovery import schedule_recovery
     from mac_system.core.root_agent import project_has_live_work
     from mac_system.models import RootAgentSession
     from sqlmodel import select
@@ -210,14 +210,8 @@ async def _schedule_account_recovery(
         if (not row or row.updated_at != snapshot["session_at"]
                 or project.updated_at != snapshot["project_at"] or project_has_live_work(project_id)):
             return
-        trigger = build_disconnected_recovery_trigger(project, row, session)
-        if not stamp_recovery_attempt(session, project, snapshot["project_at"], row=row):
+        if not schedule_recovery(ctx.orchestrator, session, project, row, snapshot["project_at"]):
             return
-        session.commit()
-        ctx.orchestrator.schedule_root_agent(
-            project_id, trigger, visible_request="[自动恢复] 上次执行中断，正在自动续接",
-            request_origin="system_recovery",
-        )
         logger.warning("Disconnected recovery scheduled project=%s account=%s", project_id, account.id)
 
 

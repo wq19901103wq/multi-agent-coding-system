@@ -71,6 +71,7 @@ _STREAM_TRANSPORT_ERROR_CODES = frozenset(
 )
 _NATIVE_RECONNECT_PROXY_GRACE_SECONDS = 30.0
 _NATIVE_RECONNECT_PROXY_WINDOW_SECONDS = 120.0
+_WATCHDOG_TIMEOUT = "macStreamWatchdogTimeout"
 
 
 def _codex_config_toml_value(value: Any) -> str:
@@ -169,11 +170,40 @@ def _turn_error_code(result: TurnResult) -> str | None:
             turn = event.payload.get("turn")
             if isinstance(turn, dict):
                 error = turn.get("error")
-        elif event.kind == "error":
+        elif event.kind == "error" and event.payload.get("willRetry") is not True:
             error = event.payload.get("error")
         if isinstance(error, dict):
             return _continuation_error_code(error)
     return None
+
+
+def _record_execution_progress(result: TurnResult, seen_item_ids: set[str]) -> bool:
+    """Record fresh, successful native completions in the current turn."""
+    progressed = False
+    for event in result.events:
+        if (
+            event.kind != "item/completed"
+            or event.thread_id != result.thread_id
+            or event.turn_id != result.turn_id
+        ):
+            continue
+        item = event.payload.get("item")
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not item_id or item_id in seen_item_ids:
+            continue
+        if item.get("type") in (
+            "commandExecution", "fileChange", "dynamicToolCall",
+            "mcpToolCall", "collabAgentToolCall",
+        ):
+            if item.get("status") != "completed" or item.get("success") is False:
+                continue
+        elif item.get("type") not in ("sleep", "webSearch"):
+            continue
+        seen_item_ids.add(item_id)
+        progressed = True
+    return progressed
 
 
 def _continuation_error_code(error: JsonObject) -> str | None:
@@ -238,7 +268,7 @@ def _error_retry_delays(error_code: str | None) -> tuple[float, ...]:
     match error_code:
         case "serverOverloaded":
             return _SERVER_OVERLOADED_RETRY_DELAYS_SECONDS
-        case code if code in _STREAM_TRANSPORT_ERROR_CODES:
+        case code if code == _WATCHDOG_TIMEOUT or code in _STREAM_TRANSPORT_ERROR_CODES:
             return _RESPONSE_STREAM_DISCONNECTED_RETRY_DELAYS_SECONDS
         case _:
             return ()
@@ -778,13 +808,13 @@ class CodexAppServerThread(ProjectLeadRuntime):
 
             def retry_code(result: TurnResult) -> str | None:
                 # A human stop wins over both the watchdog and retry backoff.
-                if self._interrupt_generation != interrupt_generation:
+                if self._interrupt_generation != interrupt_generation or result.final_message:
                     return None
                 if (
                     result.status == "interrupted"
                     and result.turn_id == self._stream_watchdog_turn_id
                 ):
-                    return "responseStreamDisconnected"
+                    return _WATCHDOG_TIMEOUT
                 return _turn_error_code(result)
 
             result = await self._run_turn_locked(text, output_schema=output_schema)
@@ -801,17 +831,24 @@ class CodexAppServerThread(ProjectLeadRuntime):
             delays = _error_retry_delays(retry_error_code)
             if not delays:
                 return result
-            plan: list[float] = []
-            stop_reason = "attempts_exhausted"
-            for delay in delays:
-                if len(plan) >= self.continuation_max_attempts:
-                    stop_reason = "disabled" if not plan else "attempt_limit"
-                    break
-                delay *= random.uniform(1 - self.continuation_jitter_ratio, 1)
-                if sum(plan) + delay > self.continuation_wait_budget_seconds:
-                    stop_reason = "wait_budget"
-                    break
-                plan.append(delay)
+
+            def make_plan(delays: tuple[float, ...]) -> tuple[list[float], str]:
+                plan: list[float] = []
+                stop_reason = "attempts_exhausted"
+                for delay in delays:
+                    if len(plan) >= self.continuation_max_attempts:
+                        stop_reason = "disabled" if not plan else "attempt_limit"
+                        break
+                    delay *= random.uniform(1 - self.continuation_jitter_ratio, 1)
+                    if sum(plan) + delay > self.continuation_wait_budget_seconds:
+                        stop_reason = "wait_budget"
+                        break
+                    plan.append(delay)
+                return plan, stop_reason
+
+            plan, stop_reason = make_plan(delays)
+            seen_item_ids: set[str] = set()
+            _record_execution_progress(result, seen_item_ids)
             attempts = 0
             scheduled_wait = 0.0
 
@@ -835,12 +872,18 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 except Exception:
                     logger.warning("Continuation retry projection failed", exc_info=True)
 
-            for attempt, delay_seconds in enumerate(plan, start=1):
+            while attempts < len(plan):
+                attempt = attempts + 1
+                delay_seconds = plan[attempts]
+                # Each new outage gets a first attempt on the original thread.
+                if attempts and self.handoff_available and self.handoff_available():
+                    await emit_retry("handoff_available")
+                    break
                 # Probe after a failed continuation to inform recovery and
                 # progress. A failed probe is only a point-in-time observation:
                 # the network can recover during the remaining backoff.
                 reachable: bool | None = None
-                if attempts >= 1:
+                if attempts:
                     reachable = await self.probe_provider_reachable()
                     if _turn_error_code(result) in _STREAM_TRANSPORT_ERROR_CODES:
                         stream_failure_streak += 1
@@ -919,9 +962,12 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 if result.status == "completed":
                     await emit_retry("recovered")
                     break
+                if result.final_message:
+                    break
+                retry_error_code = retry_code(result)
                 if self._interrupt_generation != interrupt_generation or (
                     result.status == "interrupted"
-                    and retry_code(result) != "responseStreamDisconnected"
+                    and retry_error_code != _WATCHDOG_TIMEOUT
                 ):
                     await emit_retry("cancelled", stopReason="turn_interrupted")
                     break
@@ -933,19 +979,29 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 # (401/403, quota, unconfirmed "other") ends the
                 # continuation, so the terminal provider error reaches the
                 # user unchanged.
-                if not _error_retry_delays(retry_code(result)):
+                next_delays = _error_retry_delays(retry_error_code)
+                if not next_delays:
                     await emit_retry("exhausted", stopReason="error_changed")
                     break
+                if _record_execution_progress(result, seen_item_ids):
+                    plan, stop_reason = make_plan(next_delays)
+                    attempts = 0
+                    scheduled_wait = 0.0
+                    stream_failure_streak = int(retry_error_code in _STREAM_TRANSPORT_ERROR_CODES)
             else:
                 await emit_retry("exhausted", stopReason=stop_reason)
             if (
                 result.status == "interrupted"
-                and retry_code(result) == "responseStreamDisconnected"
+                and retry_code(result) == _WATCHDOG_TIMEOUT
             ):
-                raise AppServerProtocolError(
-                    "Codex connection did not recover within the bounded "
-                    "same-thread continuation attempts"
+                failure = AppServerProtocolError(
+                    f"MAC 等待 Codex 执行进展超过 {self.silence_timeout_seconds:g} 秒，"
+                    f"已中断本轮。同会话续跑已用 {attempts}/{len(plan)} 次。"
                 )
+                failure.exhausted_turn = TurnResult(
+                    result.thread_id, result.turn_id, result.status, result.final_message, tuple(events)
+                )
+                raise failure
             if tuple(events) == result.events:
                 return result
             return TurnResult(
@@ -1003,6 +1059,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
         final_messages: dict[str, str] = {}
         request_tasks: set[asyncio.Task[None]] = set()
         running_tools: set[str] = set()
+        sleep_deadlines: dict[str, float] = {}
         self._stream_watchdog_turn_id = None
         reconnect_started: float | None = None
         reconnect_errors: deque[float] = deque()
@@ -1015,6 +1072,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 and reconnect_started is not None
                 and not self._continuation_interrupt.is_set()
                 and not running_tools
+                and not any(end > loop.time() for end in sleep_deadlines.values())
                 and not any(not task.done() for task in request_tasks)
             )
 
@@ -1048,14 +1106,18 @@ class CodexAppServerThread(ProjectLeadRuntime):
 
         try:
             while True:
-                waiting_for_work = running_tools or any(
+                # Codex reports clock.sleep as a native item, not a command.
+                # Allow its requested duration plus the usual silence timeout
+                # so a missing item/completed cannot disable the watchdog.
+                sleep_left = max(0.0, max(sleep_deadlines.values(), default=0.0) - loop.time())
+                waiting_for_work = running_tools or sleep_left or any(
                     not task.done() for task in request_tasks
                 )
                 if waiting_for_work:
                     reconnect_started = None
                     if self._native_proxy_recovery_task is not None:
                         self._native_proxy_recovery_task.cancel()
-                timeout = self.silence_timeout_seconds
+                timeout = self.silence_timeout_seconds + sleep_left
                 if reconnect_started is not None:
                     timeout = min(timeout, max(
                         0.001,
@@ -1188,12 +1250,16 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 elif is_current and (
                     method.startswith(("item/agentMessage/", "item/reasoning/"))
                     or (method in {"item/started", "item/completed"} and item.get("type") in {
-                        "agentMessage", "reasoning", "commandExecution", "fileChange",
+                        "agentMessage", "reasoning", "commandExecution", "fileChange", "sleep",
                         "dynamicToolCall", "mcpToolCall", "collabAgentToolCall", "webSearch",
                     })
                 ):
                     reconnect_started = None
-                if is_current and method == "item/started" and item.get("type") in {
+                if is_current and method == "item/started" and item.get("type") == "sleep":
+                    duration = item.get("durationMs")
+                    if item.get("id") and type(duration) is int and duration > 0:
+                        sleep_deadlines.setdefault(str(item["id"]), loop.time() + duration / 1000)
+                elif is_current and method == "item/started" and item.get("type") in {
                     "commandExecution", "fileChange", "dynamicToolCall",
                     "mcpToolCall", "collabAgentToolCall", "webSearch",
                 }:
@@ -1202,6 +1268,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
                         self._native_proxy_recovery_task.cancel()
                 elif is_current and method == "item/completed":
                     running_tools.discard(str(item.get("id")))
+                    sleep_deadlines.pop(str(item.get("id")), None)
                 if method == "turn/started" and params.get("threadId") == self.thread_id:
                     started_turn_id = _event_turn_id(method, params)
                     if started_turn_id:
@@ -1216,10 +1283,15 @@ class CodexAppServerThread(ProjectLeadRuntime):
                             if self._native_proxy_recovery_task is not None:
                                 self._native_proxy_recovery_task.cancel()
                             running_tools.clear()
+                            sleep_deadlines.clear()
                         current_turn_id = started_turn_id
                 if method == "item/completed":
                     item = params.get("item")
-                    if isinstance(item, dict) and item.get("type") == "agentMessage":
+                    if (
+                        isinstance(item, dict)
+                        and item.get("type") == "agentMessage"
+                        and item.get("phase") != "commentary"
+                    ):
                         value = item.get("text")
                         if (
                             event.thread_id == self.thread_id

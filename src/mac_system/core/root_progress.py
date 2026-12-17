@@ -601,6 +601,8 @@ def _continuation_retry_summary(payload: dict[str, Any]) -> str:
         return f"MAC 正在同模型续跑：第 {attempt}/{maximum} 次，沿用原会话，不重发原请求。"
     if phase == "recovered":
         return f"MAC 同模型续跑已恢复并完成本轮，共追加 {attempt} 次；未切换模型。"
+    if phase == "handoff_available":
+        return f"原会话续跑 {attempt} 次后仍未恢复，MAC 已找到可接管的备用助手。"
     if phase == "cancelled":
         return f"MAC 自动续跑已中止，共追加 {attempt} 次；原会话仍保留。"
     reasons = {
@@ -634,6 +636,8 @@ def _progress_card_view(
     refreshed_at = now_at if now_at is not None else datetime.now().astimezone()
     activity_at = state.last_event_at.astimezone(refreshed_at.tzinfo)
     activity_line = f"最近执行活动 {activity_at:%H:%M:%S}"
+    if state.status == "waiting_external":
+        current_lines.append(state.label)
     if state.status == "running":
         current_lines.append(
             f"**卡片更新 {refreshed_at:%H:%M:%S}** · {activity_line}"
@@ -753,6 +757,7 @@ def _render_progress_card(
     view = _progress_card_view(state)
     resolved_color = {
         "running": "blue",
+        "waiting_external": "orange",
         "completed": "green",
         "failed": "red",
         "interrupted": "grey",

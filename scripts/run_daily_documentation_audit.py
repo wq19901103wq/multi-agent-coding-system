@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -216,7 +217,10 @@ def collect_evidence(repo, revision, previous):
     return documents, excerpts, changes, sorted(path for path in tracked if is_source(path))
 
 
-def model_call(scratch, prompt, data, schema, name):
+def model_call(scratch, prompt, data, schema, name, *, trace=None):
+    """Optional diagnostics contain only fixed labels, counts and fingerprints."""
+    evidence = trace if trace is not None else {}
+    evidence.update(stage="configuration", reason="setup_failed")
     schema_path = scratch / f"{name}-schema.json"
     result_path = scratch / f"{name}.json"
     save(schema_path, schema)
@@ -225,7 +229,20 @@ def model_call(scratch, prompt, data, schema, name):
     )
     api_key = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")
     model = os.environ.get("ANTHROPIC_MODEL", "deepseek-v4-flash")
+    if trace is not None:
+        evidence["channel"] = {
+            "https://openrouter.ai/api": "openrouter",
+            "https://ark.cn-beijing.volces.com/api/coding": "volcengine",
+            "https://api.deepseek.com/anthropic": "deepseek",
+        }.get(base_url.rstrip("/"), "other")
+        evidence["requested_model"] = model if model in (
+            "deepseek-v4-flash", "z-ai/glm-5.3:free", "openrouter/free",
+            "nvidia/nemotron-3.5-super-vl:free",
+        ) else "other"
+        if evidence["requested_model"] == "other":
+            evidence["model_sha256"] = hashlib.sha256(model.encode()).hexdigest()
     if not api_key:
+        evidence["reason"] = "missing_credentials"
         raise RuntimeError("model provider credentials are not configured")
     body = json.dumps({
         "model": model,
@@ -242,28 +259,71 @@ def model_call(scratch, prompt, data, schema, name):
         "x-api-key": api_key,
         "anthropic-version": "2023-06-01",
     })
+    if trace is not None:
+        evidence["request_sha256"] = hashlib.sha256(body).hexdigest()
+    evidence.update(stage="transport", reason="request_failed")
+    limit = 4_000_000
     try:
         with urlopen(request, timeout=600) as response:
-            raw = response.read(4_000_000)
+            if trace is not None:
+                evidence["http_status"] = getattr(response, "status", None)
+                mime = getattr(response, "headers", {}).get("Content-Type", "").split(";")[0].strip().lower()
+                evidence["content_type"] = mime if mime in (
+                    "application/json", "text/plain", "text/html", "text/event-stream",
+                ) else "other"
+            raw = response.read(limit + 1 if trace is not None else limit)
     except OSError as error:
+        if isinstance(error, HTTPError):
+            evidence.update(http_status=error.code, reason="http_error")
+        elif isinstance(error.reason if isinstance(error, URLError) else error, TimeoutError):
+            evidence["reason"] = "timeout"
+        if trace is not None:
+            raise RuntimeError(evidence["reason"]) from None
         raise RuntimeError(f"model request failed: {error}")
+    if trace is not None:
+        evidence["response_bytes_read"] = len(raw)
+        evidence["response_sample_sha256"] = hashlib.sha256(raw).hexdigest()
+    evidence.update(stage="envelope", reason="invalid_json")
+    if len(raw) > limit or not raw.strip():
+        evidence["reason"] = "response_too_large" if len(raw) > limit else "empty_response"
+        raise RuntimeError(evidence["reason"])
     try:
         payload = json.loads(raw)
-    except (json.JSONDecodeError, ValueError) as error:
-        raise RuntimeError(f"model returned non-JSON response: {error}")
-    text = "".join(block.get("text", "") for block in payload.get("content", [])
-                   if isinstance(block, dict) and block.get("type") == "text").strip()
+    except ValueError as error:
+        if isinstance(error, json.JSONDecodeError):
+            evidence["error_offset"] = error.pos
+        raise RuntimeError("model returned non-JSON response") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
+        evidence["reason"] = "provider_error" if isinstance(payload, dict) and "error" in payload else "missing_content"
+        raise RuntimeError(evidence["reason"])
+    stop = payload.get("stop_reason")
+    blocks = [b for b in payload["content"] if isinstance(b, dict) and b.get("type") == "text"]
+    text = "".join(b["text"] for b in blocks if isinstance(b.get("text"), str)).strip()
+    evidence.update(stage="content", text_blocks=len(blocks), text_chars=len(text),
+                    stop_reason=stop if stop in ("end_turn", "max_tokens", "stop_sequence", "tool_use",
+                                                 "refusal", "pause_turn", None) else "other")
+    if not text:
+        evidence["reason"] = "empty_text" if blocks else "no_text_blocks"
+        raise RuntimeError(evidence["reason"])
+    evidence.update(stage="answer_json", reason="invalid_json")
     try:
         result = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        match = re.search(r"\{.*\}", text or "", re.S)
+    except ValueError as error:
+        match = re.search(r"\{.*\}", text, re.S)
         if not match:
-            raise RuntimeError(f"model returned no parseable JSON for {name}")
+            evidence["reason"] = "incomplete_object" if "{" in text else "no_object"
+            if isinstance(error, json.JSONDecodeError):
+                evidence["error_offset"] = error.pos
+            raise RuntimeError(f"model returned no parseable JSON for {name}") from None
         try:
             result = json.loads(match.group(0))
-        except (json.JSONDecodeError, ValueError) as error:
-            raise RuntimeError(f"model returned invalid JSON for {name}: {error}")
-    save(result_path, result)
+        except ValueError as error:
+            if isinstance(error, json.JSONDecodeError):
+                evidence["error_offset"] = match.start() + error.pos
+            raise RuntimeError(f"model returned invalid JSON for {name}") from None
+    evidence.update(stage="schema", reason="unchecked")
+    if trace is None:
+        save(result_path, result)
     return result
 
 

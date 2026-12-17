@@ -152,6 +152,9 @@ def _isolated_project_process_env(source: Mapping[str, str]) -> dict[str, str]:
 class ProjectLeadRuntimeError(RuntimeError):
     """Base error exposed by every Project Lead runtime implementation."""
 
+    # Only when a native terminal receipt and the host retry record both exist.
+    exhausted_turn: TurnResult | None = None
+
 
 @dataclass(frozen=True)
 class DynamicTool:
@@ -256,6 +259,9 @@ class ProjectLeadRuntime(ABC):
     active_model: str | None
     event_handler: EventHandler | None
     server_request_handler: ServerRequestHandler | None
+    # Bound only for the current host turn. Adapters may yield further
+    # retries to an eligible backup, but never select or start it.
+    handoff_available: Callable[[], bool] | None = None
 
     async def _host_request(self, request: ApprovalRequest | UserInputRequest) -> JsonObject:
         if self.server_request_handler is None:
@@ -362,7 +368,10 @@ class ProjectLeadRuntimeRegistry:
     def __init__(
         self,
         builders: Mapping[str, ProjectLeadRuntimeBuilder] | None = None,
+        *,
+        installed: Callable[[str], bool] | None = None,
     ) -> None:
+        self._installed = installed
         self._builders: dict[str, ProjectLeadRuntimeBuilder] = {}
         self._mcp_leads: set[str] = set()
         self._names: dict[str, str] = {}
@@ -409,3 +418,7 @@ class ProjectLeadRuntimeRegistry:
 
     def available_providers(self) -> tuple[str, ...]:
         return tuple(sorted(self._builders))
+
+    def handoff_providers(self) -> set[str]:
+        """Only locally runnable sessions may shorten another assistant's recovery."""
+        return {p for p in self._builders if self._installed is None or self._installed(p)}

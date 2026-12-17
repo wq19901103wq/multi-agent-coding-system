@@ -59,7 +59,10 @@ from mac_system.agents.runtime import AgentRuntime, WorkerSession
 from mac_system.config import Settings, load_agent_config
 from mac_system.core.lock_manager import ProjectLockManager, get_default_lock_manager
 from mac_system.core.provider_status import (
-    clear_backend_marks, record_backend_status, unusable_backend,
+    backend_key, clear_backend_marks, record_backend_status, unusable_backend,
+)
+from mac_system.core.auto_recovery import (
+    PENDING_CONTINUATION, exhausted_without_answer, open_continuation, stamp_recovery_attempt,
 )
 from mac_system.core.notification_service import (
     deliver_card,
@@ -134,6 +137,7 @@ from mac_system.models import (
     AgentTurnRecord,
     AgentWorkItem,
     Approval,
+    BackendStatus,
     EventLog,
     NotificationOutbox,
     Project,
@@ -587,6 +591,7 @@ def schedule_root_turn(
     expected_thread_id: str | None = None,
     recovery_thread_id: str | None = None,
     owner_review_id: str | None = None,
+    continuation_id: str | None = None,
 ) -> None:
     """Submit a root turn to the application loop and return immediately."""
 
@@ -625,6 +630,7 @@ def schedule_root_turn(
                     reply_context=reply_context,
                     expected_thread_id=expected_thread_id,
                     recovery_thread_id=recovery_thread_id,
+                    **({"continuation_id": continuation_id} if continuation_id else {}),
                     **({"owner_review_id": owner_review_id} if owner_review_id else {}),
                 )
         finally:
@@ -1426,6 +1432,8 @@ class RootAgentEngine:
                         or row.next_turn_settings != pending):
                     raise RuntimeError("会话状态已变化，已保存的设置将在下一轮应用。")
         old_thread_id = row.native_thread_id
+        if (switching or fresh) and (project.context or {}).get(PENDING_CONTINUATION):
+            self.store.finish_active_history_round(project.id, status="interrupted", commit=False)
         if switching:
             self.store.switch_provider(project.id, provider, commit=False)
         context = row.next_context(project.context)
@@ -1573,6 +1581,7 @@ class RootAgentEngine:
         expected_thread_id: str | None = None,
         recovery_thread_id: str | None = None,
         owner_review_id: str | None = None,
+        continuation_id: str | None = None,
     ) -> TurnResult | None:
         project = self.service.require_project(project_id)
         if project.bot_account_id != self.service.bot_account_id:
@@ -1585,6 +1594,7 @@ class RootAgentEngine:
         )
         lock = await get_default_lock_manager().acquire(project_id)
         async with lock:
+            resume_on_backup = False
             if scheduled_at is not None and request_origin in {"human", "human_aligned"}:
                 await self._wait_for_report_review(project_id, scheduled_at, trigger)
             if request_origin == "system_recovery" and not recovery_thread_id and scheduled_at:
@@ -1605,12 +1615,24 @@ class RootAgentEngine:
                     continue
                 # Closing a cached runtime may await a stop. Never do that
                 # under _ROOT_THREADS_GUARD. Recheck before beginning work.
-                if recovery_thread_id is None and not expected_thread_id:
+                if recovery_thread_id is None and not expected_thread_id and not continuation_id:
                     async with await _SETTINGS_LOCKS.acquire(project_id):
                         self.session.expire_all()
                         if project_id in _PROJECT_RESETTING or (project.context or {}).get("runtime_reset_required"):
                             raise ProjectResetError("清理尚未确认，请先重新执行 /reset。")
                         await self._apply_turn_settings(project, self.store.settings_view(project))
+                if continuation_id:
+                    # Looking up a backup checks the live worker under the same
+                    # guard. Resolve it before entering the atomic turn claim.
+                    self.session.expire_all()
+                    row = self.store.ensure(project_id)
+                    if (request_origin != "system_recovery" or row.active_history_round_id != continuation_id
+                            or expected_thread_id or recovery_thread_id):
+                        return
+                    scanned_at, session_at = project.updated_at, row.updated_at
+                    route = self.continuation_route(project, row)
+                    if not route:
+                        return
                 with _ROOT_THREADS_GUARD:
                     if project_id in _ROOT_STOPS:
                         continue
@@ -1626,7 +1648,20 @@ class RootAgentEngine:
                     ):
                         return
                     interrupted = None
-                    if recovery_thread_id is not None:
+                    if continuation_id:
+                        row = self.store.ensure(project_id)
+                        if (row.active_history_round_id != continuation_id or row.updated_at != session_at
+                                or not open_continuation(self.service, project, row)
+                                or not stamp_recovery_attempt(self.session, project, scanned_at, row=row)):
+                            return
+                        resume_on_backup = route != row.provider
+                        recovery_thread_id = row.native_thread_id
+                        current_user_request = row.last_user_request
+                        parent_decision_id = row.last_parent_decision_id
+                        # The original provider already owns the request. Only a
+                        # different assistant needs public handoff context.
+                        trigger = current_user_request if resume_on_backup else ""
+                    elif recovery_thread_id is not None:
                         recovery = self.store.get_restart_recovery(project_id)
                         if recovery is None or recovery[0] != recovery_thread_id:
                             return
@@ -1761,6 +1796,7 @@ class RootAgentEngine:
                 root, result = await self._run_with_failover(
                     project, trigger, progress_state, expected_thread_id=expected_thread_id,
                     **({"recovery_thread_id": recovery_thread_id} if recovery_thread_id else {}),
+                    **({"resume_on_backup": True} if resume_on_backup else {}),
                 )
                 with _ROOT_THREADS_GUARD:
                     handle = _ROOT_THREADS.get(project_id)
@@ -1781,6 +1817,19 @@ class RootAgentEngine:
                 timing = self._turn_timings[project_id]
                 timing.mark_once("turn_completed")
                 progress_state.root_usage = timing.turn_token_usage()
+                if result.status == "waiting_external":
+                    # No final report or Owner review until the open round delivers.
+                    native_turn_completed = True
+                    handoff.set()
+                    await self._stop_progress_heartbeat(heartbeat)
+                    heartbeat = None
+                    progress_state.status = result.status
+                    progress_state.continuation_retry = None
+                    self._update_progress(project_id, label=project.waiting_reason, color="orange")
+                    self._queue_progress_snapshot(project_id, event_identity=f"waiting:{result.turn_id}")
+                    await self._flush_progress_snapshots(project_id)
+                    self._persist_turn_timing(project_id, result.status, result.turn_id)
+                    return result
                 reports = self._stage_turn_report(
                     project, result, user_request=current_user_request,
                     request_origin=request_origin, parent_decision_id=parent_decision_id,
@@ -2091,7 +2140,8 @@ class RootAgentEngine:
                     round_id or turn_id or shutdown_round_id or handle.runtime.active_turn_id
                 ):
                     card_ids = self._expire_stopped_interactions(self.service, project_id)
-                    if not (handoff_start or row.restart_recovery_pending):
+                    waiting = (self.service.require_project(project_id).context or {}).get(PENDING_CONTINUATION)
+                    if not (handoff_start or row.restart_recovery_pending or waiting):
                         self.session.commit()
                         return bool(pending_owner), card_ids
                     if handle is not None:
@@ -2481,7 +2531,7 @@ class RootAgentEngine:
 
     async def _run_with_failover(
         self, project, trigger, progress_state, *, expected_thread_id: str | None = None,
-        recovery_thread_id: str | None = None,
+        recovery_thread_id: str | None = None, resume_on_backup: bool = False,
     ):
         """One host-visible takeover per turn after native recovery is exhausted.
 
@@ -2527,6 +2577,8 @@ class RootAgentEngine:
                 )
                 timing.token_baseline = timing.token_latest = None
                 progress_state.root_usage = {}
+                progress_state.continuation_retry = None
+                progress_state.continuation_retry_due_monotonic = None
                 progress_state.root_provider_name = provider_name
                 progress_state.executor = f"{provider_name} Root"
                 progress_state.root_model = progress_state.model = lead_backend_model(
@@ -2584,11 +2636,25 @@ class RootAgentEngine:
                     _ROOT_HANDOFF_STARTS.pop(project.id, None)
             runtime_error: ProjectLeadRuntimeError | None = None
             recovery = timing.dispatch_recovery
+
+            def handoff_available():
+                if starting_handoff or channel_retried or expected_thread_id:
+                    return False
+                if recovery_thread_id:
+                    return self._recovery_target(project, recovery_thread_id, round_id) is not None
+                return self._can_failover(project.id)
+
+            root.handoff_available = handoff_available
             try:
-                result = await root.run_turn(text + recovery.prompt if recovery else text)
+                # An exhausted thread with no saved jobs continues with empty
+                # input. Only real dispatch receipts require a recovery note.
+                if recovery and (text or recovery.restore):
+                    text += recovery.prompt
+                result = await root.run_turn(text)
             except ProjectLeadRuntimeError as exc:
                 runtime_error, result = exc, None
             finally:
+                root.handoff_available = None
                 if recovery:
                     timing.dispatch_recovery = None
                     await recovery.close()
@@ -2635,14 +2701,20 @@ class RootAgentEngine:
                         detail="",
                     )
                     return await execute(text)
+            exhausted = runtime_error.exhausted_turn if runtime_error else result
+            if (not (starting_handoff or expected_thread_id or channel_retried)
+                    and self.settings.project_lead_failover_provider == HANDOFF_TARGET
+                    and (self._agent_config.get("auto_recovery") or {}).get("enabled", True)
+                    and exhausted_without_answer(exhausted)
+                    and not is_quota_failure(quota_detail) and not handoff_available()
+                    and await self._wait_for_backend(project, root, exhausted, round_id, active_model)):
+                return root, replace(exhausted, status="waiting_external")
             if runtime_error is not None:
                 raise runtime_error
             if result.status == "completed":
                 observed = self._backend_observation(
                     project, self.store.ensure(project.id).provider, active_model)
-                if unusable_backend(self.session, observed[0], observed[1], observed[2]) is not None:
-                    record_backend_status(
-                        self.session, observed[0], observed[1], "ok", model=observed[2])
+                record_backend_status(self.session, *observed[:2], "ok", model=observed[2], commit=False)
             return root, result
 
         async def run_handoff(text, *, pending=None, reason=None, quota_override=False, original_model=None):
@@ -2729,7 +2801,7 @@ class RootAgentEngine:
 
         if recovery_thread_id and not expected_thread_id:
             observed = self._backend_observation(project, durable.provider)
-            if unusable_backend(self.session, *observed):
+            if resume_on_backup or unusable_backend(self.session, *observed):
                 replacement = await transfer_recovery()
                 if replacement:
                     return replacement
@@ -2782,14 +2854,76 @@ class RootAgentEngine:
             quota_override=quota_override,
         )
 
+    async def _wait_for_backend(self, project, root, result, round_id, model):
+        """Keep a confirmed, unanswered turn open. Never reopen a failed report."""
+        row = self.store.ensure(project.id)
+        self.session.refresh(row)
+        if (not round_id or row.provider != HANDOFF_SOURCE or row.active_history_round_id != round_id
+                or not row.last_user_request or row.native_thread_id != result.thread_id
+                or not result.thread_id or root.thread_id != result.thread_id
+                or self.service.get_pending_question_interaction(project.id)
+                or self.session.exec(select(Approval.id).where(
+                    Approval.project_id == project.id, Approval.status == "pending",
+                ).limit(1)).first()
+                or self._worker_restarting(project.id, round_id)):
+            return False
+        await self._release_root(project.id, root)
+        self.session.refresh(project)
+        self.session.refresh(row)
+        history = self.session.get(ProjectHistoryRound, round_id, populate_existing=True)
+        context = project.context or {}
+        if (not history or history.report_status != "pending" or history.report_ref
+                or row.active_history_round_id != round_id or row.native_thread_id != result.thread_id
+                or row.next_turn_settings or project.status != "active" or project.id in _ROOT_STOPS
+                or context.get("auto_recovery_paused") or context.get("runtime_reset_required")
+                or context.get("queued_user_request_ts")):
+            return False
+        project.context = {**context, PENDING_CONTINUATION: {
+            "round": round_id, "thread": result.thread_id,
+            "binding": [project.workspace_path, project.bot_account_id, project.feishu_chat_id],
+            "source": list(self._backend_observation(project, row.provider, model)),
+        }}
+        # The transport is idle. The project and its original history round
+        # are waiting for a fresh availability signal, including across restart.
+        row.status, row.active_turn_id, row.last_error = "idle", None, None
+        project.execution_status = "waiting_external"
+        project.waiting_reason = "原会话重试已用完，等待助手恢复或备用助手可用后自动续接。可用 /stop 停止。"
+        row.updated_at = project.updated_at = project.waiting_since = _now()
+        self.session.commit()
+        return True
+
+    def continuation_route(self, project, row):
+        if (self.settings.project_lead_failover_provider != HANDOFF_TARGET
+                or not (self._agent_config.get("auto_recovery") or {}).get("enabled", True)):
+            return None
+        pending = open_continuation(self.service, project, row)
+        if not pending or not project.waiting_since:
+            return None
+        source = pending["source"]
+        observed = self.session.get(BackendStatus, backend_key(*source), populate_existing=True)
+        if (observed and observed.status == "ok" and observed.updated_at > project.waiting_since
+                and row.provider in self.lead_runtime_registry.handoff_providers()
+                and not unusable_backend(self.session, *source)):
+            return row.provider
+        route = self._recovery_target(project, row.native_thread_id, row.active_history_round_id)
+        return route[0] if route else None
+
     def _can_failover(self, project_id: str) -> bool:
+        if self.settings.project_lead_failover_provider != HANDOFF_TARGET:
+            return False
         row = self.store.ensure(project_id)
         project = self.service.require_project(project_id)
+        self.session.refresh(row)
+        self.session.refresh(project)
+        context = project.context or {}
         return (
-            self.settings.project_lead_failover_provider == HANDOFF_TARGET
-            and row.provider == HANDOFF_SOURCE
-            and unusable_backend(self.session, HANDOFF_TARGET, None) is None
-            and (project.context or {}).get("execution_provider") in (None, "", HANDOFF_SOURCE)
+            row.provider == HANDOFF_SOURCE
+            and context.get("execution_provider") in (None, "", HANDOFF_SOURCE)
+            and not context.get("auto_recovery_paused")
+            and not context.get("runtime_reset_required")
+            and not self._worker_restarting(project_id, row.active_history_round_id)
+            and HANDOFF_TARGET in self.lead_runtime_registry.handoff_providers()
+            and not unusable_backend(self.session, *self._backend_observation(project, HANDOFF_TARGET))
             and self.store.can_prepare_provider_handoff(project_id, provider=HANDOFF_TARGET)
         )
 
@@ -2919,8 +3053,8 @@ class RootAgentEngine:
         from mac_system.agents.ds_models import ds_model_name
         return unusable_backend(self.session, provider, channel, ds_model_name("flash")) is not None
 
-    async def _switch_interrupted(self, project, trigger, thread_id, round_id):
-        """Pick one registered, permitted route for a failed restart, never a card reply."""
+    def _recovery_target(self, project, thread_id, round_id):
+        """Use the same live route check for retry planning and restart takeover."""
         self.session.refresh(project)
         row = self.store.ensure(project.id)
         self.session.refresh(row)
@@ -2930,26 +3064,33 @@ class RootAgentEngine:
                 or not round_id or row.active_history_round_id != round_id
                 or self._worker_restarting(project.id, round_id)
                 or row.native_thread_id != thread_id or context.get("auto_recovery_paused")
+                or context.get("runtime_reset_required")
                 or context.get("execution_provider") not in (None, "", provider)
                 or (row.provider_handoff or {}).get("status") == "pending"
                 or backend_channel(self.settings, provider, context) == "openrouter"):
-            return False
+            return None
 
-        registered = set(self.lead_runtime_registry.available_providers()) - {provider}
-        source = self._backend_observation(project, provider)
+        registered = self.lead_runtime_registry.handoff_providers() - {provider}
         for target in (HANDOFF_SOURCE, HANDOFF_TARGET):
             if target in registered and not unusable_backend(
                     self.session, *self._backend_observation(project, target)):
-                return await self._switch_temporary(
-                    project, row, source, round_id, target, None, trigger, thread_id=thread_id)
+                return target, None
         # Reuse the validated Flash routes when the configured backup is blocked.
         fallback = quota_fallback(self.settings, HANDOFF_TARGET, registered, context, self._backend_unavailable)
         if not fallback:
-            return False
+            return None
         target, _, updated = fallback
+        return target, selected_model(target, updated)
+
+    async def _switch_interrupted(self, project, trigger, thread_id, round_id):
+        route = self._recovery_target(project, thread_id, round_id)
+        if not route:
+            return False
+        target, choice = route
+        row = self.store.ensure(project.id)
+        source = self._backend_observation(project, row.provider)
         return await self._switch_temporary(
-            project, row, source, round_id, target, selected_model(target, updated), trigger,
-            thread_id=thread_id)
+            project, row, source, round_id, target, choice, trigger, thread_id=thread_id)
 
     async def _auto_switch_quota(self, project, detail, observed, trigger=""):
         """Choose one eligible replacement. Codex-origin handoffs use run_handoff."""
@@ -2964,7 +3105,7 @@ class RootAgentEngine:
         if row.provider != provider:
             return False
         round_id = row.active_history_round_id
-        registered = self.lead_runtime_registry.available_providers()
+        registered = self.lead_runtime_registry.handoff_providers()
         context = dict(project.context or {})
         alternate = (alternate_model(self.settings, provider, context, self._backend_unavailable)
                      if provider in DS_PROVIDERS else None)
@@ -3027,7 +3168,7 @@ class RootAgentEngine:
             **context, "execution_provider": target, "project_lead_provider": target,
             "quota_failover": marker,
         }
-        reason = "重启后未能恢复" if thread_id else "的额度或并发受限"
+        reason = "原会话未能恢复" if thread_id else "的额度或并发受限"
         await self.service.log_event(
             project.id, "WARNING", "Temporary restart takeover" if thread_id else "Temporary quota takeover",
             {"from_provider": provider, "to_provider": target, "choice": choice,
@@ -4625,7 +4766,7 @@ class RootAgentEngine:
                     projection_key=projection_key,
                     subject_type="root_agent",
                     subject_id=project.id,
-                    lifecycle_status="running",
+                    lifecycle_status="waiting_external" if state.status == "waiting_external" else "running",
                     resulting_state=project.execution_status,
                 )
                 timing = self._turn_timings.get(project_id)

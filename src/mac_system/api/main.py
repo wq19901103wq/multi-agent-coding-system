@@ -36,9 +36,8 @@ from mac_system.core.auto_delegation import (
 )
 from mac_system.core.auto_recovery import (
     auto_recovery_config,
-    build_disconnected_recovery_trigger,
     list_disconnected_candidates,
-    stamp_recovery_attempt,
+    schedule_recovery,
 )
 from mac_system.core.demand_mining import (
     build_mining_instruction,
@@ -625,10 +624,9 @@ async def _drain_disconnected_recovery(
     """Schedule a recovery Root turn for projects stuck disconnected.
 
     Polls every ``interval_seconds`` (default 60). A project qualifies when
-    it has an unsubmitted request or never bound a native turn. The
-    process that owns the project checks whether execution is still live. Terminal failures and completed turns stay closed. Scheduled turns
-    use ``request_origin="system_recovery"`` so the queued-request stamp is
-    consumed by ``begin_turn``.
+    it has an unsubmitted request, never bound a native turn, or explicitly
+    parked an open round. The owning process checks for live execution and
+    eligible backends. Terminal failures and completed turns stay closed.
     """
 
     while True:
@@ -656,18 +654,8 @@ async def _drain_disconnected_recovery(
                         continue
                     if project_has_live_work(project.id):
                         continue
-                    trigger = build_disconnected_recovery_trigger(
-                        project, row, session
-                    )
-                    if not stamp_recovery_attempt(session, project, scanned_at, row=row):
-                        continue
-                    _build_orchestrator(session).schedule_root_agent(
-                        project.id,
-                        trigger,
-                        visible_request="[自动恢复] 上次执行中断，正在自动续接",
-                        request_origin="system_recovery",
-                    )
-                    scheduled.append(project.id)
+                    if schedule_recovery(_build_orchestrator(session), session, project, row, scanned_at):
+                        scheduled.append(project.id)
                 if scheduled:
                     session.commit()
                     logger.warning(

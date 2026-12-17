@@ -151,7 +151,13 @@ ADAPTERS = {
 
 def build_lead_registry(get_settings, get_agent_config) -> ProjectLeadRuntimeRegistry:
     """Bind the current settings only when opening a new transport."""
-    registry = ProjectLeadRuntimeRegistry()
+    def installed(provider):
+        adapter = ADAPTERS.get(provider)
+        name = (adapter and adapter.alias) or provider
+        binary = getattr(get_settings(), f"{name}_bin", None)
+        return bool(binary and shutil.which(str(binary)))
+
+    registry = ProjectLeadRuntimeRegistry(installed=installed)
     for provider, adapter in ADAPTERS.items():
         if adapter.session is not None:
             registry.register(

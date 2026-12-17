@@ -250,7 +250,7 @@ class _FakeProcess:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('activity', ['silent', 'tool', 'approval'])
+@pytest.mark.parametrize('activity', ['silent', 'tool', 'approval', 'sleep', 'sleep_missing_end'])
 async def test_model_watchdog_respects_tools_and_user_waits(monkeypatch, tmp_path, activity):
     class SilentProcess(_FakeProcess):
         async def receive(self, message):
@@ -280,19 +280,23 @@ async def test_model_watchdog_respects_tools_and_user_waits(monkeypatch, tmp_pat
         while not any(m.get('method') == 'turn/start' for m in process.messages):
             await asyncio.sleep(0)
         params = {'threadId': 'thread-1', 'turnId': 'quiet-turn'}
-        if activity == 'tool':
-            params['item'] = {'id': 'long-command', 'type': 'commandExecution'}
+        if activity in {'tool', 'sleep', 'sleep_missing_end'}:
+            params['item'] = ({'id': 'long-command', 'type': 'commandExecution'} if activity == 'tool'
+                              else {'id': 'wait', 'type': 'sleep',
+                                    'durationMs': 150 if activity == 'sleep_missing_end' else 780000})
             process._feed({'method': 'item/started', 'params': params})
             await asyncio.sleep(0.08)
             assert not task.done()
-            process._feed({'method': 'item/completed', 'params': params})
+            assert not any(m.get('method') == 'turn/interrupt' for m in process.messages)
+            if activity != 'sleep_missing_end':
+                process._feed({'method': 'item/completed', 'params': params})
         elif activity == 'approval':
             process._feed({'id': 990, 'method': 'item/commandExecution/requestApproval', 'params': params})
             await asyncio.wait_for(requested.wait(), 0.5)
             await asyncio.sleep(0.08)
             assert not task.done()
             release.set()
-        with pytest.raises(AppServerProtocolError, match='bounded same-thread'):
+        with pytest.raises(AppServerProtocolError, match='MAC 等待 Codex 执行进展超过 .*8/8 次'):
             await asyncio.wait_for(task, 1)
         starts = [m for m in process.messages if m.get('method') == 'turn/start']
         assert len(starts) == 9
@@ -618,7 +622,7 @@ async def test_repeated_reconnects_use_bounded_native_continuations(monkeypatch,
             assert [e.payload["turn"]["status"] for e in result.events if e.kind == "turn/completed"] == ["interrupted", "completed"]
             assert waits == [5.0]
         else:
-            with pytest.raises(AppServerProtocolError, match="bounded same-thread"):
+            with pytest.raises(AppServerProtocolError, match="MAC 等待 Codex 执行进展超过 .*8/8 次"):
                 await asyncio.wait_for(runtime.run_turn("original request"), 1)
             assert waits == [5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0]
         starts = [m["params"] for m in process.messages if m.get("method") == "turn/start"]
@@ -646,7 +650,7 @@ async def test_reconnect_interrupt_ack_without_terminal_never_continues(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("activity", ["recovered", "tool", "approval", "user_stop", "backoff_stop"])
+@pytest.mark.parametrize("activity", ["recovered", "tool", "sleep", "sleep_stop", "approval", "user_stop", "backoff_stop"])
 async def test_reconnect_watchdog_preserves_progress_waits_and_user_stop(monkeypatch, tmp_path, activity):
     process = _ReconnectingProcess()
     async def spawn(*args, **kwargs):
@@ -668,12 +672,14 @@ async def test_reconnect_watchdog_preserves_progress_waits_and_user_stop(monkeyp
         while process.turn_attempts == 0:
             await asyncio.sleep(0)
         params = {"threadId": "thread-1", "turnId": "reconnect-1"}
-        if activity == "tool":
-            params["item"] = {"id": "long", "type": "commandExecution"}
+        if activity in {"tool", "sleep", "sleep_stop"}:
+            params["item"] = ({"id": "long", "type": "commandExecution"} if activity == "tool"
+                              else {"id": "wait", "type": "sleep", "durationMs": 3200000})
             process._feed({"method": "item/started", "params": params})
             await asyncio.sleep(0.12)
             assert not task.done()
-            process._feed({"method": "item/completed", "params": params})
+            if activity != "sleep_stop":
+                process._feed({"method": "item/completed", "params": params})
         elif activity == "approval":
             process._feed({"id": 990, "method": "item/commandExecution/requestApproval", "params": params})
             await asyncio.wait_for(waiting.wait(), 0.5)
@@ -682,7 +688,7 @@ async def test_reconnect_watchdog_preserves_progress_waits_and_user_stop(monkeyp
             release.set()
         elif activity == "backoff_stop":
             await asyncio.wait_for(waiting.wait(), 0.5)
-        if activity in {"user_stop", "backoff_stop"}:
+        if activity.endswith("stop"):
             await runtime.interrupt()
             release.set()
         else:
@@ -1397,6 +1403,105 @@ async def test_continuation_controls_and_terminal_events(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("evidence, expected_waits, expected_answer", [
+    ("command", [5.0, 5.0], "done"),
+    ("sleep", [5.0, 5.0], "done"),
+    ("failed_tool", [5.0], None),
+    ("duplicate", [5.0], None),
+    ("heartbeat", [5.0], None),
+    ("final_answer", [5.0], "answer before disconnect"),
+    ("legacy", [5.0], "answer before disconnect"),
+])
+async def test_continuation_budget_counts_only_consecutive_failures(
+    monkeypatch, tmp_path, evidence, expected_waits, expected_answer
+):
+    class ProgressProcess(_CapacityProcess):
+        def _feed(self, message):
+            params = message.get("params", {})
+            if message.get("method") == "error" and "turnId" in params:
+                def notify(method, **payload):
+                    super(ProgressProcess, self)._feed({
+                        "method": method,
+                        "params": {
+                            "threadId": params["threadId"], "turnId": params["turnId"],
+                            **payload,
+                        },
+                    })
+
+                notify("turn/started", turn={"id": params["turnId"], "status": "inProgress"})
+                notify("error", error=params["error"], willRetry=True)
+                notify("item/agentMessage/delta", itemId="progress", delta="working")
+                if self.turn_attempts == 2:
+                    notify("item/completed", item={
+                        "type": "agentMessage", "id": "progress",
+                        "phase": "commentary", "text": "still working",
+                    })
+                    if evidence == "failed_tool":
+                        notify("item/completed", item={
+                            "type": "dynamicToolCall", "id": "tool",
+                            "status": "completed", "success": False,
+                        })
+                if evidence == "duplicate" or (
+                    self.turn_attempts == 2 and evidence in {"command", "sleep"}
+                ):
+                    item = {"type": "commandExecution", "id": "work", "status": "completed"}
+                    if evidence == "sleep":
+                        item = {"type": "sleep", "id": "work", "durationMs": 1000}
+                    notify("item/completed", item=item)
+                if self.turn_attempts == 2 and evidence in {"final_answer", "legacy"}:
+                    item = {
+                        "type": "agentMessage", "id": "answer",
+                        "text": "answer before disconnect",
+                    }
+                    if evidence == "final_answer":
+                        item["phase"] = evidence
+                    notify("item/completed", item=item)
+            super()._feed(message)
+
+    process = ProgressProcess(failures=2, codex_error_info="responseStreamDisconnected")
+    waits = []
+    observed = []
+
+    async def fake_subprocess(*_args, **_kwargs):
+        return process
+
+    async def no_wait(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
+    runtime = CodexAppServerThread(
+        codex_bin="codex", cwd=tmp_path, tools=[], event_handler=observed.append,
+        continuation_max_attempts=1, continuation_wait_budget_seconds=5,
+    )
+    # A recovered thread gets its first retry on a new outage even with a backup.
+    runtime.handoff_available = lambda: True
+    try:
+        result = await runtime.run_turn("继续")
+    finally:
+        await runtime.close()
+
+    assert waits == expected_waits
+    assert result.final_message == expected_answer
+    assert result.status == ("completed" if len(waits) == 2 else "failed")
+    waiting = [
+        event.payload for event in observed
+        if event.kind == "mac/continuationRetry" and event.payload["phase"] == "waiting"
+    ]
+    assert [(event["attempt"], event["scheduledWaitSeconds"]) for event in waiting] == [
+        (1, 5.0) for _ in expected_waits
+    ]
+    assert any(
+        event.kind == "item/completed"
+        and event.payload["item"].get("phase") == "commentary"
+        for event in observed
+    )
+    starts = [message["params"] for message in process.messages if message.get("method") == "turn/start"]
+    assert len(starts) == len(waits) + 1
+    assert all(start["threadId"] == "capacity-thread" and start["input"] == [] for start in starts[1:])
+
+
+@pytest.mark.asyncio
 async def test_steer_without_active_turn_raises_before_request(tmp_path):
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     runtime.thread_id = "thread-1"
@@ -2005,6 +2110,10 @@ async def test_stream_watchdog_silence_does_not_force_proxy_recovery(
 
     assert result.status == "completed"
     assert waits == [5.0, 15.0]
+    assert [e.payload["errorCode"] for e in result.events
+            if e.kind == "mac/continuationRetry" and e.payload["phase"] == "waiting"] == [
+        "macStreamWatchdogTimeout", "macStreamWatchdogTimeout",
+    ]
     # A slow or stalled local stream is ambiguous, not proxy evidence; only a
     # positively broken probe may repoint the node.
     assert recovery_forces == []

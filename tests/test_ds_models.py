@@ -55,6 +55,18 @@ def test_selected_channel_reaches_native_runtime(root_context, provider, channel
         assert runtime.env == {"DEEPSEEK_BASE_URL": expected_url, "DEEPSEEK_API_KEY": expected_key}
 
 
+def test_dsh_automatic_handoff_requires_key_or_native_credentials(tmp_path):
+    from mac_system.agents.lead_adapters import quota_fallback
+
+    config = settings(DEEPSEEK_API_KEY=None, DSH_HOME=tmp_path, VOLCENGINE_API_KEY=None)
+    def route():
+        return quota_fallback(config, "kimi_code", {"dsh"}, {}, lambda *_: False)
+
+    assert route() is None
+    (tmp_path / ".credentials.yaml").write_text("fixture: true")
+    assert route()[:2] == ("dsh", "deepseek")
+
+
 def test_official_credentials_never_reuse_other_channel_key():
     config = settings(DEEPSEEK_API_KEY=None)
     with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):

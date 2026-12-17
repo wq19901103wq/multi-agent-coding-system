@@ -78,6 +78,8 @@ def takeover(root_context, monkeypatch):
             outcome = control[self.provider]
             if isinstance(outcome, Exception):
                 raise outcome
+            if isinstance(outcome, TurnResult):
+                return outcome
             turn = {'id': self.provider + '-turn', 'status': outcome}
             if control.get('code'):
                 turn['error'] = {'codexErrorInfo': control['code'], 'message': 'upstream unavailable'}
@@ -631,6 +633,244 @@ def _restart_case(takeover, provider="codex"):
     thread, request, *_ = engine.store.get_restart_recovery(pid)
     return original_round, dict(project_id=pid, trigger="恢复时先检查公开记录", visible_request=request,
                                 request_origin="system_recovery", recovery_thread_id=thread)
+
+
+def _exhausted_turn(watchdog=False):
+    status = "interrupted" if watchdog else "failed"
+    events = (
+        AgentEvent("turn/completed", "saved-thread", "failed-id", {
+            "turn": {"id": "failed-id", "status": status},
+        }),
+        AgentEvent("mac/continuationRetry", "saved-thread", "failed-id", {
+            "phase": "exhausted", "attempt": 2, "stopReason": "attempt_limit",
+            "errorCode": "macStreamWatchdogTimeout" if watchdog else "responseStreamDisconnected",
+        }),
+    )
+    turn = TurnResult("saved-thread", "failed-id", status, None, events)
+    if not watchdog:
+        return turn
+    error = AppServerProtocolError("model stopped responding")
+    error.exhausted_turn = turn
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "original", "backup", "stop", "newer", "disabled", "new_session", "revoked", "rebound", "blocked",
+])
+async def test_open_round_waits_for_new_evidence_before_recovery(takeover, monkeypatch, case):
+    from mac_system.agents import orchestrator
+    from mac_system.core.auto_recovery import list_disconnected_candidates, schedule_recovery
+    from mac_system.core.provider_status import record_backend_status
+    from mac_system.models import ProjectOwnerReview
+    from unittest.mock import Mock
+
+    session, engine, calls, control = takeover
+    project = session.get(Project, "proj-root")
+    pid = project.id
+    parent = engine.service.create_project_decision(
+        pid, request_item_id="prior", native_turn_id="prior", question="继续", options=[],
+        decision="继续原任务", rationale="", impact="", reversible=True, confidence="high",
+        answer_payload={}, context_refs=[], actor_model=None, decision_type="governance",
+        execution_status="active", status="applied",
+    )
+    engine.store.set_native_thread(pid, "saved-thread")
+    record_backend_status(session, "kimi_code", None, "quota_exhausted")
+    record_backend_status(session, "codex", None, "ok", model="gpt-6.2-sol")
+    control["codex"] = _exhausted_turn(case == "backup")
+    result = await engine.run(pid, "只完成剩余部分", request_origin="project_owner", parent_decision_id=parent.id)
+    assert result.status == project.execution_status == "waiting_external"
+    row = engine.store.ensure(pid)
+    original = row.active_history_round_id
+    assert original and row.status == "idle" and not row.active_turn_id
+    assert not session.exec(select(ProjectOwnerReview)).all()
+    assert pid not in recover_interrupted_native_turns(session)
+    assert not engine.continuation_route(project, row)
+    assert calls.count(("codex", "close")) == 1
+    assert session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.payload["lifecycle_status"].as_string() == "waiting_external",
+    )).one().status == "sent"
+    host = orchestrator.AgentOrchestrator(engine.service, engine.runtime)
+    monkeypatch.setattr(host, "_engine", lambda: engine)
+    schedule = Mock()
+    monkeypatch.setattr(orchestrator, "schedule_root_turn", schedule)
+    [(candidate, pending)] = list_disconnected_candidates(session, {})
+    assert not schedule_recovery(host, session, candidate, pending, candidate.updated_at)
+    record_backend_status(session, "codex", None, "ok", model="unrelated-model")
+    assert not schedule_recovery(host, session, candidate, pending, candidate.updated_at)
+    schedule.assert_not_called()
+    if case == "backup":
+        record_backend_status(session, "kimi_code", None, "ok")
+    else:
+        record_backend_status(session, "codex", None, "ok", model="gpt-6.2-sol")
+    assert schedule_recovery(host, session, candidate, pending, candidate.updated_at)
+    assert schedule.call_count == 1
+    args = schedule.call_args
+    assert args.kwargs["continuation_id"] == original
+    if case == "stop":
+        assert (await engine.stop_turn(pid))[0]
+    elif case == "newer":
+        assert engine.store.pend_queued_request(pid, "先暂停原工作")
+    elif case == "disabled":
+        engine.settings.project_lead_failover_provider = ""
+    elif case == "new_session":
+        await engine.start_new_thread(pid)
+    elif case == "revoked":
+        engine.service.set_project_owner_enabled(pid, False)
+    elif case == "rebound":
+        project.feishu_chat_id = "other-chat"
+        session.commit()
+    elif case == "blocked":
+        record_backend_status(session, "codex", None, "quota_exhausted", model="gpt-6.2-sol")
+    control["codex"] = "completed"
+    resumed = await engine.run(*args.args[3:], **args.kwargs)
+    if case not in {"backup", "original"}:
+        assert resumed is None
+        assert [c for c in calls if c[1] == "run"] == [("codex", "run", "只完成剩余部分")]
+        return
+    assert resumed.status == "completed"
+    assert await engine.run(*args.args[3:], **args.kwargs) is None
+    history = session.exec(select(ProjectHistoryRound)).one()
+    assert history.id == original and history.report_ref and history.parent_decision_id == parent.id
+    assert history.request_origin == "project_owner"
+    assert session.exec(select(ProjectOwnerReview)).one().parent_decision_id == parent.id
+    assert not list_disconnected_candidates(session, {})
+    runs = [c for c in calls if c[1] == "run"]
+    assert len(runs) == 2
+    if case == "original":
+        assert runs[-1] == ("codex", "run", "")
+        assert calls.count(("codex", "resume", "saved-thread")) == 2
+    else:
+        assert runs[-1][0] == "kimi_code" and "只完成剩余部分" in runs[-1][2]
+        assert calls.count(("codex", "build")) == 1
+        assert row.provider_handoff["from_thread_id"] == "saved-thread"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["disabled", "wrong_turn", "no_receipt", "no_attempt", "changed", "answer", "card"])
+async def test_no_automatic_reattempt_of_closed_failure(takeover, case):
+    from dataclasses import replace
+    from mac_system.core.auto_recovery import list_disconnected_candidates
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine, calls, control = takeover
+    engine.store.set_native_thread("proj-root", "saved-thread")
+    record_backend_status(session, "kimi_code", None, "quota_exhausted")
+    result = _exhausted_turn()
+    if case == "disabled":
+        engine.settings.project_lead_failover_provider = ""
+    if case == "wrong_turn":
+        result = replace(result, turn_id="different")
+    if case == "no_receipt":
+        result = replace(result, events=result.events[1:])
+    if case == "no_attempt":
+        result.events[-1].payload["attempt"] = 0
+    if case == "changed":
+        result.events[-1].payload["stopReason"] = "error_changed"
+    if case == "answer":
+        result = replace(result, final_message="已交付")
+    control["codex"] = result
+    await engine.run("proj-root", "原任务", expected_thread_id="saved-thread" if case == "card" else None)
+    assert not list_disconnected_candidates(session, {})
+    assert not engine.store.ensure("proj-root").active_history_round_id
+
+
+def test_missing_cli_is_not_a_handoff_route(root_context, tmp_path):
+    import sys
+
+    _, engine = root_context
+    engine.settings.project_lead_failover_provider = "kimi_code"
+    engine.settings.kimi_bin = tmp_path / "missing"
+    assert "kimi_code" in engine.lead_runtime_registry.available_providers()
+    assert not engine._can_failover("proj-root")
+    engine.settings.kimi_bin = sys.executable
+    assert engine._can_failover("proj-root")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,waits,switch", [
+    ("ready", [5], True),
+    ("restart_ready", [5], True),
+    ("restart_blocked", [5, 15], False),
+    ("blocked_during_retry", [5, 15], False),
+    ("usable_again", [5, 15], True),
+    ("disabled", [5, 15], False),
+    ("card_reply", [5, 15], False),
+    ("missing", [5, 15], False),
+])
+async def test_live_backup_controls_same_thread_continuations(takeover, monkeypatch, case, waits, switch):
+    from mac_system.agents.codex_adapter import build_codex
+    from mac_system.agents.codex_runtime import CodexAppServerThread
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine, calls, _ = takeover
+    settings = engine.settings
+    settings.codex_provider_probe_enabled = False
+    settings.codex_continuation_jitter_ratio = 0
+    settings.codex_continuation_max_attempts = 3
+    if case == "disabled":
+        settings.project_lead_failover_provider = ""
+    if case in {"restart_blocked", "usable_again"}:
+        record_backend_status(session, "kimi_code", None, "quota_exhausted")
+    if case.startswith("restart"):
+        original, kwargs = _restart_case(takeover)
+    else:
+        original = None
+        engine.store.set_native_thread("proj-root", "saved-thread")
+        kwargs = dict(project_id="proj-root", trigger="保留已完成的对照")
+        if case == "card_reply":
+            kwargs["expected_thread_id"] = "saved-thread"
+
+    # Exercise the real Codex retry loop and the host. Stub only the native
+    # transport, the timer, and the replacement assistant.
+    previous = engine.lead_runtime_registry
+    registry = ProjectLeadRuntimeRegistry({"codex": lambda ctx: build_codex(settings, {}, ctx)})
+    if case != "missing":
+        registry.register("kimi_code", lambda ctx: previous.create("kimi_code", ctx))
+    engine.lead_runtime_registry = registry
+    inputs, delays = [], []
+
+    async def resume(self, thread_id):
+        self.thread_id = thread_id
+        return thread_id
+
+    async def no_wait(self, seconds):
+        delays.append(seconds)
+
+    async def native(self, text, **kwargs):
+        assert self.thread_id == "saved-thread"
+        inputs.append(text)
+        if case == "blocked_during_retry" and len(inputs) == 2:
+            record_backend_status(session, "kimi_code", None, "quota_exhausted")
+        if case == "usable_again" and len(inputs) == 3:
+            record_backend_status(session, "kimi_code", None, "ok")
+        if not switch and len(inputs) == 3:
+            return TurnResult(self.thread_id, "final", "completed", "原会话已恢复", ())
+        turn = {"id": f"failed-{len(inputs)}", "status": "failed",
+                "error": {"codexErrorInfo": "responseStreamDisconnected", "message": "lost stream"}}
+        return TurnResult(self.thread_id, turn["id"], "failed", None, (
+            AgentEvent("turn/completed", self.thread_id, turn["id"], {"turn": turn}),
+        ))
+
+    monkeypatch.setattr(CodexAppServerThread, "resume_thread", resume)
+    monkeypatch.setattr(CodexAppServerThread, "_wait_for_continuation", no_wait)
+    monkeypatch.setattr(CodexAppServerThread, "_run_turn_locked", native)
+    result = await engine.run(**kwargs)
+    assert result.status == "completed"
+    assert delays == waits
+    assert inputs[0] and inputs[1:] == [""] * len(waits)
+    assert calls.count(("kimi_code", "build")) == int(switch)
+    history = session.exec(select(ProjectHistoryRound)).one()
+    assert not original or original == history.id
+    assert history.report_ref and history.report_content == ("TAKEOVER_ANSWER" if switch else "原会话已恢复")
+    row = engine.store.ensure("proj-root")
+    if switch:
+        assert row.provider_handoff["from_thread_id"] == "saved-thread"
+        assert row.provider_handoff["status"] == "completed"
+        assert "保留已完成的对照" in row.provider_handoff["public_context"]
+    else:
+        assert row.provider == "codex" and row.native_thread_id == "saved-thread"
+        assert not row.provider_handoff
 
 
 @pytest.mark.asyncio

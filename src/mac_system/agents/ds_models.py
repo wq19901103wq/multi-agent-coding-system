@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from mac_system.agents import openrouter
 
@@ -17,6 +18,11 @@ DS_MODELS = {
     for channel in DS_CHANNELS
     for size in DS_SIZES
 }
+
+
+def dsh_credentials_path(settings) -> Path:
+    home = settings.dsh_home or Path.home() / ".dsh"
+    return home.expanduser().absolute() / ".credentials.yaml"
 
 
 def ds_model_name(size: str) -> str:

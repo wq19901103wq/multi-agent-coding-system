@@ -97,6 +97,16 @@ class AgentOrchestrator:
             expected_thread_id=expected_thread_id,
         )
 
+    def schedule_waiting_continuation(self, project, row) -> bool:
+        engine = self._engine()
+        if not engine.continuation_route(project, row):
+            return False
+        schedule_root_turn(
+            engine.bind, self.runtime, self.settings, project.id, "",
+            request_origin="system_recovery", continuation_id=row.active_history_round_id,
+        )
+        return True
+
     def provider_catalog(self) -> list[dict[str, Any]]:
         """Return configured coding backends and measured availability.
 

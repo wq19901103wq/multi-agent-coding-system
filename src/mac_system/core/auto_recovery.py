@@ -1,8 +1,7 @@
 """Disconnected-project auto recovery.
 
-The scanner handles unsubmitted requests and abandoned startup. A terminal
-failure is never permission to submit another turn. Interrupted service
-restarts have their own continuation on the original thread.
+Scan unsubmitted requests, abandoned startup and explicitly parked open
+rounds. A terminal failure is never permission to submit another turn.
 """
 
 from __future__ import annotations
@@ -14,10 +13,67 @@ from sqlalchemy import update
 from sqlmodel import Session, select
 
 from mac_system.core.project_service import ProjectService
-from mac_system.models import Project, RootAgentSession
+from mac_system.agents.root_runtime import EventKind
+from mac_system.models import Project, ProjectHistoryRound, RootAgentSession
 
 _DEFAULT_INTERVAL_SECONDS = 60
 QUEUED_REQUEST_KEY = "queued_user_request_ts"
+PENDING_CONTINUATION = "pending_continuation"
+
+
+def exhausted_without_answer(result) -> bool:
+    """Require a real terminal boundary. No inference from exception text."""
+    if not result or result.final_message or not result.turn_id or not result.events:
+        return False
+    last = result.events[-1]
+    if (last.kind != EventKind.RETRY or last.turn_id != result.turn_id
+            or last.thread_id != result.thread_id or not last.payload.get("attempt")
+            or last.payload.get("phase") != "exhausted"
+            or last.payload.get("stopReason") not in {"attempt_limit", "attempts_exhausted", "wait_budget"}):
+        return False
+    if result.status != "failed" and not (
+        result.status == "interrupted" and last.payload.get("errorCode") == "macStreamWatchdogTimeout"
+    ):
+        return False
+    for event in reversed(result.events):
+        if (event.kind == EventKind.TURN_FINISHED and event.thread_id == result.thread_id
+                and event.turn_id == result.turn_id):
+            turn = event.payload.get("turn") or {}
+            return turn.get("id") == result.turn_id and turn.get("status") == result.status
+    return False
+
+
+def open_continuation(service, project, row):
+    """An unfinished round may resume only under its original binding and authority."""
+    context = project.context or {}
+    pending = context.get(PENDING_CONTINUATION)
+    if (not isinstance(pending, dict) or project.status != "active" or project.execution_status != "waiting_external"
+            or row.status != "idle" or row.active_turn_id or row.restart_recovery_pending
+            or not row.native_thread_id or not row.last_user_request
+            or context.get("runtime_reset_required") or context.get("auto_recovery_paused")
+            or context.get(QUEUED_REQUEST_KEY) or row.next_turn_settings
+            or pending.get("binding") != [project.workspace_path, project.bot_account_id, project.feishu_chat_id]
+            or not isinstance(pending.get("source"), list) or len(pending["source"]) != 3
+            or pending.get("thread") != row.native_thread_id or pending["source"][0] != row.provider
+            or context.get("execution_provider") not in (None, "", row.provider)
+            or not row.active_history_round_id or pending.get("round") != row.active_history_round_id):
+        return None
+    history = service.session.get(ProjectHistoryRound, row.active_history_round_id)
+    if (not history or history.project_id != project.id or history.native_thread_id != row.native_thread_id
+            or history.report_status != "pending" or history.report_ref
+            or history.parent_decision_id != row.last_parent_decision_id
+            or service.session.exec(select(ProjectHistoryRound.id).where(
+                ProjectHistoryRound.project_id == project.id,
+                ProjectHistoryRound.sequence > history.sequence,
+            ).limit(1)).first()):
+        return None
+    if history.parent_decision_id:
+        decision = service.get_project_decision(history.parent_decision_id)
+        if (not service.is_project_owner_enabled(project.id) or not decision
+                or decision.project_id != project.id or decision.status != "applied"
+                or decision.execution_status != "active"):
+            return None
+    return pending
 
 
 def auto_recovery_config(agent_config: dict) -> dict:
@@ -53,10 +109,28 @@ def list_disconnected_candidates(
         if row.status == "running":
             if not row.active_history_round_id or not (row.last_user_request or "").strip():
                 continue
+        elif context.get(PENDING_CONTINUATION) and not context.get(QUEUED_REQUEST_KEY):
+            if not open_continuation(ProjectService(session), project, row):
+                continue
         elif not context.get(QUEUED_REQUEST_KEY) or project.execution_status == "running":
             continue
         candidates.append((project, row))
     return candidates
+
+
+def schedule_recovery(orchestrator, session, project, row, scanned_at):
+    """Use the account's existing scheduler. Never turn a parked job into a new request."""
+    if (project.context or {}).get(PENDING_CONTINUATION) and not project.context.get(QUEUED_REQUEST_KEY):
+        return orchestrator.schedule_waiting_continuation(project, row)
+    trigger = build_disconnected_recovery_trigger(project, row, session)
+    if not stamp_recovery_attempt(session, project, scanned_at, row=row):
+        return False
+    session.commit()
+    orchestrator.schedule_root_agent(
+        project.id, trigger, visible_request="[自动恢复] 上次执行中断，正在自动续接",
+        request_origin="system_recovery",
+    )
+    return True
 
 
 def stamp_recovery_attempt(

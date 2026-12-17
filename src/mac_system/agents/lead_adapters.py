@@ -6,7 +6,7 @@ from mac_system.agents.claude_runtime import ClaudeCodeThread
 from mac_system.agents.codex_adapter import codex_models, handoff_error
 from mac_system.agents.ds_models import (
     DS_PROVIDERS, alternate_channel, compose_ds_choice, ds_model_catalog, ds_model_name, ds_model_runtime,
-    ds_worker_models, effective_channel, model_context_key, model_default,
+    ds_worker_models, dsh_credentials_path, effective_channel, model_context_key, model_default,
     parse_ds_choice, read_ds_selection, selection_to_choice, write_ds_selection,
 )
 from mac_system.agents.dsh_runtime import DshACPThread
@@ -162,8 +162,11 @@ def quota_fallback(settings, provider, registered, context, unavailable):
             if unavailable(candidate, channel):
                 continue
             try:
-                ds_model_runtime(settings, candidate, compose_ds_choice(channel, "flash"))
+                _, env = ds_model_runtime(settings, candidate, compose_ds_choice(channel, "flash"))
             except RuntimeError:
+                continue
+            if (candidate == DshACPThread.provider_id and channel == "deepseek"
+                    and not env.get("DEEPSEEK_API_KEY") and not dsh_credentials_path(settings).is_file()):
                 continue
             # Pin both fields even on the default channel. Its default model may be different.
             updated = write_ds_selection(context, candidate, channel, "flash")

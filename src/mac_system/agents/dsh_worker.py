@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from mac_system.agents.ds_models import ds_model_name, effective_channel
+from mac_system.agents.ds_models import ds_model_name, dsh_credentials_path, effective_channel
 from mac_system.agents.runtime import _McpOnlyCliRuntime, try_parse_json
 from mac_system.config import Settings
 
@@ -55,8 +55,7 @@ class DshWorker(_McpOnlyCliRuntime):
         super().__init__(executable, model=model)
         self.api_key = settings.deepseek_api_key
         self.base_url = settings.deepseek_base_url
-        home = settings.dsh_home or Path.home() / ".dsh"
-        self.credentials = home.expanduser().absolute() / ".credentials.yaml"
+        self.credentials = dsh_credentials_path(settings)
 
     def build_command(self, prompt: str, worktree: Path, allowed_tools: list[str]) -> list[str]:
         # DSH's bundled headless profile includes shell, MCP and delegation tools.

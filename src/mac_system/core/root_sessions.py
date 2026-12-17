@@ -14,6 +14,7 @@ from mac_system.agents.lead_adapters import (
     ASYNC_CARD_PROVIDER, DEFAULT_LEAD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET,
 )
 from mac_system.agents.root_runtime import AgentEvent, EventKind, ToolContext
+from mac_system.core.auto_recovery import PENDING_CONTINUATION
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.models import (
     ASYNC_USER_INPUT_STAGE,
@@ -392,6 +393,7 @@ class RootSessionStore:
         project_row = self.session.get(Project, project_id)
         self.consume_queued_request(project_row)
         if project_row is not None:
+            self.clear_continuation(project_row)
             if (request_origin in {"human", "human_aligned"} and user_request.strip()
                     and (project_row.context or {}).get("auto_recovery_paused")):
                 context = dict(project_row.context)
@@ -438,6 +440,7 @@ class RootSessionStore:
         row = self.ensure(project_id)
         if not row.active_history_round_id:
             return None
+        self.clear_continuation(self.session.get(Project, project_id))
         history = ProjectService(self.session).finish_unreported_project_history_round(
             row.active_history_round_id,
             status=status,
@@ -452,6 +455,16 @@ class RootSessionStore:
         if commit:
             self.session.commit()
         return history
+
+    @staticmethod
+    def clear_continuation(project):
+        if project and PENDING_CONTINUATION in (project.context or {}):
+            context = dict(project.context)
+            context.pop(PENDING_CONTINUATION)
+            project.context = context
+            if project.execution_status == "waiting_external":
+                project.execution_status = "idle"
+                project.waiting_reason = project.waiting_since = None
 
     def get_restart_recovery(
         self, project_id: str
@@ -524,6 +537,9 @@ class RootSessionStore:
         if result.rowcount != 1:
             self.session.rollback()
             return False
+        project = self.session.get(Project, project_id, populate_existing=True)
+        if (project.context or {}).get(PENDING_CONTINUATION):
+            self.finish_active_history_round(project_id, status="interrupted", commit=False)
         row.last_user_request = request
         row.last_request_origin = "human"
         self.session.add(row)
