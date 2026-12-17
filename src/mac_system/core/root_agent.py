@@ -2946,12 +2946,41 @@ class RootAgentEngine:
                 handoff["public_context"] + "\n\n当前续接请求：\n" + trigger, pending=handoff
             )
 
+        async def transfer_recovery():
+            # A restart pins the first resume, not the whole turn. A reply to a
+            # native question, by contrast, belongs exclusively to its thread.
+            nonlocal pinned_thread_id, recovery_thread_id
+            if not recovery_thread_id or expected_thread_id or channel_retried:
+                return None
+            if not await self._switch_interrupted(project, trigger, recovery_thread_id, round_id):
+                return None
+            pinned_thread_id = recovery_thread_id = None
+            timing = self._turn_timings[project.id]
+            if timing.dispatch_recovery:
+                await timing.dispatch_recovery.close()
+                timing.dispatch_recovery = None
+            pending = self.store.ensure(project.id).provider_handoff
+            return await run_handoff(pending["public_context"], pending=pending)
+
+        if recovery_thread_id and not expected_thread_id:
+            observed = self._backend_observation(project, durable.provider)
+            if unusable_backend(self.session, *observed):
+                replacement = await transfer_recovery()
+                if replacement:
+                    return replacement
+                raise ProjectLeadRuntimeError("原助手额度受限，当前没有可用的接管助手。")
+
         reason = None
         quota_override = False
         try:
             root, result = await execute(trigger)
+        except (ProjectThreadChangedError, ProjectResetError, BackgroundTerminalCleanupError):
+            raise
         except (ProjectLeadRuntimeError, OSError) as exc:
             if pinned_thread_id or channel_retried:
+                replacement = await transfer_recovery()
+                if replacement:
+                    return replacement
                 raise
             failure_detail = str(exc)
             quota_override = is_quota_failure(failure_detail)
@@ -2962,12 +2991,18 @@ class RootAgentEngine:
             # Retain the adapter's bounded native retries and its successful
             # result. Interrupted/declined turns and normal task failures stay
             # with their provider; only structured infrastructure errors move.
-            if not pinned_thread_id and not channel_retried and result.status == "failed":
+            if not expected_thread_id and not channel_retried and result.status == "failed":
                 eligible, quota_error = classify_handoff(self.store.ensure(project.id).provider, result)
                 failure_detail = _turn_failure_detail(result) or ""
                 quota_override = (
                     quota_error
                     or is_quota_failure(failure_detail))
+                if recovery_thread_id:
+                    if eligible or quota_override:
+                        replacement = await transfer_recovery()
+                        if replacement:
+                            return replacement
+                    return root, result
                 if (self._can_failover(project.id)
                         and (eligible or quota_override)):
                     reason = failure_detail or "Codex provider unavailable"
@@ -3119,6 +3154,38 @@ class RootAgentEngine:
         from mac_system.agents.ds_models import ds_model_name
         return unusable_backend(self.session, provider, channel, ds_model_name("flash")) is not None
 
+    async def _switch_interrupted(self, project, trigger, thread_id, round_id):
+        """Pick one registered, permitted route for a failed restart, never a card reply."""
+        self.session.refresh(project)
+        row = self.store.ensure(project.id)
+        self.session.refresh(row)
+        provider = row.provider
+        context = project.context or {}
+        if (self.settings.project_lead_failover_provider != HANDOFF_TARGET
+                or not round_id or row.active_history_round_id != round_id
+                or self._worker_restarting(project.id, round_id)
+                or row.native_thread_id != thread_id or context.get("auto_recovery_paused")
+                or context.get("execution_provider") not in (None, "", provider)
+                or (row.provider_handoff or {}).get("status") == "pending"
+                or backend_channel(self.settings, provider, context) == "openrouter"):
+            return False
+
+        registered = set(self.lead_runtime_registry.available_providers()) - {provider}
+        source = self._backend_observation(project, provider)
+        for target in (HANDOFF_SOURCE, HANDOFF_TARGET):
+            if target in registered and not unusable_backend(
+                    self.session, *self._backend_observation(project, target)):
+                return await self._switch_temporary(
+                    project, row, source, round_id, target, None, trigger, thread_id=thread_id)
+        # Reuse the validated Flash routes when the configured backup is blocked.
+        fallback = quota_fallback(self.settings, HANDOFF_TARGET, registered, context, self._backend_unavailable)
+        if not fallback:
+            return False
+        target, _, updated = fallback
+        return await self._switch_temporary(
+            project, row, source, round_id, target, selected_model(target, updated), trigger,
+            thread_id=thread_id)
+
     async def _auto_switch_quota(self, project, detail, observed, trigger=""):
         """Choose one eligible replacement. Codex-origin handoffs use run_handoff."""
         provider, channel, model = observed
@@ -3157,6 +3224,11 @@ class RootAgentEngine:
             target, _, context = replacement
             choice = selected_model(target, context)
 
+        return await self._switch_temporary(project, row, observed, round_id, target, choice, trigger)
+
+    async def _switch_temporary(self, project, row, observed, round_id, target, choice, trigger,
+                                *, thread_id=None):
+        provider, channel, model = observed
         with _ROOT_THREADS_GUARD:
             handle = _ROOT_THREADS.get(project.id)
         if handle is not None:
@@ -3165,7 +3237,11 @@ class RootAgentEngine:
         self.session.refresh(row)
         self.session.refresh(project)
         if (row.provider != provider or row.active_history_round_id != round_id
-                or project.id in _ROOT_STOPS or project.id in _PROJECT_RESETTING):
+                or project.id in _ROOT_STOPS or project.id in _PROJECT_RESETTING
+                or (thread_id and (row.native_thread_id != thread_id
+                                   or (project.context or {}).get("auto_recovery_paused")
+                                   or (project.context or {}).get("runtime_reset_required")
+                                   or (project.context or {}).get("execution_provider") not in (None, "", provider)))):
             raise ProjectThreadChangedError("项目执行已变化，取消本次接管。")
         context = dict(project.context or {})
         if choice:
@@ -3186,8 +3262,9 @@ class RootAgentEngine:
             **context, "execution_provider": target, "project_lead_provider": target,
             "quota_failover": marker,
         }
+        reason = "重启后未能恢复" if thread_id else "的额度或并发受限"
         await self.service.log_event(
-            project.id, "WARNING", "Temporary quota takeover",
+            project.id, "WARNING", "Temporary restart takeover" if thread_id else "Temporary quota takeover",
             {"from_provider": provider, "to_provider": target, "choice": choice,
              "original_provider": marker["original_provider"], "history_round_id": round_id},
         )
@@ -3195,7 +3272,7 @@ class RootAgentEngine:
         self._prepare_quota_handoff(
             project, row, target, trigger,
             f"[{self._project_display_name(project)}] {target_label} 临时接管",
-            f"{worker_display(provider)} 的额度或并发受限。{target_label} 将接续未完成的工作。"
+            f"{worker_display(provider)} {reason}。{target_label} 将接续未完成的工作。"
             "原选择已保留，确认恢复可用后在下一轮切回。",
         )
         self.session.commit()

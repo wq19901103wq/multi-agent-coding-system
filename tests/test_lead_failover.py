@@ -65,6 +65,8 @@ def takeover(root_context, monkeypatch):
             return self.thread_id
 
         async def resume_thread(self, thread_id):
+            if control.get("resume_error") == self.provider:
+                raise AppServerProtocolError("native transport unavailable")
             self.thread_id = thread_id
             calls.append((self.provider, 'resume', thread_id))
             return thread_id
@@ -617,3 +619,99 @@ async def test_first_committed_handoff_result_is_already_closed_and_deliverable(
         event.remove(session, "after_commit", first_result)
     assert snapshots == [("idle", None, "delivery_pending",
                           None if path == "restore" else "completed", ["pending"], [])]
+
+def _restart_case(takeover, provider="codex"):
+    session, engine, calls, control = takeover
+    pid = "proj-root"
+    engine.store.ensure(pid, provider=provider)
+    engine.store.set_native_thread(pid, "saved-thread")
+    row = engine.store.begin_turn(pid, user_request="保留已完成的对照，只整理未完成的结果")
+    original_round = row.active_history_round_id
+    assert pid in recover_interrupted_native_turns(session)
+    thread, request, *_ = engine.store.get_restart_recovery(pid)
+    return original_round, dict(project_id=pid, trigger="恢复时先检查公开记录", visible_request=request,
+                                request_origin="system_recovery", recovery_thread_id=thread)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["resume", "disconnect", "structured", "marked", "reverse"])
+async def test_restart_failure_hands_off_once_in_same_round(takeover, failure):
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine, calls, control = takeover
+    source, target = ("kimi_code", "codex") if failure == "reverse" else ("codex", "kimi_code")
+    original_round, kwargs = _restart_case(takeover, source)
+    control[target] = "completed"
+    control[source] = AppServerProtocolError("Codex connection did not recover within the bounded same-thread continuation attempts")
+    if failure == "resume":
+        control["resume_error"] = source
+    if failure == "structured":
+        control.update(codex="failed", code="responseStreamDisconnected")
+    if failure == "marked":
+        record_backend_status(session, source, None, "quota_exhausted")
+    result = await engine.run(**kwargs)
+    assert result.status == "completed"
+    if failure == "marked":
+        assert not any(c[0] == source for c in calls)
+    else:
+        assert calls.index((source, "close")) < calls.index((target, "build"))
+    assert not any(c[:2] == (target, "resume") for c in calls)
+    runs = [c for c in calls if c[:2] == (target, "run")]
+    assert len(runs) == 1 and "保留已完成的对照" in runs[0][2] and "不得重复" in runs[0][2]
+    assert engine.store.ensure("proj-root").provider_handoff["status"] == "completed"
+    history = session.exec(select(ProjectHistoryRound)).one()
+    assert history.id == original_round and history.report_ref and history.report_content == "TAKEOVER_ANSWER"
+    assert len(session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key.startswith("provider-handoff:"))).all()) == 1
+    assert await engine.run(**kwargs) is None
+    assert calls.count((target, "build")) == 1
+
+
+@pytest.mark.asyncio
+async def test_restart_skips_blocked_kimi_and_channel_without_retrying_source(takeover):
+    from mac_system.core.provider_status import record_backend_status
+    from tests.test_ds_models import settings
+
+    session, engine, calls, control = takeover
+    engine.settings = settings(PROJECT_LEAD_FAILOVER_PROVIDER="kimi_code")
+    _, kwargs = _restart_case(takeover)
+    record_backend_status(session, "kimi_code", None, "quota_exhausted")
+    record_backend_status(session, "claude_code", "volcengine", "quota_exhausted", model="deepseek-v4-flash")
+    def create(context):
+        assert context.lead_model == "deepseek-flash"
+        client = engine.lead_runtime_registry.create("codex", context)
+        client.provider = "claude_code"
+        return client
+    engine.lead_runtime_registry.register("claude_code", create)
+    control["claude_code"] = "completed"
+    assert (await engine.run(**kwargs)).status == "completed"
+    assert [c[0] for c in calls if c[1] == "run"] == ["codex", "claude_code"]
+    assert session.get(Project, "proj-root").context["quota_failover"]["original_provider"] == "codex"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["disabled", "no_target", "close", "changed", "terminal", "backup"])
+async def test_restart_does_not_override_stop_policy_or_replay_failed_work(takeover, blocked):
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine, calls, control = takeover
+    _, kwargs = _restart_case(takeover)
+    if blocked == "disabled":
+        engine.settings.project_lead_failover_provider = ""
+    elif blocked == "no_target":
+        record_backend_status(session, "kimi_code", None, "quota_exhausted")
+    elif blocked == "close":
+        control["close_fails"] = True
+    elif blocked == "changed":
+        control["codex"] = module.ProjectThreadChangedError("new thread")
+    elif blocked == "terminal":
+        control["codex"] = "failed"
+    elif blocked == "backup":
+        control["kimi_code"] = AppServerProtocolError("backup unavailable")
+    if blocked == "terminal":
+        assert (await engine.run(**kwargs)).status == "failed"
+    else:
+        with pytest.raises(RuntimeError):
+            await engine.run(**kwargs)
+    assert [c[0] for c in calls if c[1] == "run"] == (
+        ["codex", "kimi_code"] if blocked == "backup" else ["codex"])
