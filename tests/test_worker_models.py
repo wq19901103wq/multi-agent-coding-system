@@ -164,3 +164,45 @@ async def test_retry_and_restored_result_keep_model(root_context, router, monkey
         assert calls == [ASTRA, ASTRA]
     finally:
         await recovery.close()
+
+
+@pytest.mark.asyncio
+async def test_quota_settles_attempt_and_hides_only_rejected_model(root_context, router, monkeypatch):
+    from mac_system.agents.claude_worker import api_failure_metadata
+    from mac_system.core.provider_status import record_backend_status, unusable_backend
+
+    session, engine = root_context
+    _, roster, send = _dispatch_fixture(root_context, "codex", None)
+    engine.runtime = router
+    engine.settings.anthropic_base_url = ARK
+    project = engine.service.require_project("proj-root")
+    ctx = ToolContext("thread", "turn", "lookup", "list_agents")
+    error = api_failure_metadata({"api_error_status": 429}, "You have exceeded the weekly usage quota.")
+    assert not error["retryable"]
+    calls = []
+
+    async def reject(self, agent_type, **kwargs):
+        calls.append(self.model)
+        return AgentRuntimeResult(False, None, [], "", None, failure=error)
+
+    monkeypatch.setattr(type(router.providers["claude_code"]), "execute", reject)
+    await send("start", _job("attempt", "claude_code"), action="start")
+    result = await send("get", action="result", task_name="attempt", wait_seconds=5)
+    assert result["status"] == "failed"
+    session.expire_all()
+    assert unusable_backend(session, "claude_code", "volcengine", ARK_FLASH)
+    assert not unusable_backend(session, "claude_code", "deepseek", ARK_FLASH)
+    assert not unusable_backend(session, "claude_code", "volcengine", PRO)
+    record_backend_status(session, "codex", None, "quota_exhausted", model=SOL)
+    for entries in [roster({}, ctx)["agents"], (await engine._list_external_agents(project, {}, ctx))["providers"]]:
+        profiles = {item["id"]: item["profile"] for item in entries}
+        assert "claude_code" not in profiles
+        assert profiles["codex"]["models"] == [ASTRA]
+        assert profiles["codex"]["model"] is None
+    for task in [dict(_job("again", "claude_code"), retry_of="attempt"), _job("other", "codex")]:
+        with pytest.raises(ValueError, match="Model unavailable"):
+            await send("stale", task, action="start")
+    assert calls == [ARK_FLASH]
+    assert engine._resolve_worker_model("codex", ASTRA) == ASTRA
+    assert (await send("get2", action="result", task_name="attempt"))["status"] == "failed"
+    assert len(session.exec(select(AgentSession)).all()) == 1

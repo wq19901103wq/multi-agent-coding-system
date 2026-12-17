@@ -382,3 +382,46 @@ def test_takeover_progress_names_current_provider_without_rewriting_text():
     assert module._native_activity_card('item/completed', {
         'type': 'agentMessage', 'text': user_text,
     }, provider='Kimi')[0] == user_text
+
+
+@pytest.mark.asyncio
+async def test_handoff_notice_network_failure_does_not_block_replacement(takeover, monkeypatch):
+    session, engine, calls, _ = takeover
+    send = engine.feishu_bridge._send_interactive
+
+    async def flaky(recipient, card, **kwargs):
+        if '助手自动接管' in str(card):
+            raise httpx.ConnectError("offline")
+        return await send(recipient, card, **kwargs)
+
+    monkeypatch.setattr(engine.feishu_bridge, "_send_interactive", flaky)
+    assert (await engine.run("proj-root", "继续")).status == "completed"
+    notice = session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key.startswith("provider-handoff:"))).one()
+    assert notice.status == "failed"
+    assert len([c for c in calls if c[:2] == ("kimi_code", "run")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_switch_alert_replay_is_scoped_to_round_and_target(takeover):
+    session, engine, calls, _ = takeover
+    project = session.get(Project, "proj-root")
+    bridge = engine.feishu_bridge
+    engine.feishu_bridge = None
+
+    async def alert(target):
+        await engine._publish_ds_quota_alert(project, "claude_code", "weekly usage quota", target)
+
+    engine.store.begin_turn(project.id, user_request="第一次")
+    await alert("deepseek-flash")
+    pending = session.exec(select(NotificationOutbox)).one()
+    assert pending.status == "pending"
+    engine.feishu_bridge = bridge
+    await alert("deepseek-flash")
+    await alert("deepseek-flash")
+    await alert("volcengine-flash")
+    engine.store.begin_turn(project.id, user_request="第二次")
+    await alert("deepseek-flash")
+    assert len(bridge.cards) == 3
+    rows = session.exec(select(NotificationOutbox)).all()
+    assert len(rows) == 3 and all(row.status == "sent" and row.attempt_count == 1 for row in rows)

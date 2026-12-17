@@ -305,3 +305,35 @@ async def test_kimi_owner_uses_empty_native_tools_and_explicit_empty_mcp(tmp_pat
     finally:
         await runtime.close()
     assert not spec_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_weekly_quota_hands_approval_to_backup_and_skips_exhausted_owner(owner_multi_provider, monkeypatch):
+    from mac_system.core.provider_status import unusable_backend
+
+    owner, project, calls, failing = owner_multi_provider
+    owner.settings.claude_model = "requested-flash"
+    owner.settings.anthropic_base_url = "https://ark.cn-beijing.volces.com/api/coding"
+    project.context = {"execution_provider": "claude_code"}
+    create = owner.runtime_registry.create
+
+    def runtime(provider, context):
+        value = create(provider, context)
+        if provider == "claude_code":
+            async def run(*args, **kwargs):
+                value.active_model = "dated-flash"
+                return TurnResult(value.thread_id, "turn", "failed", None, (
+                    AgentEvent("turn/completed", value.thread_id, "turn", {"turn": {"error": {
+                        "message": "API Error: Request rejected (429) · You have exceeded the weekly usage quota."
+                    }}}),
+                ))
+            value.run_turn = run
+        return value
+
+    monkeypatch.setattr(owner.runtime_registry, "create", runtime)
+    for _ in range(2):
+        assert (await owner.decide(project, [_question()])).outcome == "defer"
+    assert unusable_backend(owner.service.session, "claude_code", "volcengine", "requested-flash")
+    assert calls.count(("claude_code", "build")) == 1
+    assert calls.count(("kimi_code", "run")) == 2
+    assert calls.index(("claude_code", "close")) < calls.index(("kimi_code", "build"))

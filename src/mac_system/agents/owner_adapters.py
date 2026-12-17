@@ -132,6 +132,7 @@ def _build_claude_owner_runtime(
     # its explicit read-only MAC tools, from a directory outside the workspace.
     return _ClaudeOwnerThread(
         claude_bin=context.settings.claude_bin,
+        model=context.settings.claude_model,
         cwd=context.owner_dir,
         tools=list(context.tools),
         event_handler=context.event_handler,

@@ -4,7 +4,7 @@ from __future__ import annotations
 from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
 from mac_system.agents.codex_adapter import build_codex, codex_models, handoff_error
 from mac_system.agents.ds_models import (
-    DS_PROVIDERS, alternate_channel, compose_ds_choice, ds_model_catalog, ds_model_runtime,
+    DS_PROVIDERS, alternate_channel, compose_ds_choice, ds_model_catalog, ds_model_name, ds_model_runtime,
     effective_channel, model_context_key, model_default,
     parse_ds_choice, read_ds_selection, selection_to_choice, write_ds_selection,
 )
@@ -166,6 +166,15 @@ def backend_channel(settings, provider, context):
     return channel or effective_channel(settings, provider, None)
 
 
+def lead_backend_model(settings, provider, context):
+    if provider in DS_PROVIDERS:
+        _, size = read_ds_selection(context, provider)
+        if size:
+            return ds_model_name(size)
+        return settings.claude_model if provider == ClaudeCodeThread.provider_id else None
+    return selected_model(provider, context) or model_default(provider)
+
+
 def alternate_model(settings, provider, context, unavailable):
     """Return an available, validated channel choice or leave the session alone."""
     previous = selected_model(provider, context)
@@ -199,8 +208,7 @@ def quota_fallback(settings, provider, registered, context, unavailable):
                 ds_model_runtime(settings, candidate, compose_ds_choice(channel, "flash"))
             except RuntimeError:
                 continue
-            updated = dict(context or {})
-            if channel != default:
-                updated = write_ds_selection(updated, candidate, channel, "flash")
+            # A saved selection for the target must not override the channel we just checked.
+            updated = write_ds_selection(context, candidate, channel if channel != default else None, "flash")
             return candidate, channel, updated
     return None

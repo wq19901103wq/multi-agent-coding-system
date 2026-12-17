@@ -50,7 +50,7 @@ from mac_system.agents.delegation_workspace import INLINE_PATCH_BYTES
 from mac_system.agents.lead_adapters import (
     ASYNC_CARD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, QUOTA_FALLBACKS, VISION_TARGET,
     alternate_model, backend_channel, build_lead_registry, changed_model_context,
-    classify_handoff, lead_models, native_error_info, quota_fallback, selected_model,
+    classify_handoff, lead_backend_model, lead_models, native_error_info, quota_fallback, selected_model,
     worker_display, worker_model,
 )
 from mac_system.agents.ds_models import DS_PROVIDERS, is_quota_failure, is_vision_failure
@@ -1634,11 +1634,9 @@ class RootAgentEngine:
         old_thread_id = row.native_thread_id
         if switching:
             self.store.switch_provider(project.id, provider, commit=False)
-            # An explicit /agent choice overrides every recorded mark of that
-            # backend: the user asserts it is usable; a fresh failure will
-            # re-record the mark and the next turn resumes failover.
-            clear_backend_marks(self.session, provider)
         context = row.next_context(project.context)
+        if switching or old_model != new_model:
+            self._clear_chosen_backend(provider, context, commit=False)
         if fresh:
             row.native_thread_id = None
             context["root_thread_reset_pending"] = True
@@ -1690,9 +1688,9 @@ class RootAgentEngine:
     ) -> tuple[str, str]:
         if provider not in self.lead_runtime_registry.available_providers():
             raise RuntimeError("该助手尚未接入项目主会话，不能安全切换。")
-        async with self._edit_turn_settings(project_id) as (row, pending, _):
+        async with self._edit_turn_settings(project_id) as (row, pending, context):
             if row.provider == provider:
-                clear_backend_marks(self.session, provider)
+                self._clear_chosen_backend(provider, context)
             pending["provider"] = provider
             return row.next_provider, provider
 
@@ -2631,7 +2629,13 @@ class RootAgentEngine:
             if updated is not None:
                 context.clear()
                 context.update(updated)
+            else:
+                self._clear_chosen_backend(provider, context)
             return old_model, model
+
+    def _clear_chosen_backend(self, provider, context, *, commit=True):
+        clear_backend_marks(self.session, provider, backend_channel(self.settings, provider, context),
+                            lead_backend_model(self.settings, provider, context), commit=commit)
 
     async def _run_with_failover(
         self, project, trigger, progress_state, *, expected_thread_id: str | None = None,
@@ -2735,6 +2739,7 @@ class RootAgentEngine:
                         channel_retried = True
                         self._update_progress(project.id, label=switch_label, detail="")
                         return await execute(text, starting_handoff=starting_handoff)
+                    raise ProjectLeadRuntimeError(f"{provider_now} 已标记额度受限，当前无可用接管目标。")
             if starting_handoff:
                 with _ROOT_THREADS_GUARD:
                     if not handoff_round_is_active():
@@ -2847,8 +2852,7 @@ class RootAgentEngine:
                     if not handoff_round_is_active():
                         return interrupted_handoff()
                     notice = self._stage_handoff_notice(project, pending)
-                if notice is not None:
-                    await retry_notification(self.service, self.feishu_bridge, notice)
+                await self._send_switch_notice(notice)
                 root, result = await execute(text, starting_handoff=True)
                 with _ROOT_THREADS_GUARD:
                     self.session.refresh(self.store.ensure(project.id))
@@ -2905,6 +2909,7 @@ class RootAgentEngine:
         return (
             self.settings.project_lead_failover_provider == HANDOFF_TARGET
             and row.provider == HANDOFF_SOURCE
+            and unusable_backend(self.session, HANDOFF_TARGET, None) is None
             and (project.context or {}).get("execution_provider") in (None, "", HANDOFF_SOURCE)
             and self.store.can_prepare_provider_handoff(project_id, provider=HANDOFF_TARGET)
         )
@@ -3002,7 +3007,7 @@ class RootAgentEngine:
 
     def _stage_handoff_notice(self, project, handoff) -> NotificationOutbox | None:
         """Persist the notice while the handoff can still be stopped atomically."""
-        if self.feishu_bridge is None or not project.feishu_chat_id:
+        if not project.feishu_chat_id:
             return None
         key = f"provider-handoff:{handoff['id']}"
         return self.service.enqueue_notification(
@@ -3028,7 +3033,8 @@ class RootAgentEngine:
         """Provider + effective DS channel + model identifying the backend instance."""
 
         name = model.strip() if isinstance(model, str) else None
-        return provider, backend_channel(self.settings, provider, project.context), name or None
+        configured = lead_backend_model(self.settings, provider, project.context)
+        return provider, backend_channel(self.settings, provider, project.context), configured or name
 
     def _backend_unavailable(self, provider, channel):
         # Both alternate_model and quota_fallback select the Flash instance.
@@ -3192,12 +3198,33 @@ class RootAgentEngine:
         await self._publish_vision_alert(project, vision_detail, VISION_TARGET)
         return True
 
+    async def _send_switch_notice(self, notice: NotificationOutbox | None) -> None:
+        if notice is None or self.feishu_bridge is None:
+            return
+        try:
+            await retry_notification(self.service, self.feishu_bridge, notice)
+        except Exception:
+            # The durable outbox owns delivery. A network error cannot undo a switch.
+            logger.warning("Switch notice delivery failed: %s", notice.id, exc_info=True)
+
+    async def _publish_switch_notice(self, project, event, title, body):
+        if not project.feishu_chat_id:
+            return
+        row = self.store.ensure(project.id)
+        turn = row.active_history_round_id or row.active_turn_id or generate_id("switch")
+        key = f"{event}:{project.id}:{turn}"
+        notice = self.service.enqueue_notification(
+            dedupe_key=key, project_id=project.id, recipient_id=project.feishu_chat_id,
+            recipient_type="chat_id", intent_type="report",
+            payload={"card": build_content_card(title, body, color="orange"),
+                     "projection_key": key, "subject_type": "root_agent", "subject_id": project.id,
+                     "lifecycle_status": "published", "resulting_state": "running"},
+        )
+        await self._send_switch_notice(notice)
+
     async def _publish_vision_alert(self, project, vision_detail, new_provider):
         """User-visible card for a vision-capability failure and any auto switch."""
 
-        if self.feishu_bridge is None or not project.feishu_chat_id:
-            return
-        key = f"vision-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
         if new_provider is not None:
             label = self.lead_runtime_registry.display_name(new_provider)
             title = f"[{self._project_display_name(project)}] 当前模型不支持图片，已切换 {label}"
@@ -3213,20 +3240,11 @@ class RootAgentEngine:
                 "且没有已注册的视觉执行体可用。"
                 "\n请稍后重试，或在该项目发送 `/agent` 手动切换到支持图片的助手。"
             )
-        await deliver_card(
-            self.service, self.feishu_bridge, dedupe_key=key,
-            recipient_id=project.feishu_chat_id, recipient_type="chat_id", intent_type="report",
-            card=build_content_card(title, body, color="orange"),
-            project_id=project.id, projection_key=key, subject_type="root_agent",
-            subject_id=project.id, lifecycle_status="published", resulting_state="running",
-        )
+        await self._publish_switch_notice(project, f"vision-alert:{new_provider}", title, body)
 
     async def _publish_kimi_quota_alert(self, project, quota_detail, new_provider):
         """User-visible card for a Kimi quota failure and any automatic switch."""
 
-        if self.feishu_bridge is None or not project.feishu_chat_id:
-            return
-        key = f"kimi-quota-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
         if new_provider is not None:
             title = f"[{self._project_display_name(project)}] Kimi 额度受限，已自动切换助手"
             body = (
@@ -3241,21 +3259,12 @@ class RootAgentEngine:
                 "且没有其他已配置可用渠道的助手。"
                 "\n请稍后重试，或在该项目发送 `/agent claude` / `/agent dsh` 手动切换。"
             )
-        await deliver_card(
-            self.service, self.feishu_bridge, dedupe_key=key,
-            recipient_id=project.feishu_chat_id, recipient_type="chat_id", intent_type="report",
-            card=build_content_card(title, body, color="orange"),
-            project_id=project.id, projection_key=key, subject_type="root_agent",
-            subject_id=project.id, lifecycle_status="published", resulting_state="running",
-        )
+        await self._publish_switch_notice(project, f"kimi-quota-alert:{new_provider}", title, body)
 
     async def _publish_ds_quota_alert(self, project, provider, quota_detail, new_choice):
         """User-visible billing alert; also the record of an automatic switch."""
 
-        if self.feishu_bridge is None or not project.feishu_chat_id:
-            return
         assistant = self.lead_runtime_registry.display_name(provider)
-        key = f"ds-quota-alert:{project.id}:{datetime.now().astimezone().date().isoformat()}"
         if new_choice is not None:
             title = f"[{self._project_display_name(project)}] {assistant} 额度受限，已自动切换"
             body = (
@@ -3270,13 +3279,7 @@ class RootAgentEngine:
                 "且没有其他已配置的可用渠道。"
                 "\n额度恢复后可重试，也可以用 `/model` 选择其他可用渠道。"
             )
-        await deliver_card(
-            self.service, self.feishu_bridge, dedupe_key=key,
-            recipient_id=project.feishu_chat_id, recipient_type="chat_id", intent_type="report",
-            card=build_content_card(title, body, color="orange"),
-            project_id=project.id, projection_key=key, subject_type="root_agent",
-            subject_id=project.id, lifecycle_status="published", resulting_state="running",
-        )
+        await self._publish_switch_notice(project, f"ds-quota-alert:{provider}:{new_choice}", title, body)
 
     async def _root_thread(
         self, project: Project, *, expected_thread_id: str | None = None
@@ -3745,12 +3748,8 @@ class RootAgentEngine:
         """Return current provider evidence without changing project state."""
 
         del arguments, context
-        providers = sorted(self._available_external_providers(project))
-        profiles = {
-            provider: profile
-            for provider, profile in self.runtime.provider_profiles().items()
-            if provider in providers
-        }
+        profiles = self._available_worker_profiles(self._available_external_providers(project))
+        providers = sorted(profiles)
         metrics = self.store.provider_metrics(providers)
         return {
             "providers": [
@@ -3929,8 +3928,34 @@ class RootAgentEngine:
                 for name, access in self.runtime.delegation_catalog().items()
                 if access & allowed
                 and config.get(name, {}).get("enabled", True)
-                and unusable_backend(session, name, None) is None
             }
+
+    def _available_worker_profiles(self, providers):
+        """Availability limits new executions only. Finished results remain collectible."""
+        profiles = self.runtime.provider_profiles()
+        available = {}
+        with Session(self.bind) as session:
+            for name in providers:
+                profile = profiles.get(name) or {}
+                channel = backend_channel(self.settings, name, {})
+                models = profile.get("models") or [worker_model(name, profile, self.settings)]
+                usable = [m for m in models if unusable_backend(session, name, channel, m) is None]
+                if not usable:
+                    continue
+                if profile.get("models") and usable != models:
+                    # An alternate model may cost more. Require an explicit choice.
+                    profile = {**profile, "models": usable,
+                               "model": profile.get("model") if profile.get("model") in usable else None}
+                available[name] = profile
+        return available
+
+    def _resolve_worker_model(self, provider, requested):
+        model = self.runtime.resolve_worker_model(provider, requested)
+        name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
+        with Session(self.bind) as session:
+            if unusable_backend(session, provider, backend_channel(self.settings, provider, {}), name):
+                raise ValueError("Model unavailable after quota rejection. Refresh the agent list and choose an available model.")
+        return model
 
     def _delegation_tools(self, project: Project, scope: _DispatchScope | None = None,
                           *, recovery: _DispatchRecovery | None = None) -> list[DynamicTool]:
@@ -4005,9 +4030,9 @@ class RootAgentEngine:
             catalog = self._delegation_catalog(project.id, context, current)
             if not current.budget.remaining:
                 catalog = {}
-            profiles = self.runtime.provider_profiles()
+            profiles = self._available_worker_profiles(catalog)
             with Session(self.bind) as session:
-                metrics = RootSessionStore(session).provider_metrics(sorted(catalog))
+                metrics = RootSessionStore(session).provider_metrics(sorted(profiles))
             return {
                 "agents": [
                     {"id": name, "access": catalog[name], "tools": list(self.runtime.delegation_tools_for(name)),
@@ -4018,7 +4043,7 @@ class RootAgentEngine:
                                   "Python 3 standard library, only $TMPDIR writable."}
                         if self.runtime.uses_verification_shell(name) else {}),
                      "recent_metrics": metrics.get(name, {})}
-                    for name in sorted(catalog)
+                    for name in sorted(profiles)
                 ],
                 "configured_timeout_limit_seconds": limit,
                 "parent_remaining_seconds": (None if current.deadline is None
@@ -4379,7 +4404,7 @@ class RootAgentEngine:
                     inherited_tools = prior.call["requires"]
                     if requested_model is None and prior.call["provider"] == task["assignee"]:
                         requested_model = prior.call.get("model")
-                model = self.runtime.resolve_worker_model(task["assignee"], requested_model)
+                model = self._resolve_worker_model(task["assignee"], requested_model)
                 requires = task.get("requires", inherited_tools)
                 if requires and not set(requires).issubset(self.runtime.delegation_tools_for(task["assignee"])):
                     raise ValueError("Assignee lacks required tools. Supply the inputs or report the limitation.")
@@ -4517,7 +4542,7 @@ class RootAgentEngine:
                             catalog = self._delegation_catalog(project.id, context, current)
                             if row.access not in catalog.get(row.provider, ()):
                                 raise ValueError("原执行者或权限已不可用")
-                            self.runtime.resolve_worker_model(row.provider, call.get("model"))
+                            self._resolve_worker_model(row.provider, call.get("model"))
                             if call["requires"] and not set(call["requires"]).issubset(
                                     self.runtime.delegation_tools_for(row.provider)):
                                 raise ValueError("原执行者已不支持任务所需的工具")
@@ -4785,7 +4810,7 @@ class RootAgentEngine:
         async def execute(tool_call_id: str) -> dict[str, Any]:
             nonlocal owned_id, timeout_limit, resume_note
             provider = str(arguments["provider"])
-            model = self.runtime.resolve_worker_model(provider, arguments.get("model"))
+            model = self._resolve_worker_model(provider, arguments.get("model"))
             if delegated:
                 catalog = self._delegation_catalog(project.id, context, delegated)
                 if arguments["access"] not in catalog.get(provider, ()):
@@ -4983,6 +5008,7 @@ class RootAgentEngine:
                         # Setup may have yielded while the user disabled delegation.
                         if access not in self._delegation_catalog(project.id, context, delegated).get(provider, ()):
                             raise ValueError("Assignee or access unavailable. Refresh list_agents.")
+                        self._resolve_worker_model(provider, model)
                         if recovery:
                             stack.push_async_callback(recovery.close)
                             recovery.start(context.thread_id, context.turn_id)
@@ -5042,13 +5068,6 @@ class RootAgentEngine:
                     failure_detail = _compact_text(
                         redact_text(result.logs), limit=4_000
                     )
-            if result.success or (failure_detail and is_quota_failure(failure_detail)):
-                channel = backend_channel(self.settings, provider, {})
-                name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
-                if not result.success or unusable_backend(tool_session, provider, channel, name):
-                    record_backend_status(tool_session, provider, channel,
-                                          "ok" if result.success else "quota_exhausted",
-                                          failure_detail or "", model=name)
             stored_payload = {
                 **lineage,
                 **delivery,
@@ -5092,6 +5111,16 @@ class RootAgentEngine:
                 persisted_agent = result_session.get(AgentSession, agent.id)
                 if persisted_agent is None:
                     raise RuntimeError(f"external agent session disappeared: {agent.id}")
+                if persisted_agent.status != "running" or persisted_agent.result.get("spawn_tool_call_id") != tool_call_id:
+                    raise RuntimeError("Worker attempt is no longer current")
+                # Commit the exact attempt and its backend observation together.
+                channel = backend_channel(self.settings, provider, {})
+                name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
+                if ((result.success and unusable_backend(result_session, provider, channel, name))
+                        or (not result.success and is_quota_failure(failure_detail))):
+                    record_backend_status(result_session, provider, channel,
+                                          "ok" if result.success else "quota_exhausted",
+                                          failure_detail or "", model=name, commit=False)
                 RootSessionStore(result_session).update_agent(
                     persisted_agent,
                     status=status,
@@ -5202,8 +5231,9 @@ class RootAgentEngine:
         ]
         if len(task_names) != len(agents) or len(set(task_names)) != len(task_names):
             raise ValueError("Each parallel external agent needs a unique task_name")
-        for item in agents:
-            self.runtime.resolve_worker_model(item["provider"], item.get("model"))
+        if not delegated:
+            for item in agents:
+                self._resolve_worker_model(item["provider"], item.get("model"))
 
         # Keep the committed call ID available without holding a connection
         # while the batch awaits its workers.

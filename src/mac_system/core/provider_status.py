@@ -28,9 +28,9 @@ def backend_key(provider: str, channel: str | None = None, model: str | None = N
 
 def record_backend_status(
     session: Session, provider: str, channel: str | None,
-    status: str, detail: str = "", *, model: str | None = None,
+    status: str, detail: str = "", *, model: str | None = None, commit: bool = True,
 ) -> None:
-    """Persist one observation; commits immediately (short transaction)."""
+    """Allow one transaction with the worker result that produced the observation."""
 
     if status not in {"ok", "quota_exhausted"}:
         raise ValueError(f"未知后端状态：{status}")
@@ -45,7 +45,8 @@ def record_backend_status(
             row = session.get(BackendStatus, parent)
             if row is not None and row.status != "ok":
                 row.status, row.detail, row.updated_at = "ok", "", values["updated_at"]
-    session.commit()
+    if commit:
+        session.commit()
 
 
 def unusable_backend(
@@ -69,17 +70,11 @@ def unusable_backend(
     return None
 
 
-def clear_backend_marks(session: Session, provider: str) -> None:
-    """Explicit user choice asserts the whole backend usable: drop every mark
-    under the provider across channels and models."""
-
-    victims = [row for row in session.exec(select(BackendStatus)).all()
-               if row.id == provider or row.id.startswith(f"{provider}:")]
-    if not victims:
-        return
-    for row in victims:
-        session.delete(row)
-    session.commit()
+def clear_backend_marks(session: Session, provider: str, channel: str | None,
+                        model: str | None, *, commit: bool = True) -> None:
+    """A manual choice reopens that route without clearing unrelated instances."""
+    if unusable_backend(session, provider, channel, model):
+        record_backend_status(session, provider, channel, "ok", model=model, commit=commit)
 
 
 def status_overview(session: Session) -> dict[str, BackendStatus]:

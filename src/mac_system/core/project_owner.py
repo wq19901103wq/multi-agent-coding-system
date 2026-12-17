@@ -21,8 +21,8 @@ from typing import Any, Callable
 
 import httpx
 from mac_system.agents import owner_adapters
-from mac_system.agents.ds_models import is_quota_failure, model_default
-from mac_system.agents.lead_adapters import backend_channel
+from mac_system.agents.ds_models import is_quota_failure
+from mac_system.agents.lead_adapters import backend_channel, lead_backend_model
 from mac_system.agents.owner_adapters import (
     _turn_failure_message,
     owner_infrastructure_failure, validate_owner_provider_output,
@@ -2472,8 +2472,9 @@ class ProjectOwner:
                     )
 
                 channel = backend_channel(self.settings, provider, {})
+                requested_model = lead_backend_model(self.settings, provider, {})
                 blocked = unusable_backend(
-                    self.service.session, provider, channel, model_default(provider)
+                    self.service.session, provider, channel, requested_model
                 )
                 try:
                     if blocked is not None:
@@ -2491,7 +2492,7 @@ class ProjectOwner:
                 infrastructure_failure = transport_error is not None or (
                     turn_result is not None and owner_infrastructure_failure(turn_result)
                 )
-                model = getattr(runtime, "active_model", None)
+                model = requested_model or getattr(runtime, "active_model", None)
                 if infrastructure_failure:
                     reason = redact_text(
                         (str(transport_error) or "Owner runtime timed out")

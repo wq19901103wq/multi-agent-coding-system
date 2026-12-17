@@ -145,7 +145,7 @@ def is_quota_failure(detail: str) -> bool:
 
     text = (detail or "").lower()
     return any(marker in text for marker in _QUOTA_MARKERS) or bool(
-        re.search(r"\bexceeded (?:your |the )?(?:\d+[- ]\w+ )?usage quota\b", text)
+        re.search(r"\bexceeded (?:your |the )?(?:(?:\d+[- ]\w+|daily|weekly|monthly) )?usage quota\b", text)
     )
 
 

@@ -48,13 +48,13 @@ def test_success_clears_exact_scoped_mark(session):
     assert unusable_backend(session, "codex", None, "gpt-6.1-sol") is None
 
 
-def test_clear_backend_marks_drops_all_scoped_rows(session):
+def test_manual_choice_reopens_only_the_selected_backend(session):
     record_backend_status(session, "codex", None, "quota_exhausted", "x", model="m1")
     record_backend_status(session, "codex", None, "quota_exhausted", "y", model="m2")
     record_backend_status(session, "kimi_code", None, "quota_exhausted", "z")
-    clear_backend_marks(session, "codex")
+    clear_backend_marks(session, "codex", None, "m1")
     assert unusable_backend(session, "codex", None, "m1") is None
-    assert unusable_backend(session, "codex", None, "m2") is None
+    assert unusable_backend(session, "codex", None, "m2") is not None
     assert unusable_backend(session, "codex", None) is None
     assert unusable_backend(session, "kimi_code", None) is not None
 

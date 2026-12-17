@@ -514,6 +514,9 @@ class _JsonLineCliRuntime(_ProcessRuntime):
         """Return final text, tool calls, cost info and provider error."""
         ...
 
+    def _missing_answer_diagnostic(self, stdout_lines: list[str]) -> str | None:
+        return None
+
     def _process_env(self, runtime_env: dict[str, str] | None) -> dict[str, str]:
         return {**os.environ, **(runtime_env or {})}
 
@@ -699,7 +702,10 @@ class _JsonLineCliRuntime(_ProcessRuntime):
             )
             logs = stdout_text + ("\n--- stderr ---\n" + stderr_text if stderr_text else "")
             if provider_error or proc.returncode != 0 or not (final_text or "").strip():
-                error = provider_error or (
+                diagnostic = None
+                if not provider_error and proc.returncode == 0:
+                    diagnostic = self._missing_answer_diagnostic(stdout_lines)
+                error = diagnostic or provider_error or (
                     f"process exited with status {proc.returncode}"
                     if proc.returncode != 0 else "provider returned no final answer"
                 )
@@ -707,11 +713,12 @@ class _JsonLineCliRuntime(_ProcessRuntime):
                     False,
                     None,
                     _result_output_files(),
-                    logs + f"\n{self.provider_name} error: {error}",
+                    f"{self.provider_name} error: {error}" if diagnostic
+                    else logs + f"\n{self.provider_name} error: {error}",
                     cost_info,
                     tool_calls,
                     failure={"provider": self.provider_name, "message": redact_text(str(error))[:1000]}
-                    if mcp_endpoint else None,
+                    if mcp_endpoint or diagnostic else None,
                 )
             if output_schema is None:
                 return AgentRuntimeResult(

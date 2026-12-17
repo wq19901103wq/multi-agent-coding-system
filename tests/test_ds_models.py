@@ -421,3 +421,22 @@ def test_provider_usage_window_exhaustion():
     from mac_system.agents.ds_models import is_quota_failure
     assert is_quota_failure("Request rejected (429) · You have exceeded the 5-hour usage quota.")
     assert not is_quota_failure("Request rejected (429) · Please slow down.")
+
+
+@pytest.mark.asyncio
+async def test_saved_ds_choice_cannot_redirect_kimi_handoff_to_exhausted_channel(root_context):
+    from mac_system.core.provider_status import record_backend_status, unusable_backend
+
+    session, engine = root_context
+    engine.settings = settings(ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic",
+                               CLAUDE_MODEL="deepseek-v4-flash")
+    engine.store.ensure("proj-root", provider="kimi_code")
+    project = session.get(Project, "proj-root")
+    project.context = write_ds_selection(project.context, "claude_code", "volcengine", "flash")
+    record_backend_status(session, "claude_code", "volcengine", "quota_exhausted", model="deepseek-v4-flash")
+    assert await engine._auto_switch_kimi_provider(project, _KIMI_LIMIT_DETAIL)
+    assert engine._backend_observation(project, "claude_code") == ("claude_code", "deepseek", "deepseek-v4-flash")
+    await engine.set_lead_provider(project.id, "claude_code")
+    assert unusable_backend(session, "claude_code", "volcengine", "deepseek-v4-flash")
+    await engine.set_lead_model(project.id, "volcengine-flash")
+    assert not unusable_backend(session, "claude_code", "volcengine", "deepseek-v4-flash")

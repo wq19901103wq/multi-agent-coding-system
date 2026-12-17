@@ -3,9 +3,11 @@ import asyncio
 import json
 from pathlib import Path
 import shutil
+import sys
 
 import pytest
 
+from mac_system.agents.ds_models import is_quota_failure
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.kimi_worker import KimiCodeRuntime
 from mac_system.agents.local_mcp import worker_mcp
@@ -106,3 +108,41 @@ async def test_kimi_worker_uses_only_scoped_mcp(tmp_path, local_kimi):
         assert tool_names(requests[0]) == set(names)
         assert "received" in json.dumps(requests[-1])
         assert endpoint["headers"][0]["value"] not in json.dumps(requests)
+
+
+_CONCURRENT = "Error code: 403 - You've reached your concurrent request limit."
+_USAGE = "Error code: 429 - You've reached your 5-hour usage limit."
+
+
+@pytest.mark.parametrize(("stdout", "message", "answer"), [
+    (_CONCURRENT + " private provider detail", _CONCURRENT, None),
+    ('Error code: 429 - ' + repr({"error": {"type": "rate_limit_error",
+        "message": "You've reached your 5-hour usage limit. private provider detail"}}),
+     _USAGE, None),
+    (json.dumps({"role": "tool", "content": _CONCURRENT}), "provider returned no final answer", None),
+    (json.dumps({"role": "user", "content": _USAGE}), "provider returned no final answer", None),
+    (json.dumps({"role": "assistant", "content": _USAGE}), None, _USAGE),
+    (json.dumps({"role": "assistant", "content": "done"}) + "\n" + _CONCURRENT, None, "done"),
+    ("Error code: 403 - Access denied", "provider returned no final answer", None),
+    ("", "provider returned no final answer", None),
+])
+async def test_kimi_worker_terminal_diagnostic(tmp_path, monkeypatch, stdout, message, answer):
+    runtime = KimiCodeRuntime(Path(sys.executable))
+    stderr = _CONCURRENT + " private stderr detail"
+    script = f"import sys; print({stdout!r}); print({stderr!r}, file=sys.stderr)"
+    monkeypatch.setattr(runtime, "build_command", lambda *_: [sys.executable, "-c", script])
+    monkeypatch.setattr(runtime, "_configure_mcp", lambda *_: None)
+
+    result = await runtime.execute(
+        "external", "check", "", tmp_path, tmp_path, [], None, ["Read"], [], 20,
+        mcp_endpoint={"write_file": False},
+    )
+
+    assert result.success == (answer is not None)
+    assert result.raw_result == answer
+    if message is None:
+        assert result.failure is None
+    else:
+        assert result.failure == {"provider": "kimi_code", "message": message}
+        assert is_quota_failure(result.failure["message"]) == (message in {_CONCURRENT, _USAGE})
+    assert "private" not in result.logs

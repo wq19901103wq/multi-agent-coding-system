@@ -6,8 +6,10 @@ this module owns only the Kimi CLI command surface and JSONL event parsing.
 compatibility.
 """
 
+import ast
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +55,31 @@ class KimiCodeRuntime(_McpOnlyCliRuntime):
         if self.model:
             cmd.extend(["--model", self.model])
         return cmd
+
+    def _missing_answer_diagnostic(self, stdout_lines: list[str]) -> str | None:
+        # PrintUI prints str(ChatProviderError) as terminal plain text.
+        # Assistant and tool messages from its stream-json printer are JSON.
+        if not stdout_lines:
+            return None
+        line = stdout_lines[-1].strip()
+        prefix, separator, message = line.partition(" - ")
+        if not separator or prefix not in {"Error code: 403", "Error code: 429"}:
+            return None
+        if message.startswith("{"):
+            # The OpenAI SDK formats its decoded response body using Python repr.
+            if len(message) > 8192:
+                return None
+            try:
+                body = ast.literal_eval(message)
+            except (ValueError, SyntaxError, RecursionError):
+                return None
+            error = body.get("error", body) if isinstance(body, dict) else None
+            message = error.get("message") if isinstance(error, dict) else None
+        if isinstance(message, str):
+            match = re.match(r"You've reached your (?:concurrent request|(?:\d+-(?:hour|day)|weekly|monthly) usage) limit(?=\.|$)", message)
+            if match:
+                return f"{prefix} - {match[0]}."
+        return None
 
     def parse_events(
         self, lines: list[str]

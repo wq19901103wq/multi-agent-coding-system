@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from mac_system.agents import verification_shell
+from mac_system.agents.ds_models import is_quota_failure
 from mac_system.agents.runtime import (
     AgentRuntimeResult, _ProcessRuntime, _ACTIVE_PROCESSES, _ACTIVE_PROCESS_LOCK,
     _DetachedToolProcessGuard, _STREAM_READER_LIMIT, normalize_optional_nulls,
@@ -95,10 +96,12 @@ def api_failure_metadata(
         or status in {408, 409, 425, 429}
         or 500 <= status <= 599
     )
+    exhausted = is_quota_failure(message)
     return {
         "domain": "upstream_api",
         "status_code": status,
-        "retryable": retryable,
+        "retryable": retryable and not exhausted,
+        **({"message": "Provider quota exceeded"} if exhausted else {}),
         "suggested_resolver": "root_agent",
     }
 
