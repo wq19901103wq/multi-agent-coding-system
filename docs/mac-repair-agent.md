@@ -21,6 +21,8 @@ python3 -B scripts/run_mac_repair_agent.py --database ./mac_system.db --repo . -
 python3 -B scripts/run_mac_repair_agent.py --database ./mac_system.db --wechat
 ```
 
+隔离发布包运行时使用 `--wechat /path/to/mac-service` 指明实际服务根目录，从该目录的 `.env` 读取微信账号目录配置。无法读取配置文件时保留待发通知。发布包不复制线上凭据。扫描器只复用看门狗的 HTTP 发送函数，不改动看门狗入口。
+
 | 微信通知 | 发送依据 |
 | --- | --- |
 | 发现故障 | 按类别汇总新记录，在请求模型前发送。进度卡缺少回执时标明送达情况未知 |

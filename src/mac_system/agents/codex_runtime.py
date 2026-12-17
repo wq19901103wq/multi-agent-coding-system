@@ -199,7 +199,7 @@ def _record_execution_progress(result: TurnResult, seen_item_ids: set[str]) -> b
         ):
             if item.get("status") != "completed" or item.get("success") is False:
                 continue
-        elif item.get("type") not in ("sleep", "webSearch"):
+        elif item.get("type") != "webSearch":
             continue
         seen_item_ids.add(item_id)
         progressed = True

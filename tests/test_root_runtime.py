@@ -1405,7 +1405,7 @@ async def test_continuation_controls_and_terminal_events(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("evidence, expected_waits, expected_answer", [
     ("command", [5.0, 5.0], "done"),
-    ("sleep", [5.0, 5.0], "done"),
+    ("sleep", [5.0], None),
     ("failed_tool", [5.0], None),
     ("duplicate", [5.0], None),
     ("heartbeat", [5.0], None),

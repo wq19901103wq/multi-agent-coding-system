@@ -361,7 +361,9 @@ class RepairTest(unittest.TestCase):
             model.assert_called_once()
 
     def test_repair_sender_reuses_bound_context_without_consuming_inbox(self):
-        (self.root / ".env").write_text(f"WECHAT_CREDENTIALS_DIR={self.root}\n")
+        host = self.root / "service"
+        host.mkdir()
+        (host / ".env").write_text(f"WECHAT_CREDENTIALS_DIR={self.root}\n")
         (self.root / "account.json").write_text(json.dumps(
             {"botId": "bot", "userId": "owner", "botToken": "private"}))
         name = repair.fingerprint(["bot", "owner"])
@@ -370,14 +372,18 @@ class RepairTest(unittest.TestCase):
         with patch.object(watchdog, "_wechat_post", side_effect=[{}, {"ret": -2}, {"message_id": 1}]) as post:
             for _ in range(2):
                 with self.assertRaises(ValueError):
-                    watchdog.send_wechat(self.root, "alert", client_id="stable")
-            watchdog.send_wechat(self.root, "alert", client_id="stable")
+                    repair.send_wechat(host, "alert", client_id="stable")
+            repair.send_wechat(host, "alert", client_id="stable")
             for call in post.call_args_list:
                 self.assertEqual(call.args[1], "sendmessage")
                 msg = call.args[2]["msg"]
                 self.assertEqual((msg["to_user_id"], msg["context_token"], msg["client_id"]),
                                  ("owner", "current", "stable"))
         self.assertEqual(inbox.read_text(), '{"context":"current"}')
+        self.insert_event("exhausted")
+        with patch.object(watchdog, "_wechat_post", return_value={"ret": 0}) as post:
+            self.assertEqual(self.wechat_scan(str(host))["wechat"]["sent"], 1)
+            self.assertEqual(post.call_args.args[2]["msg"]["to_user_id"], "owner")
 
     def test_proposal_uses_committed_excerpts_and_leaves_tree_untouched(self):
         self.init_repo()

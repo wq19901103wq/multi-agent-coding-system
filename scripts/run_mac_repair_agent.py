@@ -22,7 +22,7 @@ import warnings
 from urllib.error import HTTPError, URLError
 
 from run_daily_documentation_audit import load, model_call, save
-from service_watchdog import send_wechat
+import service_watchdog as watchdog
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -436,6 +436,40 @@ def accepted_fix(db, repo, kind, proposal):
     """, (version, datetime.fromisoformat(proposal["through"]).timestamp(), version)).fetchone() is not None
 
 
+def send_wechat(root, text, *, client_id):
+    """Use the host's configured account, without polling or writing its inbox."""
+    directory = Path.home() / ".mcp-wechat-server"
+    for line in (root / ".env").read_text().splitlines():
+        name, sep, value = line.strip().removeprefix("export ").partition("=")
+        if sep and name.strip() == "WECHAT_CREDENTIALS_DIR":
+            directory = root / Path(value.strip().strip('"').strip("'")).expanduser()
+    account = load(directory / "account.json")
+    account["baseUrl"] = (account.get("baseUrl") or watchdog.WECHAT_BASE_URL).rstrip("/") + "/"
+    if account["baseUrl"] != watchdog.WECHAT_BASE_URL or not all(
+        account.get(k) for k in ("botToken", "botId", "userId")
+    ):
+        raise ValueError("Invalid WeChat account")
+    bot, owner = account["botId"], account["userId"]
+    # Same identity as wechat_inbox._path. Only the main service reads getupdates.
+    context = load(directory / f"mac-inbox-{fingerprint([bot, owner])}.json").get("context")
+    if not context:
+        context = load(directory / "state.json").get("contextTokens", {}).get(f"{bot}:{owner}")
+    if not context:
+        raise ValueError("WeChat conversation unavailable")
+    response = watchdog._wechat_post(account, "sendmessage", {
+        "msg": {"from_user_id": "", "to_user_id": owner, "client_id": client_id,
+                "message_type": 2, "message_state": 2, "context_token": context,
+                "item_list": [{"type": 1, "text_item": {"text": text}}]},
+        "base_info": {"channel_version": "1.0.0"},
+    }, timeout=20)
+    codes = [response[k] for k in ("ret", "errcode") if k in response]
+    receipt = response.get("message_id")
+    confirmed = ((type(receipt) is int and receipt > 0)
+                 or (isinstance(receipt, str) and receipt.strip()))
+    if (not codes and not confirmed) or any(type(v) is not int or v != 0 for v in codes):
+        raise ValueError("WeChat send rejected or unconfirmed")
+
+
 def notify_wechat(args, now, incidents):
     """One private receipt file. No writes to MAC and no calls into its runtime."""
     state = args.state_dir.resolve()
@@ -486,7 +520,7 @@ def notify_wechat(args, now, incidents):
         sent = 0
         for key in list(pending):
             try:
-                send_wechat(ROOT, pending[key], client_id=key)
+                send_wechat(args.wechat.resolve(), pending[key], client_id=key)
             except Exception:
                 # Never persist a provider error, URL or credential. Preserve ordering.
                 return {"status": "pending", "sent": sent, "pending": len(pending)}
@@ -504,8 +538,8 @@ def main(argv=None):
     parser.add_argument("--state-dir", type=Path,
                         default=Path.home() / ".local/state/mac-repair-agent")
     parser.add_argument("--propose", action="store_true")
-    parser.add_argument("--wechat", action="store_true",
-                        help="Notify the configured WeChat owner on discovery and verified recovery")
+    parser.add_argument("--wechat", nargs="?", const=ROOT, type=Path, metavar="SERVICE_ROOT",
+                        help="Notify the WeChat owner configured in the service root's .env")
     args = parser.parse_args(argv)
     try:
         previous = last_reports(args.state_dir) if args.propose else {}

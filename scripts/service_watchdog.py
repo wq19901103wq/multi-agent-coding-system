@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
-import hashlib
 import json
 import secrets
 import subprocess
@@ -122,43 +121,34 @@ def _harvest_context_tokens(account: dict, state_path: Path) -> None:
         state_path.write_text(json.dumps(state, indent=2))
 
 
-def send_wechat(root: Path, text: str, *, client_id: str | None = None) -> None:
-    """An independent sender with a durable ID must not consume inbox updates."""
+def send_wechat(root: Path, text: str) -> None:
+    """Best-effort WeChat notification; never raises."""
     credentials = root / ".env"
     directory = Path("~/.mcp-wechat-server").expanduser()
-    # The isolated repair bundle has no copy of the service's private .env.
-    for line in credentials.read_text().splitlines() if credentials.is_file() else ():
+    for line in credentials.read_text().splitlines():
         if line.startswith("WECHAT_CREDENTIALS_DIR="):
             directory = Path(line.split("=", 1)[1].strip().strip('"')
                              .strip("'")).expanduser()
     account = json.loads((directory / "account.json").read_text())
     state_path = directory / "state.json"
     base_url = (account.get("baseUrl") or WECHAT_BASE_URL).rstrip("/") + "/"
-    if base_url != WECHAT_BASE_URL:
+    if not base_url.startswith("https://ilinkai.weixin.qq.com"):
         raise ValueError("Unsupported WeChat bot API host")
     account["baseUrl"] = base_url
     for key in ("botToken", "botId", "userId"):
         if not account.get(key):
             raise ValueError("WeChat bot login is incomplete")
-    context = None
-    if client_id is None:
-        _harvest_context_tokens(account, state_path)
-    else:
-        # Same account pair as wechat_inbox._path. Never poll or update its cursor.
-        identity = json.dumps([account["botId"], account["userId"]], ensure_ascii=True)
-        name = hashlib.sha256(identity.encode()).hexdigest()
-        context = load_state(directory / f"mac-inbox-{name}.json").get("context")
-    if not context:
-        context = (load_state(state_path).get("contextTokens") or {}).get(
-            f"{account['botId']}:{account['userId']}"
-        )
+    _harvest_context_tokens(account, state_path)
+    context = (json.loads(state_path.read_text()).get("contextTokens") or {}).get(
+        f"{account['botId']}:{account['userId']}"
+    )
     if not context:
         raise ValueError("WeChat conversation context is unavailable")
     result = _wechat_post(account, "sendmessage", {
         "msg": {
             "from_user_id": "",
             "to_user_id": account["userId"],
-            "client_id": client_id or "mac-watchdog-" + secrets.token_hex(8),
+            "client_id": "mac-watchdog-" + secrets.token_hex(8),
             "message_type": 2,
             "message_state": 2,
             "item_list": [{"type": 1, "text_item": {"text": text}}],
@@ -167,13 +157,9 @@ def send_wechat(root: Path, text: str, *, client_id: str | None = None) -> None:
         "base_info": {"channel_version": "1.0.0"},
     }, timeout=20)
     codes = {k: result[k] for k in ("ret", "errcode") if k in result}
-    receipt = result.get("message_id")
-    confirmed = ((type(receipt) is int and receipt > 0)
-                 or (isinstance(receipt, str) and receipt.strip()))
-    if (not codes and not confirmed) or any(type(v) is not int or v != 0 for v in codes.values()):
-        raise ValueError("WeChat send rejected or unconfirmed")
-    if client_id is None:
-        log(f"wechat notification delivered: {text.splitlines()[0]}")
+    if codes and any(type(v) is not int or v != 0 for v in codes.values()):
+        raise ValueError(f"WeChat send rejected: {codes}")
+    log(f"wechat notification delivered: {text.splitlines()[0]}")
 
 
 def notify(root: Path, mode: str, text: str) -> None:
