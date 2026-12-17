@@ -198,6 +198,65 @@ async def test_retry_and_restored_result_keep_model(root_context, router, monkey
 
 
 @pytest.mark.asyncio
+async def test_crash_before_worker_id_does_not_reopen_an_unidentified_directory(root_context):
+    from mac_system.agents.runtime import WorkerSession
+    from mac_system.core.delegation import DispatchBudget, DispatchScope, reserve_jobs
+    from mac_system.core.root_sessions import recover_interrupted_external_agents
+
+    session, engine = root_context
+    project = engine.service.require_project("proj-root")
+    launched = []
+    native = "123e4567-e89b-12d3-a456-426614174000"
+
+    async def run(provider, task_id, worker_session, **kwargs):
+        assert worker_session.resume_id is None and worker_session.task_id == task_id
+        directory = worker_session.private_directory()
+        assert directory != orphan and not any(directory.iterdir())
+        launched.append(task_id)
+        worker_session.started(native)
+        # The next launch with a confirmed ID must still find this directory.
+        session.expire_all()
+        row = session.get(AgentSession, task_id)
+        again = WorkerSession(row.native_session_id, lambda _: None, task_id,
+                              directory_key=row.result["resume"]["directory_key"])
+        assert again.private_directory() == directory
+        return "done"
+
+    workspace, _, _ = _dispatch_fixture(root_context, "codex", run)
+    engine.runtime.providers["new_worker"].supports_worker_resume = True
+    history = engine.store.begin_turn(project.id, user_request="read").active_history_round_id
+    call = dict(provider="new_worker", task_name="check", message="check", access="read_only",
+                selection_reason="test", write_paths=[], requires=[], timeout_seconds=30)
+    reserve_jobs(session, project.id, workspace.resolve(), ToolContext("thread", "turn", "start", "delegate_tasks"),
+                 DispatchScope(DispatchBudget()), [call])
+    row = session.get(AgentSession, call["reservation"])
+    row.status = "running"
+    session.commit()
+    # The old process is gone. Only its directory and the pre-ID database row survived.
+    old = WorkerSession(None, lambda _: None, row.id)
+    orphan = old.private_directory()
+    marker = orphan / "unconfirmed.jsonl"
+    marker.write_text("old")
+    first, stale = DispatchRecovery("thread", history), DispatchRecovery("thread", history)
+    try:
+        assert recover_interrupted_external_agents(session) == [row.id]
+        engine.store.set_turn(project.id, turn_id="turn2", status="running")
+        _, dispatch = engine._delegation_tools(project, recovery=first)
+        engine._delegation_tools(project, recovery=stale)
+        first.start("thread", "turn2")
+        stale.start("thread", "turn2")
+        result = await dispatch.handler({"action": "result", "task_name": "check", "wait_seconds": 5},
+                                        ToolContext("thread", "turn2", "get", dispatch.name))
+        assert result["success"], result
+        assert launched == [row.id] and not stale.tasks
+        assert marker.read_text() == "old"
+    finally:
+        await first.close()
+        await stale.close()
+        old.close()
+
+
+@pytest.mark.asyncio
 async def test_worker_restart_during_reopen_then_user_stop(root_context, monkeypatch):
     from mac_system.core import root_agent as root
 

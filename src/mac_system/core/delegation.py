@@ -365,6 +365,11 @@ def restartable(row: AgentSession) -> bool:
 
 def claim_interruption(writer: Session, row: AgentSession, call: dict, renewed: dict) -> None:
     data = row.result
+    if not row.native_session_id:
+        # A crash before the first session event can leave an unidentified CLI
+        # directory. Never reuse or remove it. Persist the new key with this
+        # claim so a later confirmed session always reopens its own directory.
+        renewed = {**renewed, "directory_key": call["claim_id"]}
     # Atomically consume this interruption once, before launching.
     retry = {**data, "resume": renewed}
     if "model" not in call:
@@ -373,7 +378,7 @@ def claim_interruption(writer: Session, row: AgentSession, call: dict, renewed: 
     retry.pop("error", None)
     changed = writer.execute(update(AgentSession).where(
         AgentSession.id == row.id, AgentSession.status == "failed",
-        AgentSession.result == data,
+        AgentSession.native_session_id == row.native_session_id, AgentSession.result == data,
     ).values(status="pending", result=retry, latest_message="正在续接子任务"))
     if changed.rowcount != 1:
         raise ValueError("子任务状态已变化")

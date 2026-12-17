@@ -73,7 +73,8 @@ ADAPTERS["example_cli"] = CodingAgent(
 | --- | --- |
 | 声明支持 | 设置 `supports_worker_resume = True`，让 `execute` 接收关键字参数 `worker_session=None`。没有该参数时仍兼容普通调用。 |
 | 首次执行 | `worker_session.resume_id` 为空。拿到原生会话身份后尽早调用同步方法 `worker_session.started(native_id)`，由宿主持久化。不要等任务完成才保存。 |
-| 服务恢复 | 按 `resume_id` 精确打开原会话，重新注入本次 MCP 端点和临时凭据。校验客户端实际打开的身份，再调用 `started` 确认。禁止用“最近一次会话”代替，找不到原会话或身份不符时明确失败。 |
+| 服务恢复 | 按 `resume_id` 精确打开原会话，重新注入本次 MCP 端点和临时凭据。校验客户端实际打开的身份，再调用 `started` 确认。禁止用“最近一次会话”代替，找不到已记录的会话或身份不符时明确失败。 |
+| 保存会话 ID 前异常退出 | 原任务重新领取成功后，MAC 为客户端提供新的私有目录，保留已有的任务编号和隔离工作副本。不得从无主目录猜测会话或删除旧内容。保存 ID 后，后续重启沿用与该 ID 配套的目录。 |
 | 客户端有特殊要求 | 行式 CLI 用 `_configure_worker_session` 组装启动参数，必要时返回稳定工作目录。用 `_observe_worker_session` 从事件读取身份。需要任务私有目录时使用 `worker_session.private_directory()`。 |
 
 [WorkerSession](../src/mac_system/agents/runtime.py) 当前只接受规范 UUID。其他格式需要能在重启后准确找回原会话的映射。客户端无法精确恢复时保留默认的 `supports_worker_resume = False`，不要假报续接成功。

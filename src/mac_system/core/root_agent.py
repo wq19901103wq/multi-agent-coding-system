@@ -4188,7 +4188,8 @@ class RootAgentEngine:
                                         raise RuntimeError("Worker attempt is no longer current")
                                     db.commit()
 
-                            native = WorkerSession(native_id, save_worker_id, agent.id)
+                            native = WorkerSession(native_id, save_worker_id, agent.id,
+                                                   directory_key=resume.get("directory_key"))
                             options["worker_session"] = native
 
                             def close_worker_session(exc_type, exc, traceback):

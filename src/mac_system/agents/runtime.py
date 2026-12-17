@@ -379,6 +379,7 @@ class WorkerSession:
     resume_id: str | None
     save: Callable[[str], None]
     task_id: str = ""
+    directory_key: str | None = None
     confirmed: bool = field(default=False, init=False)
     _directory: Path | None = field(default=None, init=False)
 
@@ -401,7 +402,7 @@ class WorkerSession:
         if self._directory is None:
             if not self.task_id:
                 raise ValueError("Missing worker task identity")
-            name = hashlib.sha256(self.task_id.encode()).hexdigest()
+            name = hashlib.sha256((self.directory_key or self.task_id).encode()).hexdigest()
             path = Path(tempfile.gettempdir()).resolve() / ("mac-session-" + name)
             if not self.resume_id:
                 path.mkdir(mode=0o700)
