@@ -6260,28 +6260,6 @@ class RootAgentEngine:
         review_context_refs = list(
             dict.fromkeys([source_id, *result.context_refs])
         )
-        review = self.service.create_project_owner_review(
-            project.id,
-            request_item_id=source_id,
-            native_turn_id=turn_id,
-            outcome=result.outcome,
-            decision=result.decision,
-            rationale=result.rationale,
-            impact=result.impact,
-            confidence=result.confidence,
-            context_refs=review_context_refs,
-            authority_refs=list(result.authority_refs),
-            actor_model=result.model,
-            actor_usage=result.usage,
-            actor_duration_seconds=result.duration_seconds,
-            continue_execution=result.continue_execution,
-            memory_updates=list(result.preference_observations),
-            policy_updates=list(result.project_policy_observations),
-            status="completed",
-            review_id=review_id,
-            request_origin=request_origin,
-            parent_decision_id=parent_decision_id,
-        )
         # Rule extraction records user authority independently of this review's
         # conclusion. Persist it before a newer report can supersede the review,
         # or a correction that arrived during review could be lost.
@@ -6325,6 +6303,37 @@ class RootAgentEngine:
                 list(result.project_policy_observations),
                 source_ref=source_id,
             )
+        # Policy observations may commit independently. From here the completed
+        # judgment, changed commitments and its outbox intent must commit together.
+        needs_delivery = bool(project.feishu_chat_id and result.outcome == "decide"
+                              and result.decision and result.continue_execution)
+        if review_id is not None:
+            current_review = self.session.get(ProjectOwnerReview, review_id, populate_existing=True)
+            if not current_review or current_review.status != "running":
+                return
+        review = self.service.create_project_owner_review(
+            project.id,
+            request_item_id=source_id,
+            native_turn_id=turn_id,
+            outcome=result.outcome,
+            decision=result.decision,
+            rationale=result.rationale,
+            impact=result.impact,
+            confidence=result.confidence,
+            context_refs=review_context_refs,
+            authority_refs=list(result.authority_refs),
+            actor_model=result.model,
+            actor_usage=result.usage,
+            actor_duration_seconds=result.duration_seconds,
+            continue_execution=result.continue_execution,
+            memory_updates=list(result.preference_observations),
+            policy_updates=list(result.project_policy_observations),
+            status="completed",
+            commit=not needs_delivery,
+            review_id=review_id,
+            request_origin=request_origin,
+            parent_decision_id=parent_decision_id,
+        )
         if (
             review_id is not None
             and not self.service.is_project_owner_review_current(review.id)
@@ -6514,6 +6523,7 @@ class RootAgentEngine:
                 execution_status="active",
                 result_ref=source_id,
                 increment_execution_rounds=True,
+                commit=False,
             )
             await self._continue_after_owner_card(project, review, parent_decision, trigger,
                                                   parent_decision=parent_decision)
@@ -6543,6 +6553,9 @@ class RootAgentEngine:
                 or waiting_decision.status not in {"applied", "adjusted"}
                 or waiting_decision.execution_status != "waiting"
             ):
+                if needs_delivery:
+                    review.continue_execution = False
+                    self.session.commit()
                 await self._sync_report_owner_review_card(
                     project, review, conclusion="等待事项已变更"
                 )
@@ -6554,6 +6567,7 @@ class RootAgentEngine:
                 status=parent_decision.status,
                 execution_status="completed",
                 result_ref=source_id,
+                commit=False,
             )
 
         if not result.wait_for and (waiting_decision is None or result.continue_execution):
@@ -6564,6 +6578,7 @@ class RootAgentEngine:
                     status=previous_active.status,
                     execution_status="superseded",
                     result_ref=source_id,
+                    commit=False,
                 )
 
         report_card = dict((review.input_payload or {}).get("report_card") or {})
@@ -6598,6 +6613,7 @@ class RootAgentEngine:
             actor_duration_seconds=result.duration_seconds,
             status="pending_delivery",
             decision_type="governance",
+            commit=False,
             execution_status=(
                 "waiting" if result.wait_for
                 else "active" if result.continue_execution
@@ -6877,24 +6893,36 @@ class RootAgentEngine:
                 "chat_type": project.feishu_chat_type,
             }
 
-        card = build_content_card(
-            "Project Owner 审阅结果" if newer else str(report_card.get("title") or "本轮结果"),
-            (review.decision or visible_status) if newer else str(report_card.get("content") or ""),
-            page=1 if newer else int(report_card.get("page") or 1),
-            total=1 if newer else int(report_card.get("total") or 1),
+        presentation = dict(
             color=str(report_card.get("color") or "blue"),
             footer=[*report_card.get("footer", []), visible_status, execution_status_text],
             details=details,
             owner_review=owner_review,
         )
-        if report_card.get("plain_report") and not newer:
-            card = plain_report_card(card)
+        # Preserve the exact review, including folded evidence and controls, if a
+        # later timeline event turns an update into a new post during retry.
+        standalone = None
+        if newer or followup:
+            standalone = build_content_card(
+                "Project Owner 审阅结果", review.decision or visible_status, **presentation
+            )
+        if newer:
+            card = standalone
+        else:
+            card = build_content_card(
+                str(report_card.get("title") or "本轮结果"), str(report_card.get("content") or ""),
+                page=int(report_card.get("page") or 1), total=int(report_card.get("total") or 1),
+                **presentation,
+            )
+            if report_card.get("plain_report"):
+                card = plain_report_card(card)
         try:
             await deliver_card(
                 projection_service,
                 bridge,
                 dedupe_key=_owner_card_key(review, conclusion),
                 owner_turn_decision_id=decision.id if followup else None,
+                owner_standalone_card=standalone if not newer else None,
                 recipient_id=project.feishu_chat_id,
                 recipient_type="chat_id",
                 intent_type="report",

@@ -81,6 +81,7 @@ async def deliver_card(
     resolved_by: str | None = None,
     resulting_state: str | None = None,
     owner_turn_decision_id: str | None = None,
+    owner_standalone_card: dict[str, Any] | None = None,
 ) -> str | None:
     """Deliver one card once per stable intent key.
 
@@ -101,6 +102,7 @@ async def deliver_card(
         payload={
             "card": card,
             **({"owner_turn_decision_id": owner_turn_decision_id} if owner_turn_decision_id else {}),
+            **({"owner_standalone_card": owner_standalone_card} if owner_standalone_card else {}),
             "update_message_id": update_message_id,
             "projection_key": projection_key,
             "subject_type": subject_type,
@@ -303,9 +305,8 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
                 CardProjection.projection_key != payload["projection_key"],
             ).limit(1)).first():
                 # Keep the original report frozen. Retry only the decision with the same UUID.
-                from mac_system.feishu.card import build_content_card
                 payload.update(update_message_id=None, projection_key=f"owner-review-outcome:{review.id}",
-                               card=build_content_card("Project Owner 审阅结果", review.decision))
+                               card=payload.pop("owner_standalone_card", payload.get("card")))
                 notification.payload = payload
                 service.session.commit()
         if (notification.project_id and payload.get("projection_key")

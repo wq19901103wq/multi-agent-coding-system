@@ -17,6 +17,63 @@ from tests.test_root_agent import root_context
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("after_enqueue", [False, True])
+async def test_owner_result_and_outbox_commit_together(root_context, monkeypatch, existing, after_enqueue):
+    session, engine = root_context
+    service = engine.service
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "chat"
+    engine.store.ensure(project.id)
+    parent_id = None
+    if existing:
+        parent_id = service.create_project_decision(
+            project.id, request_item_id="report:prev", native_turn_id="prev", question="原决定",
+            options=[], decision="继续", rationale="", impact="", reversible=True, confidence="high",
+            answer_payload={}, context_refs=[], actor_model=None, decision_type="governance",
+            execution_status="active", execution_rounds=1,
+        ).id
+    review_id = service.ensure_project_owner_review_job(
+        project.id, request_item_id="report:turn", native_turn_id="turn", title="结果",
+        content="已完成一部分", user_request="做完", parent_decision_id=parent_id,
+    ).id
+    service.mark_project_owner_review_running(review_id)
+    model = AsyncMock(return_value=root.ProjectOwnerResult(
+        outcome="decide", decision="继续原任务", rationale="尚未完成", impact="补齐剩余部分",
+        reversible=True, confidence="high", answers={}, context_refs=(), continue_execution=True,
+    ))
+    monkeypatch.setattr(root.ProjectOwner, "review_report", model)
+    enqueue = service.enqueue_notification
+
+    def interrupted(**kwargs):
+        if after_enqueue:
+            enqueue(**kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(service, "enqueue_notification", interrupted)
+    with pytest.raises(asyncio.CancelledError):
+        await engine._review_delivered_report(
+            project, turn_id="turn", title="结果", content="已完成一部分",
+            review_id=review_id, parent_decision_id=parent_id,
+        )
+    session.rollback()
+    review = session.get(ProjectOwnerReview, review_id)
+    decision = session.exec(select(ProjectDecision)).one_or_none()
+    notice = session.exec(select(NotificationOutbox)).one_or_none()
+    if after_enqueue:
+        assert review.status == "completed" and notice.status == "pending"
+        assert decision.answer_payload["pending_owner_turn"]["receipt_key"] == notice.dedupe_key
+        assert decision.execution_rounds == 1 + existing
+        assert not service.list_recoverable_project_owner_reviews()
+        assert not service.delivered_owner_turns()
+    else:
+        assert review.status == "running" and notice is None
+        assert (decision.execution_rounds == 1 if existing else decision is None)
+        assert service.list_recoverable_project_owner_reviews() == [review]
+    model.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["retry", "stop", "owner_off", "newer", "terminal", "new_card"])
 async def test_only_current_delivered_decision_starts_once(root_context, monkeypatch, outcome):
     session, engine = root_context
@@ -27,6 +84,8 @@ async def test_only_current_delivered_decision_starts_once(root_context, monkeyp
     review = ProjectOwnerReview(
         id="review", project_id=project.id, request_item_id="report:turn",
         native_turn_id="turn", decision="继续原任务", outcome="decide",
+        rationale="核对剩余的交付项", impact="只做剩余部分", authority_refs=["human:current"],
+        actor_model="owner-fixture", actor_usage={"input_tokens": 237, "output_tokens": 10},
         status="completed", continue_execution=True,
         input_payload={"report_card": {"message_id": "old-report", "projection_key": "report:turn"}},
     )
@@ -73,6 +132,10 @@ async def test_only_current_delivered_decision_starts_once(root_context, monkeyp
         if outcome == "new_card":
             assert bridge._send_interactive.await_count == 2
             assert bridge.update_card.await_count == 1
+            sent_card = str(bridge._send_interactive.await_args.args[1])
+            for field in ("继续原任务", "核对剩余的交付项", "只做剩余部分", "human:current",
+                          "owner-fixture", "237", "Owner 判断依据", "Agent 与用量详情"):
+                assert field in sent_card
         else:
             assert bridge.update_card.await_count == 2
         assert main._outbox_accounts(other)[project.bot_account_id] == [(project.id, review.id)]

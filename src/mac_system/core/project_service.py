@@ -1653,6 +1653,7 @@ class ProjectService:
         review_id: str | None = None,
         request_origin: str | None = None,
         parent_decision_id: str | None = None,
+        commit: bool = True,
     ) -> ProjectOwnerReview:
         row = self.session.get(ProjectOwnerReview, review_id) if review_id else None
         if row is None:
@@ -1687,8 +1688,15 @@ class ProjectService:
         row.last_error = None
         row.updated_at = _now()
         self.session.add(row)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
+        else:
+            # The freshness check expires ORM instances. Flush first, leaving
+            # publication to the same transaction as the outbox insert.
+            self.session.flush()
+            if review_id is None:
+                self._bootstrap_project_history(project_id, commit=False)
         return row
 
     def ensure_project_owner_review_job(
