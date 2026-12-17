@@ -3987,6 +3987,11 @@ class ProjectService:
         oldest = now - timedelta(seconds=max_age_seconds)
         page = NotificationOutbox.payload["root_result_page"].as_integer()
         previous = aliased(NotificationOutbox)
+        waiting_for_owner_card = select(previous.id).where(
+            previous.dedupe_key == NotificationOutbox.payload["after_owner_card"].as_string(),
+            previous.project_id == NotificationOutbox.project_id,
+            previous.status.in_(("pending", "failed", "sending")),
+        ).exists()
         previous_sent = select(previous.id).where(
             previous.project_id == NotificationOutbox.project_id,
             previous.dedupe_key
@@ -4003,6 +4008,7 @@ class ProjectService:
                     NotificationOutbox.bot_account_id == bot_account_id if bot_account_id is not None else True,
                     NotificationOutbox.updated_at <= newest,
                     NotificationOutbox.updated_at >= oldest,
+                    ~waiting_for_owner_card,
                     or_(func.coalesce(page, 1) <= 1, previous_sent),
                 )
                 .order_by(NotificationOutbox.updated_at, NotificationOutbox.created_at, NotificationOutbox.id)

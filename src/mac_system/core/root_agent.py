@@ -6002,68 +6002,37 @@ class RootAgentEngine:
             )
         return response
 
-    async def _publish_owner_needs_user(
-        self,
-        project: Project,
-        *,
-        request_item_id: str,
-        native_turn_id: str | None,
-        question: str,
-        result: ProjectOwnerResult,
-        interaction: QuestionInteraction | None = None,
-        questions: list[dict[str, Any]] | None = None,
-        presentation_status: str = "requires_user",
-        decision_type: str | None = None,
-        source_request: str = "",
-        public_context: dict[str, Any] | None = None,
-    ) -> ProjectDecision | None:
-        """Persist an Owner recommendation, embedding report reviews in-place."""
-
-        existing = self.service.get_project_decision_by_request_item_id(
-            project.id, request_item_id
-        )
-        if existing is not None:
-            return existing
-        if interaction is not None:
-            # The original native interaction is already the authoritative
-            # unresolved choice. A defer is not a second project decision.
+    def _stage_owner_choice(self, project, review, result, human_context, title, content):
+        """Persist the buttons and their outbox row in the review's transaction."""
+        next_step = result.outcome == "decide"
+        if next_step and not result.user_options:
             return None
-        options = list(result.user_options)
+        advice = result.outcome != "require_user"
+        presentation_status = "advice" if advice else "requires_user"
+        request_item_id = review.request_item_id
+        if next_step:
+            request_item_id += ":next-step-options"
+            question = "本轮推进中的下一步选择" if result.continue_execution else "本轮汇报后的下一步选择"
+        else:
+            question = "本轮汇报后的建议" if advice else "本轮汇报后的项目决定"
+        if self.service.get_project_decision_by_request_item_id(project.id, request_item_id):
+            return None
         decision = self.service.create_project_decision(
-            project.id,
-            request_item_id=request_item_id,
-            native_turn_id=native_turn_id,
-            question=question,
-            options=options,
-            decision=result.decision,
-            rationale=result.rationale,
-            impact=result.impact,
-            reversible=False,
+            project.id, request_item_id=request_item_id, native_turn_id=review.native_turn_id,
+            question=question, options=list(result.user_options), decision=result.decision,
+            rationale=result.rationale, impact=result.impact, reversible=False,
             confidence=result.confidence or "low",
             answer_payload={
-                "requires_user": True,
-                **redact_secrets(public_context or {}),
-                **(
-                    {"source_request": redact_text(source_request)[:4_000]}
-                    if source_request
-                    else {}
-                ),
-                "continue_execution": result.continue_execution,
+                "requires_user": True, "continue_execution": result.continue_execution,
+                **redact_secrets({"human_context": human_context,
+                                  "source_report": {"title": title, "content": content}}),
             },
-            context_refs=list(result.context_refs),
-            authority_refs=list(result.authority_refs),
-            actor_model=result.model,
-            actor_usage=result.usage,
-            actor_duration_seconds=result.duration_seconds,
-            status="requires_user",
-            decision_type=decision_type or (
-                "approval_assessment"
-                if interaction is not None and interaction.stage == "native_approval"
-                else "assessment"
-            ),
+            context_refs=list(result.context_refs), authority_refs=list(result.authority_refs),
+            actor_model=result.model, actor_usage=result.usage, actor_duration_seconds=result.duration_seconds,
+            status="requires_user", decision_type="advice" if advice else "assessment", commit=False,
         )
-        if self.feishu_bridge is None or not project.feishu_chat_id:
-            return decision
+        if not project.feishu_chat_id:
+            return None
         card = build_project_decision_card(
             decision.id,
             project_name=self._project_display_name(project),
@@ -6080,28 +6049,28 @@ class RootAgentEngine:
             chat_id=project.feishu_chat_id,
             chat_type=project.feishu_chat_type,
         )
+        return self.service.enqueue_notification(
+            dedupe_key=f"project-owner-needs-user:{project.id}:{request_item_id}",
+            recipient_id=project.feishu_chat_id, recipient_type="chat_id", project_id=project.id,
+            intent_type="advice" if advice else "decision", commit=False,
+            payload={
+                "card": card, "projection_key": f"decision:{decision.id}",
+                "subject_type": "project_decision", "subject_id": decision.id,
+                "lifecycle_status": "requires_user", "resulting_state": "waiting_user",
+                **({"after_owner_card": _owner_card_key(review)}
+                   if next_step and result.continue_execution else {}),
+            },
+        )
+
+    async def _send_owner_choice(self, notice):
+        if notice is None or self.feishu_bridge is None:
+            return
         try:
-            await deliver_card(
-                self.service,
-                self.feishu_bridge,
-                dedupe_key=f"project-owner-needs-user:{project.id}:{request_item_id}",
-                recipient_id=project.feishu_chat_id,
-                recipient_type="chat_id",
-                intent_type=("advice" if presentation_status == "advice" else "decision"),
-                card=card,
-                project_id=project.id,
-                projection_key=f"decision:{decision.id}",
-                subject_type="project_decision",
-                subject_id=decision.id,
-                lifecycle_status="requires_user",
-                resulting_state="waiting_user",
-            )
+            await retry_notification(self.service, self.feishu_bridge, notice)
         except Exception:
-            if decision.status == "requires_user" and not decision.card_message_id:
-                self.service.update_project_decision(decision.id, status="delivery_failed")
-            logger.warning("Project Owner assessment card delivery failed", exc_info=True)
-            return decision
-        return self.service.get_project_decision(decision.id)
+            # The persisted outbox owns retries, including after a restart.
+            self.session.rollback()
+            logger.warning("Project Owner choice delivery failed", exc_info=True)
 
     async def _sync_governance_decision_card(
         self, project: Project, decision: ProjectDecision
@@ -6305,8 +6274,10 @@ class RootAgentEngine:
             )
         # Policy observations may commit independently. From here the completed
         # judgment, changed commitments and its outbox intent must commit together.
-        needs_delivery = bool(project.feishu_chat_id and result.outcome == "decide"
-                              and result.decision and result.continue_execution)
+        needs_delivery = bool(result.decision and (
+            result.outcome in {"advise", "require_user"}
+            or (result.outcome == "decide" and (result.continue_execution or result.user_options))
+        ))
         if review_id is not None:
             current_review = self.session.get(ProjectOwnerReview, review_id, populate_existing=True)
             if not current_review or current_review.status != "running":
@@ -6429,60 +6400,16 @@ class RootAgentEngine:
             )
             return
 
-        if result.outcome == "advise" and result.decision:
-            # This execution round has ended. The advice is a separate,
-            # non-executing user choice and must not leave the old Owner
-            # commitment looking unfinished in later reviews.
+        if result.outcome in {"advise", "require_user"} and result.decision:
             if parent_decision is not None:
                 parent_decision = self.service.update_project_decision(
-                    parent_decision.id,
-                    status=parent_decision.status,
-                    execution_status="completed",
-                    result_ref=source_id,
+                    parent_decision.id, status=parent_decision.status, execution_status="completed",
+                    result_ref=source_id, commit=False,
                 )
-            await self._sync_report_owner_review_card(
-                project, review, parent_decision=parent_decision
-            )
-            await self._publish_owner_needs_user(
-                project,
-                request_item_id=source_id,
-                native_turn_id=turn_id,
-                question="本轮汇报后的建议",
-                result=result,
-                presentation_status="advice",
-                decision_type="advice",
-                public_context={
-                    "human_context": human_context,
-                    "source_report": {"title": title, "content": content},
-                },
-            )
-            return
-
-        if result.outcome == "require_user" and result.decision:
-            # A newly requested user choice owns any possible continuation.
-            # Close the report's parent commitment so it cannot be revived as
-            # parallel unfinished work after the user answers something else.
-            if parent_decision is not None:
-                parent_decision = self.service.update_project_decision(
-                    parent_decision.id,
-                    status=parent_decision.status,
-                    execution_status="completed",
-                    result_ref=source_id,
-                )
-            await self._sync_report_owner_review_card(
-                project, review, parent_decision=parent_decision
-            )
-            await self._publish_owner_needs_user(
-                project,
-                request_item_id=source_id,
-                native_turn_id=turn_id,
-                question="本轮汇报后的项目决定",
-                result=result,
-                public_context={
-                    "human_context": human_context,
-                    "source_report": {"title": title, "content": content},
-                },
-            )
+            choice = self._stage_owner_choice(project, review, result, human_context, title, content)
+            self.session.commit()
+            await self._sync_report_owner_review_card(project, review, parent_decision=parent_decision)
+            await self._send_owner_choice(choice)
             return
 
         if result.outcome != "decide" or not result.decision:
@@ -6512,37 +6439,6 @@ class RootAgentEngine:
                 "如需用户确认，使用 request_user_input。"
             )
 
-        if (
-            parent_decision is not None
-            and result.continue_execution
-            and not result.followup_ref
-        ):
-            parent_decision = self.service.update_project_decision(
-                parent_decision.id,
-                status=parent_decision.status,
-                execution_status="active",
-                result_ref=source_id,
-                increment_execution_rounds=True,
-                commit=False,
-            )
-            await self._continue_after_owner_card(project, review, parent_decision, trigger,
-                                                  parent_decision=parent_decision)
-            if result.user_options:
-                await self._publish_owner_needs_user(
-                    project,
-                    request_item_id=f"{source_id}:next-step-options",
-                    native_turn_id=turn_id,
-                    question="本轮推进中的下一步选择",
-                    result=result,
-                    presentation_status="advice",
-                    decision_type="advice",
-                    public_context={
-                        "human_context": human_context,
-                        "source_report": {"title": title, "content": content},
-                    },
-                )
-            return
-
         waiting_decision = None
         if result.followup_ref:
             waiting_decision = self.service.get_project_decision(result.followup_ref)
@@ -6560,6 +6456,27 @@ class RootAgentEngine:
                     project, review, conclusion="等待事项已变更"
                 )
                 return
+
+        # Queue the same-round choice before the decision receipt can release
+        # this continuation. A restart never needs to ask Owner for it again.
+        choice = self._stage_owner_choice(project, review, result, human_context, title, content)
+        if (
+            parent_decision is not None
+            and result.continue_execution
+            and not result.followup_ref
+        ):
+            parent_decision = self.service.update_project_decision(
+                parent_decision.id,
+                status=parent_decision.status,
+                execution_status="active",
+                result_ref=source_id,
+                increment_execution_rounds=True,
+                commit=False,
+            )
+            await self._continue_after_owner_card(project, review, parent_decision, trigger,
+                                                  parent_decision=parent_decision)
+            await self._send_owner_choice(choice)
+            return
 
         if parent_decision is not None and not result.wait_for:
             parent_decision = self.service.update_project_decision(
@@ -6655,24 +6572,7 @@ class RootAgentEngine:
             await self._sync_report_owner_review_card(
                 project, review, decision=decision, parent_decision=parent_decision
             )
-        if result.user_options:
-            await self._publish_owner_needs_user(
-                project,
-                request_item_id=f"{source_id}:next-step-options",
-                native_turn_id=turn_id,
-                question=(
-                    "本轮推进中的下一步选择"
-                    if result.continue_execution
-                    else "本轮汇报后的下一步选择"
-                ),
-                result=result,
-                presentation_status="advice",
-                decision_type="advice",
-                public_context={
-                    "human_context": human_context,
-                    "source_report": {"title": title, "content": content},
-                },
-            )
+        await self._send_owner_choice(choice)
 
     async def _continue_after_owner_card(self, project, review, decision, trigger, *, parent_decision):
         if not project.feishu_chat_id:

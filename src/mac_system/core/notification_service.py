@@ -288,6 +288,20 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
     payload = dict(notification.payload or {})
     if notification.status in ("failed", "pending"):
         subject_id = payload.get("subject_id")
+        if receipt_key := payload.get("after_owner_card"):
+            # A choice can be staged before its decision in the same transaction.
+            # Never display it above that decision, even on another drain worker.
+            prior = service.session.exec(select(NotificationOutbox).where(
+                NotificationOutbox.dedupe_key == receipt_key,
+                NotificationOutbox.project_id == notification.project_id,
+                NotificationOutbox.bot_account_id == notification.bot_account_id,
+                NotificationOutbox.recipient_id == notification.recipient_id,
+            ).execution_options(populate_existing=True)).first()
+            if prior and prior.status in {"pending", "failed", "sending"}:
+                return None
+            if not prior or prior.status != "sent" or not prior.provider_message_id:
+                service.finish_notification(notification.id, error="Owner decision unavailable", retryable=False)
+                return None
         if decision_id := payload.get("owner_turn_decision_id"):
             decision = service.session.get(ProjectDecision, decision_id, populate_existing=True)
             pending = (decision.answer_payload or {}).get("pending_owner_turn", {}) if decision else {}

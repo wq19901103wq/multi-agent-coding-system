@@ -19,7 +19,10 @@ from tests.test_root_agent import root_context
 @pytest.mark.asyncio
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("after_enqueue", [False, True])
-async def test_owner_result_and_outbox_commit_together(root_context, monkeypatch, existing, after_enqueue):
+@pytest.mark.parametrize("with_options", [False, True])
+async def test_owner_result_and_outbox_commit_together(
+    root_context, monkeypatch, existing, after_enqueue, with_options
+):
     session, engine = root_context
     service = engine.service
     project = session.get(Project, "proj-root")
@@ -41,11 +44,15 @@ async def test_owner_result_and_outbox_commit_together(root_context, monkeypatch
     model = AsyncMock(return_value=root.ProjectOwnerResult(
         outcome="decide", decision="继续原任务", rationale="尚未完成", impact="补齐剩余部分",
         reversible=True, confidence="high", answers={}, context_refs=(), continue_execution=True,
+        user_options=({"label": "保持原方案", "description": "按原范围推进", "action": "record_only"},)
+        if with_options else (),
     ))
     monkeypatch.setattr(root.ProjectOwner, "review_report", model)
     enqueue = service.enqueue_notification
 
     def interrupted(**kwargs):
+        if kwargs["intent_type"] == "advice":
+            return enqueue(**kwargs)
         if after_enqueue:
             enqueue(**kwargs)
         raise asyncio.CancelledError
@@ -57,15 +64,33 @@ async def test_owner_result_and_outbox_commit_together(root_context, monkeypatch
             review_id=review_id, parent_decision_id=parent_id,
         )
     session.rollback()
+    monkeypatch.setattr(service, "enqueue_notification", enqueue)
     review = session.get(ProjectOwnerReview, review_id)
-    decision = session.exec(select(ProjectDecision)).one_or_none()
-    notice = session.exec(select(NotificationOutbox)).one_or_none()
+    decision = session.exec(select(ProjectDecision).where(ProjectDecision.decision_type == "governance")).one_or_none()
+    notice = session.exec(select(NotificationOutbox).where(NotificationOutbox.intent_type == "report")).one_or_none()
+    advice = session.exec(select(ProjectDecision).where(ProjectDecision.decision_type == "advice")).one_or_none()
+    choice = session.exec(select(NotificationOutbox).where(NotificationOutbox.intent_type == "advice")).one_or_none()
+    assert bool(advice) == bool(choice) == (after_enqueue and with_options)
     if after_enqueue:
         assert review.status == "completed" and notice.status == "pending"
         assert decision.answer_payload["pending_owner_turn"]["receipt_key"] == notice.dedupe_key
         assert decision.execution_rounds == 1 + existing
         assert not service.list_recoverable_project_owner_reviews()
         assert not service.delivered_owner_turns()
+        if with_options:
+            bridge = SimpleNamespace(_send_interactive=AsyncMock(side_effect=["decision", "options"]))
+            with Session(session.get_bind()) as restarted:
+                recovered = ProjectService(restarted)
+                options = restarted.get(NotificationOutbox, choice.id)
+                assert await retry_notification(recovered, bridge, options) is None
+                assert [n.id for n in recovered.list_retryable_notifications(min_age_seconds=0)] == [notice.id]
+                assert await retry_notification(recovered, bridge, restarted.get(NotificationOutbox, notice.id)) == "decision"
+                assert [n.id for n in recovered.list_retryable_notifications(min_age_seconds=0)] == [choice.id]
+                assert await retry_notification(recovered, bridge, options) == "options"
+                assert await retry_notification(recovered, bridge, options) == "options"
+                assert "保持原方案" in str(bridge._send_interactive.await_args.args[1])
+                assert bridge._send_interactive.await_count == 2
+                assert restarted.get(ProjectDecision, advice.id).card_message_id == "options"
     else:
         assert review.status == "running" and notice is None
         assert (decision.execution_rounds == 1 if existing else decision is None)
