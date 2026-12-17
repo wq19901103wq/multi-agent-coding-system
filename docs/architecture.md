@@ -261,7 +261,7 @@ Claude Code 执行轮以当前会话的真人请求原生结果为依据。普�
 渠道（channel）只挂在 Claude Code 和 DSH 两个执行助手下，是计费账户而非执行者：
 
 - `deepseek` 官方（`api.deepseek.com/anthropic`）与 `volcengine` 火山方舟（ark coding 端点）。
-- 凭证回退链：`DEEPSEEK_API_KEY` → 兼容既有 `ANTHROPIC_*` 官方配置 → DSH 原生凭据存储。
+- 官方渠道优先用绑定官方端点的 `DEEPSEEK_API_KEY`，也可使用独立的 `ANTHROPIC_*` 官方配置。显式密钥属于火山或其他端点时，禁止转发给官方渠道。没有显式密钥时 DSH 可使用原生凭据存储。
 - 无显式 `/model` 选择时，默认渠道由 `.env` 的 base URL 域名推断，推断只发生在
   `ds_models.effective_channel()` 这一个入口。
 - 渠道欠费（402/QUOTA 类）时自动切换与告警见 [README](../README.md) `/model` 段。

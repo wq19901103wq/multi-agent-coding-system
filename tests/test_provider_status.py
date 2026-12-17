@@ -60,7 +60,8 @@ def test_manual_choice_reopens_only_the_selected_backend(session):
 
 
 def test_status_lines_show_model_for_scoped_mark(session):
-    settings = Settings(_env_file=None, VOLCENGINE_API_KEY="ark", DEEPSEEK_API_KEY="ds")
+    settings = Settings(_env_file=None, VOLCENGINE_API_KEY="ark", DEEPSEEK_API_KEY="ds",
+                        DEEPSEEK_BASE_URL="https://api.deepseek.com")
     record_backend_status(session, "claude_code", "volcengine", "quota_exhausted", model="ds-v3")
     text = "\n".join(status_lines(session, settings))
     assert "- Claude Code（火山 · ds-v3）：额度受限" in text
@@ -99,7 +100,8 @@ def test_unknown_status_rejected(session):
 
 
 def test_status_lines_report_quota_and_ok(session):
-    settings = Settings(_env_file=None, VOLCENGINE_API_KEY="ark", DEEPSEEK_API_KEY="ds")
+    settings = Settings(_env_file=None, VOLCENGINE_API_KEY="ark", DEEPSEEK_API_KEY="ds",
+                        DEEPSEEK_BASE_URL="https://api.deepseek.com")
     record_backend_status(session, "kimi_code", None, "quota_exhausted")
     record_backend_status(session, "claude_code", "volcengine", "quota_exhausted")
     record_backend_status(session, "dsh", "deepseek", "ok")

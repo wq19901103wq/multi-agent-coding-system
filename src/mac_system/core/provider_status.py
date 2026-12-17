@@ -96,7 +96,7 @@ def status_overview(session: Session) -> dict[str, BackendStatus]:
 def status_lines(session: Session, settings) -> list[str]:
     """One human-readable line per configured backend, for the ``/agent`` card."""
 
-    from mac_system.agents.ds_models import DS_PROVIDERS
+    from mac_system.agents.ds_models import DS_PROVIDERS, official_ds_key
 
     rows = status_overview(session)
     now = datetime.utcnow()
@@ -126,10 +126,14 @@ def status_lines(session: Session, settings) -> list[str]:
         ]
 
     lines = [*line("codex", None), *line("kimi_code", None)]
-    official_configured = bool(settings.deepseek_api_key) or bool(
-        settings.anthropic_base_url and "deepseek.com" in settings.anthropic_base_url)
+    try:
+        official_configured = bool(official_ds_key(settings))
+    except RuntimeError:
+        official_configured = None
     for provider in sorted(DS_PROVIDERS):
-        if official_configured or provider == "dsh":
+        if official_configured is None:
+            lines.append(f"- {label(provider, 'deepseek')}：未配置独立的官方凭据，暂不可用")
+        elif official_configured or provider == "dsh":
             lines.extend(line(provider, "deepseek"))
         if settings.volcengine_api_key:
             lines.extend(line(provider, "volcengine"))

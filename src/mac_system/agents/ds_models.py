@@ -215,6 +215,26 @@ def ds_worker_models(settings, provider: str, model: str, by_endpoint: dict) -> 
     return model, None
 
 
+def official_ds_key(settings) -> str | None:
+    """A DSH key follows its configured endpoint, even when named DEEPSEEK_API_KEY."""
+    key = settings.deepseek_api_key
+    base = (settings.deepseek_base_url or "").rstrip("/")
+    if key and key != settings.volcengine_api_key and (
+        not base or base == "https://api.deepseek.com" or base.startswith("https://api.deepseek.com/")
+    ):
+        return key
+    if (settings.anthropic_base_url or "").rstrip("/") == "https://api.deepseek.com/anthropic":
+        token = settings.anthropic_auth_token or settings.anthropic_api_key
+        if token and token != settings.volcengine_api_key:
+            return token
+        if token:
+            raise RuntimeError("DeepSeek 官方渠道不可用，请配置独立的官方凭据。")
+    if key:
+        # DSH inherits this environment variable even when its overlay omits it.
+        raise RuntimeError("DeepSeek 官方渠道不可用，请配置独立的官方凭据。")
+    return None
+
+
 def alternate_channel(
     settings, provider: str, choice: str | None, *, exclude: set | frozenset = frozenset(),
 ) -> str | None:
@@ -227,10 +247,10 @@ def alternate_channel(
 
     current = effective_channel(settings, provider, choice)
     candidates = []
-    official_usable = bool(settings.deepseek_api_key) or (
-        provider == "dsh"
-        or (settings.anthropic_base_url or "").rstrip("/") == "https://api.deepseek.com/anthropic"
-        and bool(settings.anthropic_auth_token or settings.anthropic_api_key))
+    try:
+        official_usable = bool(official_ds_key(settings)) or provider == "dsh"
+    except RuntimeError:
+        official_usable = False
     if official_usable:
         candidates.append("deepseek")
     if settings.volcengine_api_key:
@@ -255,9 +275,7 @@ def ds_model_runtime(settings, provider: str, choice: str) -> tuple[str, dict[st
         base_url, key = settings.volcengine_base_url, settings.volcengine_api_key
     else:
         base_url = "https://api.deepseek.com/anthropic"
-        key = settings.deepseek_api_key
-        if not key and (settings.anthropic_base_url or "").rstrip("/") == base_url:
-            key = settings.anthropic_auth_token or settings.anthropic_api_key
+        key = official_ds_key(settings)
         if not key and provider == "claude_code":
             raise RuntimeError("DeepSeek 官方渠道未配置 API Key，请先配置 DEEPSEEK_API_KEY。")
         # DSH can resolve the official key from its native credential store.

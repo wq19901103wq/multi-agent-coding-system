@@ -24,6 +24,7 @@ from tests.test_root_agent import root_context
 def settings(**overrides):
     return Settings(_env_file=None, **{
         "DEEPSEEK_API_KEY": "official-test-key",
+        "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
         "ANTHROPIC_BASE_URL": "https://old.example",
         "ANTHROPIC_AUTH_TOKEN": "old-test-token",
         "ANTHROPIC_API_KEY": "old-test-key",
@@ -61,6 +62,42 @@ def test_official_credentials_never_reuse_other_channel_key():
     _, env = ds_model_runtime(config, "dsh", "deepseek-flash")
     assert "DEEPSEEK_API_KEY" not in env
     config.anthropic_base_url = "https://api.deepseek.com/anthropic/"
+    assert ds_model_runtime(config, "claude_code", "deepseek-pro")[1]["ANTHROPIC_AUTH_TOKEN"] == "old-test-token"
+
+
+@pytest.mark.parametrize("overrides", [
+    {"DEEPSEEK_API_KEY": "ark-test-key"},
+    {"DEEPSEEK_BASE_URL": "https://ark.cn-beijing.volces.com/api/coding"},
+    {"DEEPSEEK_BASE_URL": "https://api.deepseek.com.example/v1"},
+    {"DEEPSEEK_API_KEY": None, "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+     "ANTHROPIC_AUTH_TOKEN": "ark-test-key"},
+])
+def test_channel_switch_does_not_forward_a_foreign_credential(root_context, overrides):
+    from mac_system.agents.lead_adapters import alternate_model, quota_fallback
+    from mac_system.core.provider_status import status_lines
+
+    config = settings(**overrides)
+    session, _ = root_context
+    def unavailable(_provider, channel):
+        return channel == "volcengine"
+
+    for provider in ("claude_code", "dsh"):
+        context = write_ds_selection({}, provider, "volcengine", "flash")
+        assert alternate_channel(config, provider, "volcengine-flash") is None
+        assert alternate_model(config, provider, context, unavailable) is None
+        with pytest.raises(RuntimeError, match="独立的官方凭据"):
+            ds_model_runtime(config, provider, "deepseek-flash")
+        assert ds_model_runtime(config, provider, "volcengine-flash")[0] == "deepseek-v4-flash"
+    assert quota_fallback(config, "kimi_code", {"claude_code", "dsh"}, {}, unavailable) is None
+    lines = [line for line in status_lines(session, config) if "（官方）" in line]
+    assert len(lines) == 2 and all("暂不可用" in line and "test-key" not in line for line in lines)
+
+
+def test_separate_official_token_with_ark_default():
+    config = settings(DEEPSEEK_BASE_URL="https://ark.cn-beijing.volces.com/api/coding",
+                      DEEPSEEK_API_KEY="ark-test-key", ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic")
+    assert alternate_channel(config, "dsh", "volcengine-flash") == "deepseek"
+    assert ds_model_runtime(config, "dsh", "deepseek-flash")[1]["DEEPSEEK_API_KEY"] == "old-test-token"
     assert ds_model_runtime(config, "claude_code", "deepseek-pro")[1]["ANTHROPIC_AUTH_TOKEN"] == "old-test-token"
 
 
