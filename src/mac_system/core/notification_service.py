@@ -15,7 +15,7 @@ from mac_system.core.project_service import ProjectService
 from mac_system.core.project_files import rewrite_card_project_file_links
 from mac_system.core.wechat_notifications import notify_original_card, queue_wechat_reminder
 from mac_system.feishu.bridge import FeishuBridge
-from mac_system.models import CardProjection, NotificationOutbox, ProjectOwnerReview
+from mac_system.models import CardProjection, NotificationOutbox, ProjectDecision, ProjectOwnerReview
 
 
 def is_retryable_delivery_error(exc: Exception) -> bool:
@@ -80,6 +80,7 @@ async def deliver_card(
     view_state: str | None = None,
     resolved_by: str | None = None,
     resulting_state: str | None = None,
+    owner_turn_decision_id: str | None = None,
 ) -> str | None:
     """Deliver one card once per stable intent key.
 
@@ -99,6 +100,7 @@ async def deliver_card(
         intent_type=intent_type,
         payload={
             "card": card,
+            **({"owner_turn_decision_id": owner_turn_decision_id} if owner_turn_decision_id else {}),
             "update_message_id": update_message_id,
             "projection_key": projection_key,
             "subject_type": subject_type,
@@ -256,7 +258,7 @@ async def deliver_card(
             project_id=project_id,
             conversation_id=conversation_id,
             lifecycle_status=(
-                "delivery_failed" if retryable else "delivery_terminal_failed"
+                "delivery_failed" if finished.status == "failed" else "delivery_terminal_failed"
             ),
             selected_action=selected_action,
             view_state=view_state,
@@ -284,6 +286,28 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
     payload = dict(notification.payload or {})
     if notification.status in ("failed", "pending"):
         subject_id = payload.get("subject_id")
+        if decision_id := payload.get("owner_turn_decision_id"):
+            decision = service.session.get(ProjectDecision, decision_id, populate_existing=True)
+            pending = (decision.answer_payload or {}).get("pending_owner_turn", {}) if decision else {}
+            review = service.session.get(ProjectOwnerReview, pending["review_id"]) if pending else None
+            project = service.get_project(notification.project_id)
+            if (not project or not review or not decision or decision.status != "pending_delivery"
+                    or pending.get("receipt_key") != notification.dedupe_key
+                    or not service.owner_turn_is_current(project, review, notification)):
+                service.finish_notification(notification.id, error="Owner decision superseded", retryable=False)
+                return None
+            if payload.get("update_message_id") and service.session.exec(select(CardProjection.id).where(
+                CardProjection.project_id == project.id,
+                CardProjection.created_at > notification.created_at,
+                CardProjection.provider_message_id.is_not(None),
+                CardProjection.projection_key != payload["projection_key"],
+            ).limit(1)).first():
+                # Keep the original report frozen. Retry only the decision with the same UUID.
+                from mac_system.feishu.card import build_content_card
+                payload.update(update_message_id=None, projection_key=f"owner-review-outcome:{review.id}",
+                               card=build_content_card("Project Owner 审阅结果", review.decision))
+                notification.payload = payload
+                service.session.commit()
         if (notification.project_id and payload.get("projection_key")
                 and (payload.get("subject_type"), payload.get("lifecycle_status")) in {
                     ("root_agent", "running"), ("root_turn", "owner_reviewing"),

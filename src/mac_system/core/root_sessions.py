@@ -9,8 +9,9 @@ from typing import Any, Callable
 from sqlalchemy import delete, func, literal_column
 from sqlmodel import Session, select, update
 
+from mac_system.agents.adapters import worker_display
 from mac_system.agents.lead_adapters import (
-    ASYNC_CARD_PROVIDER, DEFAULT_LEAD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, worker_display,
+    ASYNC_CARD_PROVIDER, DEFAULT_LEAD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET,
 )
 from mac_system.agents.root_runtime import AgentEvent, EventKind, ToolContext
 from mac_system.core.project_service import ProjectService, generate_id
@@ -370,7 +371,7 @@ class RootSessionStore:
                 parent_decision_id=parent_decision_id,
                 reply_context=reply_context,
                 native_thread_id=row.native_thread_id,
-                commit=previous is None,
+                commit=False,
             )
             row.active_history_round_id = active_history.id
             if (previous and previous.report_status == "interrupted"

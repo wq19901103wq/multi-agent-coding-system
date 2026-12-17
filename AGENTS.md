@@ -6,6 +6,7 @@ MAC 是 coding agent 的移动端项目宿主，不是另一套 Agent 工作流�
 
 - 一个 MAC 项目绑定一个持久 Project Lead thread。Project Lead runtime 使用统一生命周期接口，
   当前默认注册 Codex adapter，但项目执行循环不得直接写死具体 provider。
+- 每种 Coding Agent 只在 [ADAPTERS](src/mac_system/agents/adapters.py) 登记一次。MAC 根据持久会话和隔离执行能力提供入口，复用通用权限、续接和交付逻辑。新增助手时同步更新[接入手册](docs/coding-agent-integration.md)，列明它支持的能力、协议差异和验收方式。
 - 普通消息原样进入该 thread；运行中追加消息使用 runtime 的 `steer`，Codex adapter 必须保持
   Codex 原生 `turn/steer` 语义。
 - 默认 Codex Project Lead 从首轮起拥有正常 coding tools、skills、上下文压缩和原生 multi-agent v2。

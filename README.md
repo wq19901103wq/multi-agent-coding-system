@@ -664,6 +664,7 @@ FakeRuntime、注入接口、脚本终态或健康接口不能替代 T5–T9。
 | --- | --- |
 | 系统分层、后端注册、会话生命周期、卡片与恢复 | [架构详解](docs/architecture.md) |
 | Lead 如何委派，Git 和交付验收接收什么，Owner 何时介入 | [Agent 调用关系图](docs/agent-collaboration.md) |
+| 新接一个 Coding Agent 要实现哪些接口，如何注册、续接和验收 | [Coding Agent 接入手册](docs/coding-agent-integration.md) |
 | MAC 宿主与 provider 原生能力的职责边界 | [设计原则](docs/mac-design-principles.md) · [原生会话契约](specs/native_root_contract.md) |
 | Owner 代答、续推、用户选择与授权的评测 | [Project Owner 评测](docs/project-owner-evaluation.md) |
 

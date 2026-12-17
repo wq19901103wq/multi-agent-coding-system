@@ -101,20 +101,19 @@ def status_overview(session: Session) -> dict[str, BackendStatus]:
 def status_lines(session: Session, settings) -> list[str]:
     """One human-readable line per configured backend, for the ``/agent`` card."""
 
+    from mac_system.agents.adapters import session_commands, short_display
     from mac_system.agents.ds_models import DS_PROVIDERS, official_ds_key
     from mac_system.agents.openrouter import read_key
 
     rows = status_overview(session)
     now = datetime.utcnow()
-    names = {"codex": "Codex", "kimi_code": "Kimi",
-             "claude_code": "Claude Code", "dsh": "DSH"}
     channels = {"deepseek": "官方", "volcengine": "火山", "openrouter": "OpenRouter"}
 
     def label(provider: str, channel: str | None, model: str | None = None) -> str:
         parts = [part for part in (channels.get(channel or ""), model) if part]
         if not parts:
-            return names.get(provider, provider)
-        return f"{names.get(provider, provider)}（{' · '.join(parts)}）"
+            return short_display(provider)
+        return f"{short_display(provider)}（{' · '.join(parts)}）"
 
     def marked_rows(provider: str, channel: str | None):
         base = backend_key(provider, channel)
@@ -131,18 +130,19 @@ def status_lines(session: Session, settings) -> list[str]:
             for row in sorted(marked, key=lambda row: row.id)
         ]
 
-    lines = [*line("codex", None), *line("kimi_code", None)]
+    providers = session_commands().values()
+    lines = [item for key in providers if key not in DS_PROVIDERS for item in line(key, None)]
     try:
         official_configured = bool(official_ds_key(settings))
     except RuntimeError:
         official_configured = None
-    for provider in sorted(DS_PROVIDERS):
+    for provider in sorted(DS_PROVIDERS.intersection(providers)):
         if official_configured is None:
             lines.append(f"- {label(provider, 'deepseek')}：未配置独立的官方凭据，暂不可用")
         elif official_configured or provider == "dsh":
             lines.extend(line(provider, "deepseek"))
         if settings.volcengine_api_key:
             lines.extend(line(provider, "volcengine"))
-    if read_key(settings):
+    if "claude_code" in providers and read_key(settings):
         lines.extend(line("claude_code", "openrouter"))
     return lines

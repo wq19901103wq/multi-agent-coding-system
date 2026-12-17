@@ -11,7 +11,8 @@ from typing import Any, Callable
 from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import get_settings, load_agent_config
 from mac_system.core.project_service import ProjectService
-from mac_system.core.root_agent import RootAgentEngine, schedule_root_turn, worker_catalog
+from mac_system.core.delegation import worker_catalog
+from mac_system.core.root_agent import RootAgentEngine, schedule_root_turn
 
 
 class OrchestratorError(Exception):

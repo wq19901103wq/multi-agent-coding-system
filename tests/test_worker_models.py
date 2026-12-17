@@ -9,9 +9,9 @@ from sqlmodel import select
 from mac_system.agents.root_runtime import ToolContext
 from mac_system.agents.runtime import AgentRuntimeResult, build_agent_runtime
 from mac_system.config import Settings, load_agent_config
-from mac_system.core.root_agent import _DispatchRecovery
+from mac_system.core.delegation import DispatchRecovery
 from mac_system.models import AgentSession
-from tests.test_root_agent import _dispatch_fixture, _job, root_context
+from tests.test_root_agent import _dispatch_fixture, _job, root_context as root_context
 
 
 LUNA, SOL, ASTRA = "gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"
@@ -180,7 +180,7 @@ async def test_retry_and_restored_result_keep_model(root_context, router, monkey
     failed = await send("r", action="result", task_name="audit", wait_seconds=5)
     assert failed["status"] == "failed" and failed["model"] == ASTRA
     engine.store.set_turn(project.id, turn_id="later", status="running")
-    recovery = _DispatchRecovery("thread", history)
+    recovery = DispatchRecovery("thread", history)
     _, restored = engine._delegation_tools(project, recovery=recovery)
     recovery.start("thread", "later")
 
@@ -450,7 +450,7 @@ async def test_codex_worker_resumes_exact_thread_and_unsubmitted_draft(root_cont
         assert recover_interrupted_external_agents(session) == [job.id]
     assert Path(calls[0][0]).exists()
     engine.store.set_turn(project.id, turn_id="turn2", status="running")
-    recovery = _DispatchRecovery("thread", history)
+    recovery = DispatchRecovery("thread", history)
     _, restored = engine._delegation_tools(project, recovery=recovery)
     recovery.start("thread", "turn2")
     try:

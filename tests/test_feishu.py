@@ -867,6 +867,7 @@ async def test_agents_command_reports_actual_provider_state_without_starting_tur
     assert "Kimi Code" in rendered
     assert "kimi-code/k3-256k" in rendered
     assert "2/2" in rendered
+    assert "list_agents" in rendered and "这次用 Kimi Code 检查" not in rendered
     assert "Zcode" in rendered
     assert "未启用" in rendered
     assert ctx.orchestrator.scheduled == []

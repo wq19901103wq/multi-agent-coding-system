@@ -1,0 +1,146 @@
+import asyncio
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from sqlmodel import Session, select
+
+from mac_system.api import main
+from mac_system.core import root_agent as root
+from mac_system.core.notification_service import retry_notification
+from mac_system.core.project_service import ProjectService
+from mac_system.models import NotificationOutbox, Project, ProjectDecision, ProjectOwnerReview
+from tests.test_root_agent import root_context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["retry", "stop", "owner_off", "newer", "terminal", "new_card"])
+async def test_only_current_delivered_decision_starts_once(root_context, monkeypatch, outcome):
+    session, engine = root_context
+    bind = session.get_bind()
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "chat"
+    engine.store.ensure(project.id)
+    review = ProjectOwnerReview(
+        id="review", project_id=project.id, request_item_id="report:turn",
+        native_turn_id="turn", decision="继续原任务", outcome="decide",
+        status="completed", continue_execution=True,
+        input_payload={"report_card": {"message_id": "old-report", "projection_key": "report:turn"}},
+    )
+    session.add(review)
+    session.commit()
+    decision = engine.service.create_project_decision(
+        project.id, request_item_id=review.request_item_id, native_turn_id="turn",
+        question="本轮决定", options=[], decision=review.decision, rationale="", impact="",
+        reversible=True, confidence="high", answer_payload={}, context_refs=[], actor_model=None,
+        decision_type="governance", execution_status="active", status="pending_delivery",
+    )
+    decision_id = decision.id
+    bridge = SimpleNamespace(update_card=AsyncMock(side_effect=httpx.ReadTimeout("lost reply")))
+    engine.feishu_bridge = bridge
+    schedule = Mock()
+    monkeypatch.setattr(root, "schedule_root_turn", schedule)
+    await engine._continue_after_owner_card(project, review, decision, "继续", parent_decision=None)
+    schedule.assert_not_called()
+    session.expire_all()
+    assert decision.status == "pending_delivery"
+    notice = session.exec(select(NotificationOutbox)).one()
+    assert notice.status == "failed" and not notice.provider_message_id
+    if outcome == "terminal":
+        engine.service.finish_notification(notice.id, error="denied", retryable=False)
+        engine.service.settle_undeliverable_root_reports()
+        assert decision.status == "delivery_failed"
+        assert not engine.service.delivered_owner_turns()
+        return
+    bridge.update_card.side_effect = None
+    expected_receipt = "old-report"
+    if outcome == "new_card":
+        from mac_system.core.notification_service import deliver_card
+        bridge._send_interactive = AsyncMock(side_effect=["later", "new-decision"])
+        await deliver_card(
+            engine.service, bridge, project_id=project.id, dedupe_key="later-event",
+            recipient_id="chat", recipient_type="chat_id", intent_type="report", card={"body": {}},
+        )
+        expected_receipt = "new-decision"
+    with Session(bind) as other:
+        service = ProjectService(other)
+        retry = other.get(NotificationOutbox, notice.id)
+        assert await retry_notification(service, bridge, retry) == expected_receipt
+        assert await retry_notification(service, bridge, retry) == expected_receipt
+        if outcome == "new_card":
+            assert bridge._send_interactive.await_count == 2
+            assert bridge.update_card.await_count == 1
+        else:
+            assert bridge.update_card.await_count == 2
+        assert main._outbox_accounts(other)[project.bot_account_id] == [(project.id, review.id)]
+    root.schedule_project_owner_review(bind, engine.runtime, engine.settings, review.id)
+    schedule.assert_called_once()
+    assert schedule.call_args.args[4] == "继续"
+    if outcome == "stop":
+        await engine.stop_turn(project.id)
+    if outcome == "owner_off":
+        engine.service.set_project_owner_enabled(project.id, False)
+    if outcome == "newer":
+        engine.service.begin_project_history_round(project.id, user_request="暂停")
+    claimed = engine._claim_owner_turn(project, decision_id, review.id)
+    assert claimed == (outcome in {"retry", "new_card"})
+    if claimed:
+        # Crash before begin_turn must leave the original receipt recoverable.
+        session.rollback()
+        assert engine._claim_owner_turn(project, decision_id, review.id)
+        engine.store.begin_turn(project.id, user_request="继续", request_origin="project_owner",
+                                parent_decision_id=decision_id)
+    assert not engine._claim_owner_turn(project, decision_id, review.id)
+    root.schedule_project_owner_review(bind, engine.runtime, engine.settings, review.id)
+    schedule.assert_called_once()
+    assert session.get(ProjectOwnerReview, review.id).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_busy_account_does_not_hide_or_block_another_account(root_context, monkeypatch):
+    session, engine = root_context
+    bind = session.get_bind()
+    for i in range(22):
+        row = engine.service.enqueue_notification(
+            dedupe_key=f"card-{i}", recipient_id="room", recipient_type="chat_id", intent_type="report",
+            bot_account_id="slow" if i < 21 else "fast", payload={"card": {"id": i}},
+        )
+        row.updated_at = datetime.utcnow() - timedelta(minutes=3, seconds=22-i)
+        session.add(row)
+    session.commit()
+    @contextmanager
+    def scope():
+        with Session(bind) as other:
+            yield other
+
+    started, done = asyncio.Event(), asyncio.Event()
+    calls = []
+    async def retry(service, bridge, notice):
+        calls.append((notice.bot_account_id, service.session))
+        if notice.bot_account_id == "slow":
+            started.set()
+            await asyncio.Event().wait()
+        await started.wait()
+        service.finish_notification(notice.id, provider_message_id="receipt")
+        done.set()
+
+    sleep = asyncio.sleep
+    async def tick(_):
+        await sleep(0.001)
+    monkeypatch.setattr(main.asyncio, "sleep", tick)
+    monkeypatch.setattr(main, "session_scope", scope)
+    monkeypatch.setattr(main, "get_feishu_bot_accounts", lambda _: {"slow": 1, "fast": 2})
+    monkeypatch.setattr(main, "create_feishu_bridge", lambda *_: SimpleNamespace(close=AsyncMock()))
+    monkeypatch.setattr(main, "retry_notification", retry)
+    drain = asyncio.create_task(main._drain_notification_outbox(bind, engine.runtime, engine.settings))
+    try:
+        await asyncio.wait_for(done.wait(), 2)
+        await sleep(0.03)
+        assert sorted(k for k, _ in calls) == ["fast", "slow"]
+        assert calls[0][1] is not calls[1][1]
+    finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)

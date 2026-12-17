@@ -430,21 +430,24 @@ class AgentRuntime(ABC):
     read_via_mcp = False
     supports_worker_resume = False
 
+    def _worker(self, provider: str) -> "AgentRuntime":
+        return self
+
     def can_resume_worker(self, provider: str) -> bool:
-        return self.supports_worker_resume
+        return getattr(self._worker(provider), "supports_worker_resume", False)
 
     def uses_mcp_reader(self, provider: str) -> bool:
-        return self.read_via_mcp
+        return getattr(self._worker(provider), "read_via_mcp", False)
 
     def uses_verification_shell(self, provider: str) -> bool:
-        return self.verification_via_mcp
+        return getattr(self._worker(provider), "verification_via_mcp", False)
 
     def delegation_tools_for(self, provider: str) -> tuple[str, ...]:
-        return self.delegation_tools
+        return self._worker(provider).delegation_tools
 
     def delegation_catalog(self) -> dict[str, frozenset[str]]:
-        return {name: self.delegation_access for name in self.available_providers()
-                if self.delegation_access}
+        return {name: access for name in self.available_providers()
+                if (access := self._worker(name).delegation_access)}
 
     @abstractmethod
     async def execute(
@@ -935,10 +938,10 @@ class RuntimeRouter(AgentRuntime):
         self,
         providers: dict[str, AgentRuntime],
         agent_providers: dict[str, str],
-        default_provider: str = "claude_code",
+        default_provider: str | None = "claude_code",
         provider_profiles: dict[str, dict[str, Any]] | None = None,
     ):
-        if default_provider not in providers:
+        if default_provider is not None and default_provider not in providers:
             raise ValueError(f"Default runtime provider is unavailable: {default_provider}")
         self.providers = providers
         self.agent_providers = agent_providers
@@ -954,7 +957,7 @@ class RuntimeRouter(AgentRuntime):
 
     def provider_for(self, agent_type: str) -> str:
         selected = self.agent_providers.get(agent_type, self.default_provider)
-        if selected not in self.providers:
+        if selected is None or selected not in self.providers:
             raise RuntimeError(
                 f"Configured runtime provider is unavailable for {agent_type}: {selected}"
             )
@@ -963,21 +966,8 @@ class RuntimeRouter(AgentRuntime):
     def available_providers(self) -> set[str]:
         return set(self.providers)
 
-    def delegation_catalog(self) -> dict[str, frozenset[str]]:
-        return {name: worker.delegation_access for name, worker in self.providers.items()
-                if worker.delegation_access}
-
-    def delegation_tools_for(self, provider: str) -> tuple[str, ...]:
-        return self.providers[provider].delegation_tools
-
-    def uses_mcp_reader(self, provider: str) -> bool:
-        return getattr(self.providers[provider], "read_via_mcp", False)
-
-    def can_resume_worker(self, provider: str) -> bool:
-        return getattr(self.providers[provider], "supports_worker_resume", False)
-
-    def uses_verification_shell(self, provider: str) -> bool:
-        return getattr(self.providers[provider], "verification_via_mcp", False)
+    def _worker(self, provider: str) -> AgentRuntime:
+        return self.providers[provider]
 
     def provider_profiles(self) -> dict[str, dict[str, Any]]:
         return {
@@ -1103,103 +1093,29 @@ class RuntimeRouter(AgentRuntime):
 
 def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRuntime:
     """Build the production provider registry and per-Agent router."""
-    # Concrete workers import shared helpers from this module, so resolve them
-    # at call time instead of module import time.
-    from mac_system.agents.claude_worker import ClaudeCodeRuntime
-    from mac_system.agents import openrouter
-    from mac_system.agents.codex_worker import CodexRuntime
-    from mac_system.agents.ds_models import ds_worker_models
-    from mac_system.agents.kimi_worker import KimiCodeRuntime
-    from mac_system.agents.pi_worker import PiRuntime
+    # Import after the transport base classes. Clients depend on those bases.
+    from mac_system.agents.adapters import ADAPTERS
+    from mac_system.agents.lead_adapters import worker_profile
 
-    claude = ClaudeCodeRuntime(
-        claude_bin=settings.claude_bin,
-        anthropic_api_key=settings.anthropic_api_key,
-        anthropic_auth_token=settings.anthropic_auth_token,
-        claude_model=settings.claude_model,
-        anthropic_base_url=settings.anthropic_base_url,
-        anthropic_default_opus_model=settings.anthropic_default_opus_model,
-        anthropic_default_sonnet_model=settings.anthropic_default_sonnet_model,
-        anthropic_default_haiku_model=settings.anthropic_default_haiku_model,
-        claude_code_effort_level=settings.claude_code_effort_level,
-        api_timeout_ms=settings.api_timeout_ms,
-        openrouter_key_file=getattr(settings, "openrouter_key_file", None),
-    )
-    providers: dict[str, AgentRuntime] = {"claude_code": claude}
     runtime_cfg = agent_config.get("runtimes", {})
+    providers, profiles = {}, {}
+    for name, adapter in ADAPTERS.items():
+        config = runtime_cfg.get(name, {})
+        if adapter.task is None or not config.get("enabled", True):
+            continue
+        worker = adapter.task(settings, config)
+        if worker is not None:
+            providers[name] = worker
+            profiles[name] = worker_profile(settings, name, worker, config, agent_config)
 
-    def _available(path: Path) -> bool:
-        return path.is_file() or shutil.which(str(path)) is not None
-
-    if not _available(Path(settings.claude_bin)):
-        claude.delegation_access = frozenset()
-    if (runtime_cfg.get("dsh", {}).get("enabled", True)
-            and getattr(settings, "dsh_bin", None) and _available(Path(settings.dsh_bin))):
-        from mac_system.agents.dsh_worker import DshWorker
-
-        worker = DshWorker(settings)
-        if worker.api_key or worker.credentials.is_file():
-            providers["dsh"] = worker
-    if runtime_cfg.get("kimi_code", {}).get("enabled", True) and _available(settings.kimi_bin):
-        providers["kimi_code"] = KimiCodeRuntime(
-            settings.kimi_bin, runtime_cfg.get("kimi_code", {}).get("model")
-        )
-    if runtime_cfg.get("codex", {}).get("enabled", True) and _available(settings.codex_bin):
-        providers["codex"] = CodexRuntime(
-            settings.codex_bin, runtime_cfg.get("codex", {}).get("model")
-        )
-    if runtime_cfg.get("pi", {}).get("enabled", True) and _available(settings.pi_bin):
-        pi_cfg = runtime_cfg.get("pi", {})
-        providers["pi"] = PiRuntime(
-            settings.pi_bin,
-            pi_cfg.get("model"),
-            provider=pi_cfg.get("provider"),
-            thinking=pi_cfg.get("thinking"),
-        )
-    assignments = {
-        agent: cfg.get("runtime", "claude_code")
-        for agent, cfg in agent_config.get("agents", {}).items()
-    }
+    assignments = {agent: cfg.get("runtime", "claude_code")
+                   for agent, cfg in agent_config.get("agents", {}).items()}
     for agent, selected in assignments.items():
         if selected not in providers:
-            raise ValueError(
-                f"Configured runtime provider is unavailable for {agent}: {selected}"
-            )
-    profile_fields = ("description", "mode", "provider")
-    provider_profiles = {
-        provider: {
-            field: runtime_cfg.get(provider, {}).get(field)
-            for field in profile_fields
-            if runtime_cfg.get(provider, {}).get(field) is not None
-        }
-        for provider in providers
-    }
-    for name, worker in providers.items():
-        if not worker.model:
-            continue
-        worker.model, alternate = ds_worker_models(
-            settings, name, worker.model, agent_config.get("worker_models_by_endpoint", {})
-        )
-        config = runtime_cfg.get(name, {})
-        alternatives = config.get("alternate_models", [config.get("alternate_model") or alternate])
-        if not isinstance(alternatives, list):
-            raise ValueError(f"Expected alternate_models to be a list for {name}")
-        models = [worker.model]
-        for choice in alternatives:
-            if isinstance(choice, str) and choice.strip() and choice.strip() not in models:
-                models.append(choice.strip())
-        provider_profiles[name].update(model=worker.model, models=models)
-    if runtime_cfg.get("claude_code", {}).get("prefer_openrouter_free") and claude.openrouter_key_file:
-        profile = provider_profiles["claude_code"]
-        free = list(openrouter.MODELS.values()) if openrouter.read_key(claude) else []
-        # A configured but unreadable free key must not make paid execution implicit.
-        profile.update(model=openrouter.MODELS["glm-5.3"] if free else None,
-                       models=free + [m for m in profile.get("models", []) if m not in free])
-    return RuntimeRouter(
-        providers,
-        assignments,
-        provider_profiles=provider_profiles,
-    )
+            raise ValueError(f"Configured runtime provider is unavailable for {agent}: {selected}")
+    # No implicit substitution when the operator disabled the legacy default.
+    default = "claude_code" if "claude_code" in providers else None
+    return RuntimeRouter(providers, assignments, default_provider=default, provider_profiles=profiles)
 
 
 class FakeRuntime(AgentRuntime):

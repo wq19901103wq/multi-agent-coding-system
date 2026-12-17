@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import String, and_, delete, func, or_, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import aliased
 from sqlalchemy.orm import load_only
 from sqlmodel import Session, select
@@ -53,6 +54,7 @@ from mac_system.utils.identifiers import generate_id as generate_id
 
 
 NOTIFICATION_RETRY_MAX_AGE_SECONDS = 3600
+NOTIFICATION_MAX_ATTEMPTS = 6
 
 
 def _now() -> datetime:
@@ -624,6 +626,7 @@ class ProjectService:
 
     async def pause_project(self, project_id: str, triggered_by: str = "user") -> Project:
         project = self.require_project(project_id)
+        self.cancel_pending_owner_turns(project_id)
         project.status = "paused"
         project.updated_at = _now()
         await self.log_event(project_id, "INFO", "Project paused", {"by": triggered_by})
@@ -1930,6 +1933,55 @@ class ProjectService:
         row = self.get_project_owner_state(project_id)
         return row is None or row.enabled is not False
 
+    def owner_turn_is_current(self, project, review, notice) -> bool:
+        self.session.refresh(project)
+        context = project.context or {}
+        return (
+            project.status == "active" and project.id == notice.project_id == review.project_id
+            and notice.bot_account_id == project.bot_account_id
+            and notice.recipient_id == project.feishu_chat_id
+            and not context.get("auto_recovery_paused") and not context.get("queued_user_request_ts")
+            and (context.get("runtime_reset_at") or "") < review.created_at.isoformat()
+            and self.is_project_owner_enabled(project.id)
+            and not self.session.exec(select(ProjectHistoryRound.id).where(
+                ProjectHistoryRound.project_id == project.id,
+                ProjectHistoryRound.started_at > review.created_at,
+            ).limit(1)).first()
+        )
+
+    def delivered_owner_turns(self, review_id: str | None = None):
+        """Only a receipt for this review's decision can release its continuation."""
+        pending = ProjectDecision.answer_payload["pending_owner_turn"]
+        query = (
+            select(ProjectDecision, ProjectOwnerReview, NotificationOutbox)
+            .select_from(ProjectDecision)
+            .join(ProjectOwnerReview, ProjectOwnerReview.id == pending["review_id"].as_string())
+            .join(NotificationOutbox, NotificationOutbox.dedupe_key == pending["receipt_key"].as_string())
+            .where(
+                ProjectDecision.status == "pending_delivery",
+                ProjectDecision.execution_status == "active",
+                ProjectOwnerReview.project_id == ProjectDecision.project_id,
+                ProjectOwnerReview.status == "completed",
+                ProjectOwnerReview.outcome == "decide",
+                ProjectOwnerReview.continue_execution.is_(True),
+                NotificationOutbox.project_id == ProjectDecision.project_id,
+                NotificationOutbox.status == "sent",
+                NotificationOutbox.provider_message_id.is_not(None),
+            )
+        )
+        if review_id is not None:
+            query = query.where(ProjectOwnerReview.id == review_id)
+        return self.session.exec(query.execution_options(populate_existing=True)).all()
+
+    def cancel_pending_owner_turns(self, project_id: str) -> int:
+        result = self.session.execute(update(ProjectDecision).where(
+            ProjectDecision.project_id == project_id,
+            ProjectDecision.status == "pending_delivery",
+            ProjectDecision.answer_payload["pending_owner_turn"]["review_id"].as_string().is_not(None),
+        ).values(status="superseded", execution_status="superseded", updated_at=_now())
+          .execution_options(synchronize_session=False))
+        return result.rowcount
+
     def set_project_owner_enabled(
         self, project_id: str, enabled: bool
     ) -> ProjectOwnerState:
@@ -1948,6 +2000,7 @@ class ProjectService:
         row.updated_at = _now()
         self.session.add(row)
         if not enabled:
+            self.cancel_pending_owner_turns(project_id)
             in_flight = list(
                 self.session.exec(
                     select(ProjectOwnerReview).where(
@@ -3741,10 +3794,15 @@ class ProjectService:
             dedupe_key=dedupe_key,
             payload=dict(payload),
         )
-        self.session.add(row)
+        # The account process and an immediate publisher can enqueue together.
+        self.session.execute(sqlite_insert(NotificationOutbox).values(
+            **row.model_dump()
+        ).on_conflict_do_nothing(index_elements=["dedupe_key"]))
         if commit:
             self.session.commit()
-        return row
+        return self.session.exec(select(NotificationOutbox).where(
+            NotificationOutbox.dedupe_key == dedupe_key
+        )).one()
 
     def claim_notification(
         self, notification_id: str, *, delivery_uuid: str | None = None
@@ -3782,14 +3840,14 @@ class ProjectService:
         row = self.session.get(NotificationOutbox, notification_id, populate_existing=True)
         if row is None:
             raise ValueError(notification_id)
-        if row.status == "cancelled":
+        if row.status in {"cancelled", "sent"}:
             if provider_message_id and not row.provider_message_id:
                 row.provider_message_id = provider_message_id
                 self.session.add(row)
                 self.session.commit()
             return row
         row.status = (
-            ("failed" if retryable else "terminal_failed")
+            ("failed" if retryable and row.attempt_count < NOTIFICATION_MAX_ATTEMPTS else "terminal_failed")
             if error is not None
             else "sent"
         )
@@ -3886,7 +3944,10 @@ class ProjectService:
                     payload["update_message_id"] = update_message_id
                     row.payload = payload
             row.updated_at = _now() - timedelta(seconds=10)
-            if update_message_id or (row.channel == "feishu" and payload.get("delivery_uuid")):
+            if row.attempt_count >= NOTIFICATION_MAX_ATTEMPTS:
+                row.status = "terminal_failed"
+                row.last_error = f"{recovery_reason} at the delivery retry limit"
+            elif update_message_id or (row.channel == "feishu" and payload.get("delivery_uuid")):
                 row.status = "failed"
                 row.last_error = (
                     f"{recovery_reason} during a retryable card update"
@@ -3907,10 +3968,11 @@ class ProjectService:
     def list_retryable_notifications(
         self,
         *,
-        max_attempts: int = 6,
+        max_attempts: int = NOTIFICATION_MAX_ATTEMPTS,
         min_age_seconds: float = 5,
         max_age_seconds: float = NOTIFICATION_RETRY_MAX_AGE_SECONDS,
         limit: int = 20,
+        bot_account_id: str | None = None,
     ) -> list[NotificationOutbox]:
         now = _now()
         newest = now - timedelta(seconds=min_age_seconds)
@@ -3930,11 +3992,12 @@ class ProjectService:
                 .where(
                     NotificationOutbox.status.in_(["pending", "failed"]),
                     NotificationOutbox.attempt_count < max_attempts,
+                    NotificationOutbox.bot_account_id == bot_account_id if bot_account_id is not None else True,
                     NotificationOutbox.updated_at <= newest,
                     NotificationOutbox.updated_at >= oldest,
                     or_(func.coalesce(page, 1) <= 1, previous_sent),
                 )
-                .order_by(NotificationOutbox.updated_at)
+                .order_by(NotificationOutbox.updated_at, NotificationOutbox.created_at, NotificationOutbox.id)
                 .limit(limit)
             ).all()
         )
@@ -3942,29 +4005,36 @@ class ProjectService:
     def settle_undeliverable_root_reports(
         self,
         *,
-        max_attempts: int = 6,
+        max_attempts: int = NOTIFICATION_MAX_ATTEMPTS,
         max_age_seconds: float = NOTIFICATION_RETRY_MAX_AGE_SECONDS,
     ) -> int:
         """Close only the history rounds whose report cannot finish delivery."""
 
         now = _now()
         oldest = now - timedelta(seconds=max_age_seconds)
+        failed = or_(
+            NotificationOutbox.status.in_(["terminal_failed", "cancelled"]),
+            and_(
+                NotificationOutbox.status.in_(["pending", "failed"]),
+                or_(NotificationOutbox.attempt_count >= max_attempts, NotificationOutbox.updated_at < oldest),
+            ),
+        )
+        failed_decision = select(NotificationOutbox.id).where(
+            NotificationOutbox.project_id == ProjectDecision.project_id,
+            NotificationOutbox.dedupe_key == ProjectDecision.answer_payload["pending_owner_turn"]["receipt_key"].as_string(),
+            failed,
+        ).exists()
+        self.session.execute(update(ProjectDecision).where(
+            ProjectDecision.status == "pending_delivery", failed_decision,
+        ).values(status="delivery_failed", execution_status="blocked", updated_at=now)
+          .execution_options(synchronize_session=False))
         undeliverable_page = select(NotificationOutbox.id).where(
             NotificationOutbox.project_id == ProjectHistoryRound.project_id,
             NotificationOutbox.intent_type == "report",
             NotificationOutbox.payload["subject_id"].as_string()
             == ProjectHistoryRound.native_turn_id,
             NotificationOutbox.payload["root_result_page"].as_integer() >= 1,
-            or_(
-                NotificationOutbox.status.in_(["terminal_failed", "cancelled"]),
-                and_(
-                    NotificationOutbox.status.in_(["pending", "failed"]),
-                    or_(
-                        NotificationOutbox.attempt_count >= max_attempts,
-                        NotificationOutbox.updated_at < oldest,
-                    ),
-                ),
-            ),
+            failed,
         ).exists()
         result = self.session.exec(
             update(ProjectHistoryRound)

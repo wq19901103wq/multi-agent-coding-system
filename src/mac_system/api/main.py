@@ -52,7 +52,9 @@ from mac_system.core.project_files import (
     resolve_project_file,
     verify_project_file_signature,
 )
-from mac_system.core.project_service import ProjectNotFoundError, ProjectService
+from mac_system.core.project_service import (
+    NOTIFICATION_RETRY_MAX_AGE_SECONDS, ProjectNotFoundError, ProjectService,
+)
 from mac_system.core.root_sessions import RootSessionStore
 from mac_system.database import init_db, session_scope
 from mac_system.utils.identifiers import generate_id
@@ -70,6 +72,7 @@ from mac_system.feishu.accounts import create_feishu_bridge, get_feishu_bot_acco
 from mac_system.models import (
     AgentWorkItem,
     FeishuEventLog,
+    NotificationOutbox,
     Project,
     ProjectCreate,
     ProjectOut,
@@ -370,6 +373,97 @@ async def _remind_stale_questions(bind: Any, settings: Any) -> None:
             logger.warning("Question reminder scan failed", exc_info=True)
 
 
+async def _deliver_account_outbox(account_id, bridge, reviews, bind, runtime, settings, ws_clients):
+    """One independent database session and ordered retry batch per account."""
+    with session_scope() as session:
+        service = ProjectService(session)
+        for notification in service.list_retryable_notifications(bot_account_id=account_id):
+            if notification.channel == "wechat":
+                try:
+                    await retry_wechat_reminder(service, notification)
+                except Exception:
+                    session.rollback()
+                    logger.warning("WeChat outbox retry failed id=%s", notification.id)
+                continue
+            if notification.channel != "feishu":
+                service.finish_notification(
+                    notification.id, error="Unsupported notification channel",
+                    retryable=False,
+                )
+                continue
+            if bridge is None:
+                service.finish_notification(
+                    notification.id,
+                    error=(
+                        "Feishu bot account is not configured: "
+                        f"{notification.bot_account_id}"
+                    ),
+                    retryable=False,
+                )
+                continue
+            try:
+                message_id = await retry_notification(service, bridge, notification)
+                if notification.payload.get("root_report") or not notification.payload.get("root_result_page"):
+                    reconcile_retried_root_report(
+                        service, notification, message_id=message_id,
+                    )
+            except Exception:
+                session.rollback()
+                logger.warning(
+                    "Notification retry failed id=%s",
+                    notification.id,
+                    exc_info=True,
+                )
+    for project_id, review_id in reviews:
+        try:
+            if settings.feishu_transport == "websocket":
+                await ws_clients[account_id].submit_owner_review(project_id, review_id)
+            else:
+                from mac_system.core.root_agent import schedule_project_owner_review
+                schedule_project_owner_review(bind, runtime, settings, review_id)
+        except Exception:
+            logger.warning("Owner dispatch failed, kept pending id=%s", review_id, exc_info=True)
+
+
+def _outbox_accounts(session):
+    """Reconcile durable receipts without waiting for a network operation."""
+    service = ProjectService(session)
+    service.recover_inflight_notifications(older_than_seconds=60)
+    for notice in pending_root_report_reconciliation(service):
+        try:
+            reconcile_retried_root_report(
+                service, notice, message_id=notice.provider_message_id,
+            )
+        except Exception:
+            session.rollback()
+            logger.warning("Root report reconciliation failed", exc_info=True)
+    service.settle_undeliverable_root_reports()
+    for notice in pending_maintenance_audits(service):
+        notice_id = notice.id
+        try:
+            reconcile_maintenance_audit(service, notice)
+        except Exception:
+            session.rollback()
+            logger.warning("Maintenance Owner audit failed id=%s", notice_id, exc_info=True)
+    pending = session.exec(
+        select(Project.bot_account_id, ProjectOwnerReview.project_id, ProjectOwnerReview.id)
+        .join(Project, Project.id == ProjectOwnerReview.project_id)
+        .where(ProjectOwnerReview.status == "pending")
+        .order_by(ProjectOwnerReview.created_at)
+    )
+    accounts = {key: [] for key in session.exec(
+        select(NotificationOutbox.bot_account_id).where(
+            NotificationOutbox.status.in_(("pending", "failed")),
+            NotificationOutbox.updated_at >= datetime.utcnow() - timedelta(seconds=NOTIFICATION_RETRY_MAX_AGE_SECONDS),
+        ).distinct()
+    )}
+    for account_id, project_id, review_id in pending:
+        accounts.setdefault(account_id, []).append((project_id, review_id))
+    for decision, review, notice in service.delivered_owner_turns():
+        accounts.setdefault(notice.bot_account_id, []).append((decision.project_id, review.id))
+    return accounts
+
+
 async def _drain_notification_outbox(
     bind: Any,
     runtime: Any,
@@ -381,106 +475,36 @@ async def _drain_notification_outbox(
         account_id: create_feishu_bridge(settings, account_id)
         for account_id in accounts
     }
+    running: dict[str, asyncio.Task] = {}
     try:
         while True:
             await asyncio.sleep(5)
             with session_scope() as session:
-                service = ProjectService(session)
-                recovered_claims = service.recover_inflight_notifications(
-                    older_than_seconds=60,
+                accounts = _outbox_accounts(session)
+            for account_id, reviews in accounts.items():
+                if account_id in running and not running[account_id].done():
+                    continue
+                running[account_id] = asyncio.create_task(
+                    _deliver_account_outbox(account_id, bridges.get(account_id), reviews,
+                                            bind, runtime, settings, ws_clients or {}),
+                    name=f"outbox-{account_id}",
                 )
-                if any(recovered_claims.values()):
-                    logger.warning(
-                        "Recovered expired notification claims: %s",
-                        recovered_claims,
-                    )
-                for notification in service.list_retryable_notifications():
-                    if notification.channel == "wechat":
-                        try:
-                            await retry_wechat_reminder(service, notification)
-                        except Exception:
-                            session.rollback()
-                            logger.warning("WeChat outbox retry failed id=%s", notification.id)
-                        continue
-                    if notification.channel != "feishu":
-                        service.finish_notification(
-                            notification.id, error="Unsupported notification channel",
-                            retryable=False,
-                        )
-                        continue
-                    bridge = bridges.get(notification.bot_account_id)
-                    if bridge is None:
-                        service.finish_notification(
-                            notification.id,
-                            error=(
-                                "Feishu bot account is not configured: "
-                                f"{notification.bot_account_id}"
-                            ),
-                            retryable=False,
-                        )
-                        continue
-                    try:
-                        message_id = await retry_notification(service, bridge, notification)
-                        if not notification.payload.get("root_result_page"):
-                            reconcile_retried_root_report(
-                                service, notification, message_id=message_id,
-                            )
-                    except Exception:
-                        session.rollback()
-                        logger.warning(
-                            "Notification retry failed id=%s",
-                            notification.id,
-                            exc_info=True,
-                        )
-                for notice in pending_root_report_reconciliation(service):
-                    try:
-                        reconcile_retried_root_report(
-                            service, notice, message_id=notice.provider_message_id,
-                        )
-                    except Exception:
-                        session.rollback()
-                        logger.warning("Root report reconciliation failed", exc_info=True)
-                service.settle_undeliverable_root_reports()
-                for notice in pending_maintenance_audits(service):
-                    notice_id = notice.id
-                    try:
-                        reconcile_maintenance_audit(service, notice)
-                    except Exception:
-                        session.rollback()
-                        logger.warning("Maintenance Owner audit failed id=%s", notice_id, exc_info=True)
-                # A sent report must never be resent to retry a failed Owner
-                # dispatch. Pending reviews are durable independent jobs;
-                # the account process deduplicates repeated acknowledgements.
-                pending_reviews = list(session.exec(
-                    select(ProjectOwnerReview)
-                    .where(ProjectOwnerReview.status == "pending")
-                    .order_by(ProjectOwnerReview.created_at)
-                    .limit(100)
-                ).all())
-                for review in pending_reviews:
-                    try:
-                        project = service.require_project(review.project_id)
-                        if settings.feishu_transport == "websocket":
-                            client = (ws_clients or {}).get(project.bot_account_id)
-                            if client is None:
-                                raise RuntimeError(
-                                    "Project account process is unavailable for Owner review"
-                                )
-                            await client.submit_owner_review(project.id, review.id)
-                        else:
-                            from mac_system.core.root_agent import schedule_project_owner_review
-
-                            schedule_project_owner_review(bind, runtime, settings, review.id)
-                    except Exception:
-                        logger.warning(
-                            "Owner review dispatch failed; kept pending id=%s",
-                            review.id,
-                            exc_info=True,
-                        )
+                running[account_id].add_done_callback(_log_outbox_failure)
+            if running:
+                # Give every account a turn without waiting for slow transports.
+                await asyncio.wait(running.values(), timeout=0)
     finally:
+        for task in running.values():
+            task.cancel()
+        await asyncio.gather(*running.values(), return_exceptions=True)
         for bridge in bridges.values():
             if bridge is not None:
                 await bridge.close()
+
+
+def _log_outbox_failure(task):
+    if not task.cancelled() and task.exception() is not None:
+        logger.error("Account outbox batch failed", exc_info=task.exception())
 
 
 async def _drain_auto_delegations() -> None:

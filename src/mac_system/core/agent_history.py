@@ -10,7 +10,7 @@ from math import isfinite
 from sqlalchemy import and_, case, func, literal, text, union_all
 from sqlmodel import Session, select
 
-from mac_system.agents.lead_adapters import worker_display
+from mac_system.agents.adapters import worker_display
 from mac_system.agents.root_runtime import AgentEvent, EventKind
 from mac_system.models import AgentSession, AgentTurnRecord, EventLog, ProjectHistoryRound
 from mac_system.utils.redaction import redact_text

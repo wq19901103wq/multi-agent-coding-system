@@ -12,7 +12,8 @@
 MCP 工具和授权检查，原生模式保留客户端自己的协作方式。
 
 跨助手的改进先放到公共接口和事件处理层。客户端构造、模型配置、原生协议及特有参数
-收在 `agents/`，由 `lead_adapters.build_lead_registry` 组合。工具定义是否随会话持久化、
+收在 `agents/`。每种助手在 [ADAPTERS](../src/mac_system/agents/adapters.py) 登记一次。
+MAC 据此生成会话入口、任务执行器和命令列表。工具定义是否随会话持久化、
 用量是否为累计值、是否有可记录的原生子任务事件由适配器声明。接入一个助手不会扩大
 原有的故障接管范围，也不会让它收到其他助手的卡片答复。详见[接入清单](coding-agent-integration.md)。
 
@@ -146,6 +147,8 @@ MAC 不重新实现以上控制语义。升级 Codex 版本时先更新源码映
 |---|---|---|
 | `api/main.py`、`feishu/handlers.py` | 应用组合、真人消息和显式命令入口 | 推测自然语言意图、替 Agent 规划任务 |
 | `core/root_agent.py` | 持久 thread 的宿主生命周期、原生交互和结果交付 | Provider 的模型 / 工具执行循环 |
+| [`core/delegation_tools.py`](../src/mac_system/core/delegation_tools.py) | 每个调用方独立的派工工具、权限核对、结果收取、补丁审阅与应用 | 重建原生会话或替用户改选助手 |
+| [`core/delegation.py`](../src/mac_system/core/delegation.py) | 批次计数、文件写入范围、任务记录、补丁回执、重启时的领取和结果还原 | 设置本地并发席位或自动重跑终态任务 |
 | `agents/root_runtime.py`、`agents/kimi_runtime.py` | 统一生命周期接口及各 Provider 原生协议适配 | 项目治理决策、飞书 UI 布局 |
 | `agents/runtime.py` | 显式调用的外部 CLI 桥接 | Project Lead 的执行调度和静默接管 |
 | `core/root_progress.py` | 进程内进度模型、用量摘要和卡片展示 | 数据库访问、发送卡片、调度或停止执行 |
@@ -158,7 +161,7 @@ MAC 不重新实现以上控制语义。升级 Codex 版本时先更新源码映
 | `core/demand_discovery.py`、`core/demand_mining.py`、`core/auto_delegation.py`（已停用） | 失败信号 / LLM 提炼 / 自动接续的提案与委派 | 执行循环、项目治理 |
 | `core/agent_work_items.py` | 提案台账（ledger）与结算 | 代替 Root 决策 |
 | `agents/proxy_recovery.py` | mihomo/clash 代理节点健康检查与切换 | 模型选择或执行调度 |
-| `core/provider_status.py` | 执行后端可用性注册表（TTL 30min） | 执行本身或项目状态 |
+| `core/provider_status.py` | 按助手、渠道和模型保存可用性，依据同实例成功或手动选择解除限制 | 执行本身或项目状态 |
 | `core/result_sanitize.py` | 结果卡投递前的 GateGuard 声明等过程噪音净化 | 修改 Agent 输出或重新决策 |
 | `core/lock_manager.py`、`core/workflow_links.py`、`core/project_workflow.py` | 项目级 asyncio 锁、协作链接与协作记录只读投影 | 另建工作流或替代 Root |
 
@@ -208,7 +211,8 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
 - `ProjectLeadRuntimeRegistry` 根据 `RootAgentSession.provider` 创建实现。新项目使用
   `PROJECT_LEAD_PROVIDER` 的默认值，当前为 `codex`；已有项目继续使用自己持久化的 provider，
   服务重启不能静默换后端或丢失 thread。
-- 接入新的 Project Lead 需要实现同一接口并在应用组合层注册；不能为它复制 Root 工作流、增加
+- 同一个助手通过 `session` 声明持久会话，通过 `task` 声明隔离执行。两项能力分别生效。
+  任务停用不影响项目会话。不能为它复制 Root 工作流、增加
   关键词路由或在 adapter 内静默 fallback。provider 的原生事件与审批必须由 adapter 映射到 MAC 的
   公共事件和交互边界。
 - 用户明确固定项目执行助手时，可在项目 context 设置 `execution_provider`。该项目的

@@ -111,7 +111,8 @@ async def test_vision_failure_auto_switches_to_codex_and_retries_turn(root_conte
 
 
 @pytest.mark.asyncio
-async def test_vision_failure_without_codex_keeps_project_unchanged(root_context):
+@pytest.mark.parametrize("block", ["missing", "model", "during_close", "after_tool"])
+async def test_vision_failure_without_codex_keeps_project_unchanged(root_context, block):
     """No codex provider registered -> report failure, do not touch the project."""
     session, engine = root_context
     engine.settings = settings()
@@ -119,14 +120,32 @@ async def test_vision_failure_without_codex_keeps_project_unchanged(root_context
     project.feishu_chat_id = None
     engine.store.ensure("proj-root", provider="claude_code")
     engine.store.set_native_thread("proj-root", "keep-ds-thread")
+    project.context = {**project.context, "lead_model": "gpt-6-luna"}
+    session.commit()
     claude_runtime = AsyncMock(thread_id="keep-ds-thread")
     claude_runtime.run_turn = AsyncMock(return_value=_vision_turn_result("keep-ds-thread"))
     engine.lead_runtime_registry = ProjectLeadRuntimeRegistry()
     engine.lead_runtime_registry.register("claude_code", lambda context: claude_runtime)
+    target = AsyncMock()
+    if block != "missing":
+        engine.lead_runtime_registry.register("codex", lambda context: target)
+    model = root.lead_backend_model(engine.settings, "codex", project.context)
+    assert model == "gpt-6-luna"
+    if block == "model":
+        root.record_backend_status(session, "codex", None, "quota_exhausted", model=model)
+    if block == "during_close":
+        original = engine._release_root
+        async def close(*args):
+            await original(*args)
+            root.record_backend_status(session, "codex", None, "quota_exhausted", model=model)
+        engine._release_root = close
     engine._turn_timings["proj-root"] = root._TurnTiming(scheduled=0.0, run_started=0.0)
+    if block == "after_tool":
+        engine._turn_timings["proj-root"].first_tool = 1.0
     _, result = await engine._run_with_failover(project, "看一下这张图表", _progress_state(project))
     assert result.status == "failed"
     assert engine.store.ensure("proj-root").provider == "claude_code"
+    target.run_turn.assert_not_awaited()
     assert engine.store.ensure("proj-root").native_thread_id == "keep-ds-thread"
     assert (session.get(root.Project, "proj-root").context or {}).get("execution_provider") is None
 

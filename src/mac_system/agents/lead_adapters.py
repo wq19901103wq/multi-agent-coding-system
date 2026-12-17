@@ -1,22 +1,17 @@
-"""Register built-in coding agents and map project settings to their native clients."""
+"""Project model choices and explicit handoff policies."""
 from __future__ import annotations
 
 from mac_system.agents import openrouter
-from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
-from mac_system.agents.codex_adapter import build_codex, codex_models, handoff_error
+from mac_system.agents.claude_runtime import ClaudeCodeThread
+from mac_system.agents.codex_adapter import codex_models, handoff_error
 from mac_system.agents.ds_models import (
     DS_PROVIDERS, alternate_channel, compose_ds_choice, ds_model_catalog, ds_model_name, ds_model_runtime,
-    effective_channel, model_context_key, model_default,
+    ds_worker_models, effective_channel, model_context_key, model_default,
     parse_ds_choice, read_ds_selection, selection_to_choice, write_ds_selection,
 )
 from mac_system.agents.dsh_runtime import DshACPThread
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.codex_runtime import CodexAppServerThread
-from mac_system.agents.root_runtime import (
-    LeadCapabilities,
-    ProjectLeadRuntimeRegistry,
-    _DELEGATION_GUIDANCE,
-)
 
 
 # Existing explicit policies. Registering an adapter never opts it into a
@@ -35,73 +30,6 @@ def classify_handoff(provider, result):
 
 def native_error_info(error):
     return error.get("codexErrorInfo") if isinstance(error, dict) else None
-
-
-def build_kimi(settings, context):
-    return KimiWireThread(
-        kimi_bin=settings.kimi_bin, cwd=context.cwd, tools=list(context.tools),
-        tool_timeout_seconds=settings.agent_timeout_seconds,
-        event_handler=context.event_handler, server_request_handler=context.server_request_handler,
-        silence_timeout_seconds=settings.project_lead_silence_timeout_seconds,
-    )
-
-
-def build_dsh(settings, context):
-    env = {}
-    for field, key in (("deepseek_api_key", "DEEPSEEK_API_KEY"),
-                       ("deepseek_base_url", "DEEPSEEK_BASE_URL")):
-        value = getattr(settings, field)
-        if value:
-            env[key] = value
-    model = None
-    if context.lead_model:
-        model, env = ds_model_runtime(settings, "dsh", context.lead_model)
-    return DshACPThread(
-        dsh_bin=settings.dsh_bin, dsh_home=settings.dsh_home,
-        cwd=context.cwd, tools=list(context.tools), env=env, model=model,
-        event_handler=context.event_handler, server_request_handler=context.server_request_handler,
-        silence_timeout_seconds=settings.project_lead_silence_timeout_seconds,
-    )
-
-
-def build_claude(settings, context):
-    model = settings.claude_model or None
-    env = claude_runtime_env(settings)
-    if context.lead_model:
-        model, overrides = ds_model_runtime(settings, "claude_code", context.lead_model)
-        env.update(overrides)
-    return ClaudeCodeThread(
-        claude_bin=settings.claude_bin, cwd=context.cwd, tools=list(context.tools),
-        event_handler=context.event_handler, server_request_handler=context.server_request_handler,
-        model=model, env=env,
-        setting_sources=[] if env.get("ANTHROPIC_BASE_URL") == openrouter.BASE else None,
-        append_system_prompt=(
-            _DELEGATION_GUIDANCE if context.multi_agent_mode == "proactive" else None
-        ),
-        silence_timeout_seconds=settings.project_lead_silence_timeout_seconds,
-    )
-
-
-def build_lead_registry(get_settings, get_agent_config) -> ProjectLeadRuntimeRegistry:
-    """Read the current configuration when constructing a transport, including on rebind."""
-    registry = ProjectLeadRuntimeRegistry()
-    registry.register(
-        CodexAppServerThread.provider_id,
-        lambda context: build_codex(get_settings(), get_agent_config(), context),
-        display_name=CodexAppServerThread.display_name,
-        capabilities=LeadCapabilities(persistent_tools=True, cumulative_usage=True,
-                                      native_children=True),
-    )
-    for adapter, builder in (
-        (ClaudeCodeThread, build_claude),
-        (DshACPThread, build_dsh),
-        (KimiWireThread, build_kimi),
-    ):
-        registry.register(
-            adapter.provider_id, lambda context, build=builder: build(get_settings(), context),
-            display_name=adapter.display_name,
-        )
-    return registry
 
 
 def selected_model(provider, context):
@@ -151,17 +79,28 @@ def changed_model_context(settings, provider, context, choice):
     return old, updated
 
 
-_WORKER_NAMES = {
-    CodexAppServerThread.provider_id: CodexAppServerThread.display_name,
-    ClaudeCodeThread.provider_id: ClaudeCodeThread.display_name,
-    DshACPThread.provider_id: DshACPThread.display_name,
-    KimiWireThread.provider_id: "Kimi Code",
-    "pi": "Pi",
-}
-
-
-def worker_display(provider):
-    return _WORKER_NAMES.get(provider, provider)
+def worker_profile(settings, provider, worker, config, agent_config):
+    """Expose only public fields and models available on this route."""
+    profile = {k: config[k] for k in ("description", "mode", "provider") if config.get(k) is not None}
+    if getattr(worker, "model", None):
+        worker.model, alternate = ds_worker_models(
+            settings, provider, worker.model, agent_config.get("worker_models_by_endpoint", {})
+        )
+        alternatives = config.get("alternate_models", [config.get("alternate_model") or alternate])
+        if not isinstance(alternatives, list):
+            raise ValueError(f"Expected alternate_models to be a list for {provider}")
+        models = [worker.model]
+        for choice in alternatives:
+            if isinstance(choice, str) and choice.strip() and choice.strip() not in models:
+                models.append(choice.strip())
+        profile.update(model=worker.model, models=models)
+    if (provider == ClaudeCodeThread.provider_id and config.get("prefer_openrouter_free")
+            and worker.openrouter_key_file):
+        free = list(openrouter.MODELS.values()) if openrouter.read_key(worker) else []
+        # A configured but unreadable free key must not make paid execution implicit.
+        profile.update(model=openrouter.MODELS["glm-5.3"] if free else None,
+                       models=free + [m for m in profile.get("models", []) if m not in free])
+    return profile
 
 
 def worker_model(provider, profile, settings):

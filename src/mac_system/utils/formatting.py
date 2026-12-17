@@ -220,3 +220,12 @@ def format_tool_preview(name: str, tool_input: dict[str, Any] | None) -> str:
     if name in {"Grep", "grep"}:
         return "搜索项目内容"
     return "执行内部工具"
+
+
+def compact_text(value: Any, *, limit: int = 4_000) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if len(value) <= limit:
+        return value
+    half = (limit - 40) // 2
+    return f"{value[:half]}\n... [output compacted] ...\n{value[-half:]}"

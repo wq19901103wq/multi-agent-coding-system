@@ -12,6 +12,7 @@ import httpx
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
+import mac_system.core.delegation as delegation
 import mac_system.core.root_agent as root_agent_module
 from mac_system.agents.approval_adapter import UserInputRequest
 from mac_system.agents.codex_approvals import (
@@ -434,9 +435,12 @@ def test_adapter_identity_for_progress_and_approval(root_context, provider, name
     assert engine._approval_provider("proj-root") == name
 
 
-def test_continuation_settings_apply_only_to_codex_lead(root_context):
+@pytest.mark.parametrize("fallback,expected", [("", 2), ("kimi_code", 1)])
+def test_continuation_settings_apply_only_to_codex_lead(root_context, fallback, expected):
     _session, engine = root_context
     engine.settings = Settings(
+        _env_file=None,
+        PROJECT_LEAD_FAILOVER_PROVIDER=fallback,
         CODEX_CONTINUATION_MAX_ATTEMPTS=2,
         CODEX_CONTINUATION_WAIT_BUDGET_SECONDS=90,
         CODEX_CONTINUATION_JITTER_RATIO=0.25,
@@ -449,7 +453,7 @@ def test_continuation_settings_apply_only_to_codex_lead(root_context):
     codex = engine.lead_runtime_registry.create("codex", context)
     kimi = engine.lead_runtime_registry.create("kimi_code", context)
 
-    assert codex.continuation_max_attempts == 2
+    assert codex.continuation_max_attempts == expected
     assert codex.continuation_wait_budget_seconds == 90
     assert codex.continuation_jitter_ratio == 0.25
     assert not hasattr(kimi, "continuation_max_attempts")
@@ -5329,7 +5333,9 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
     assert scheduled[0][1]["visible_request"] == f"Owner 决定：{decision}"
     assert scheduled[0][1]["request_origin"] == "project_owner"
     assert scheduled[0][1]["parent_decision_id"] == parent.id
-    assert engine.feishu_bridge.cards == []
+    # No source projection, so publish the new outcome without editing an old card.
+    assert len(engine.feishu_bridge.cards) == 1
+    assert decision in str(engine.feishu_bridge.cards[0])
     assert engine.feishu_bridge.updates == []
     assert updated.card_message_id == "om-owner"
 
@@ -6470,6 +6476,8 @@ async def test_native_approval_resumes_after_outbox_sends_initially_failed_card(
         select(NotificationOutbox).where(NotificationOutbox.intent_type == "question")
     ).one()
     assert notification.status == "failed"
+    await asyncio.sleep(0.04)
+    assert notification.attempt_count == 1 and not request_task.done()
     engine.service.finish_notification(
         notification.id, provider_message_id="om-outbox-retry"
     )
@@ -8066,7 +8074,7 @@ def _guard_fixture(root_context, *, provider="codex"):
     project.context = {**(project.context or {}), "codex_multi_agent_mode": "proactive"}
     session.commit()
     engine.store.ensure(project.id, provider=provider)
-    scope = root_agent_module._DispatchScope(root_agent_module._DispatchBudget())
+    scope = delegation.DispatchScope(delegation.DispatchBudget())
     return session, engine, project, scope
 
 
@@ -8378,7 +8386,7 @@ async def test_mcp_retry_inherits_required_tools_before_reservation(root_context
     await send("start", {**_job("audit", "codex"), "requires": ["shell"]}, action="start")
     assert (await send("get", action="result", task_name="audit", wait_seconds=5))["status"] == "failed"
 
-    recovery = root_agent_module._DispatchRecovery("thread", history)
+    recovery = delegation.DispatchRecovery("thread", history)
     if restored:
         engine.store.set_turn(project.id, turn_id="turn2", status="running")
         _, dispatch = engine._delegation_tools(project, recovery=recovery)
@@ -8948,10 +8956,25 @@ async def test_mcp_explicit_access_and_scoped_file_edit(root_context):
     assert calls == [("claude_code", "Perform read"), ("claude_code", "Perform edit")]
 
 
+def test_mcp_restart_requires_unfinished_first_attempt():
+    row = AgentSession(status="failed", result={"interrupted": True, "resume": {"attempt": 0, "expires": 1200}})
+    original = row.result
+    assert delegation.restartable(row)
+    for changes in (
+        {"cancelled": True}, {"success": False}, {"success": True}, {"execution_success": True},
+        {"timeout_limit_seconds": 10}, {"interrupted": False}, {"resume": None},
+        {"resume": {"attempt": 0}}, {"resume": {"expires": 1200}}, {"resume": {"attempt": 1, "expires": 1200}},
+    ):
+        row.result = {**original, **changes}
+        assert not delegation.restartable(row), changes
+    row.status, row.result = "completed", original
+    assert not delegation.restartable(row)
+
+
 def test_mcp_restart_dispatch_budget(monkeypatch):
-    monkeypatch.setattr(root_agent_module, "time", lambda: 1100)
-    monkeypatch.setattr(root_agent_module, "monotonic", lambda: 100)
-    budget = root_agent_module._restart_dispatch_budget
+    monkeypatch.setattr(delegation, "time", lambda: 1100)
+    monkeypatch.setattr(delegation, "monotonic", lambda: 100)
+    budget = delegation.restart_dispatch_budget
     prior = {"attempt": 0, "started": 200, "interrupted_at": 1000, "expires": 1200}
     # The service cap charges 800s of work, excluding 100s of known downtime.
     assert budget(prior, 1000, 1200, None)["expires"] == 1500
@@ -9022,6 +9045,7 @@ async def test_mcp_resume_bound_jobs(root_context, graceful, times_out, monkeypa
     running, task_id = job.result, job.id
     assert job.status == "running" and running["resume"]["round"] == old
     monkeypatch.setattr(root_agent_module, "time", lambda: running["resume"]["expires"] - 62)
+    monkeypatch.setattr(delegation, "time", root_agent_module.time)
     handle = root_agent_module._RootHandle(None, asyncio.get_running_loop(), "codex", shutdown_round_id=old)
     monkeypatch.setitem(root_agent_module._ROOT_THREADS, project.id, handle)
     for task in owned:
@@ -9044,12 +9068,12 @@ async def test_mcp_resume_bound_jobs(root_context, graceful, times_out, monkeypa
     new = engine.store.begin_turn(project.id, user_request="do work", request_origin="system_recovery").active_history_round_id
     assert (old != new) == graceful
     for thread, history in (("other", new), ("thread", "other")):
-        unrelated = root_agent_module._DispatchRecovery(thread, history)
+        unrelated = delegation.DispatchRecovery(thread, history)
         engine._delegation_tools(project, recovery=unrelated)
         assert "all unfinished deliverables within your assignment" in unrelated.prompt
         assert "action=result" not in unrelated.prompt and "claude_code" not in unrelated.prompt
         assert unrelated.restore is None
-    recovery = root_agent_module._DispatchRecovery("thread", new)
+    recovery = delegation.DispatchRecovery("thread", new)
     _, restored = engine._delegation_tools(project, recovery=recovery)
     assert "work" in recovery.prompt and "claude_code" in recovery.prompt
     assert "Do not start duplicates" in recovery.prompt
@@ -9090,7 +9114,7 @@ async def test_mcp_resume_bound_jobs(root_context, graceful, times_out, monkeypa
 
 
 def test_mcp_read_only_recovery_reuses_only_available_results():
-    prompt = root_agent_module._recovery_job_prompt
+    prompt = delegation.recovery_job_prompt
     review = AgentSession(task_name="audit", provider="codex", access="read_only", status="completed",
                           result={"success": True, "message": "review rejected PRIVATE_DETAIL"})
     text = prompt([review], fresh_copy=False)
@@ -9140,7 +9164,7 @@ async def test_mcp_patch_receipts_survive_restart(root_context):
     engine.store.set_turn(project.id, turn_id="turn2", status="running")
 
     async def restored_result(task_name, previous=None):
-        recovery = root_agent_module._DispatchRecovery("thread", history)
+        recovery = delegation.DispatchRecovery("thread", history)
         _, tool = engine._delegation_tools(project, recovery=recovery)
         assert '["blocked", "claude_code"]' in recovery.prompt
         assert ('["edit", "codex"]' in recovery.prompt) == (previous is None)
@@ -9160,7 +9184,7 @@ async def test_mcp_patch_receipts_survive_restart(root_context):
     assert applied["results"][0]["application"] == "applied"
     assert "已确认应用" in render_agent_history(session, project.id)
     session.refresh(row)
-    prompt = root_agent_module._recovery_job_prompt
+    prompt = delegation.recovery_job_prompt
     assert "action=result" not in prompt([row], fresh_copy=False)
     assert '["edit", "codex"]' in prompt([row], fresh_copy=True)
     legacy = row.model_copy(update={"result": {**row.result, "patch_target": None}})
@@ -9211,7 +9235,7 @@ async def test_mcp_whole_outcomes_overlap_local_work(root_context, resumed):
         await send("web", _job("web", "codex"), action="start")
         assert (await send("done", action="result", task_name="web", wait_seconds=5))["success"]
         engine.store.set_turn(project.id, turn_id="turn2", status="running")
-        recovery = root_agent_module._DispatchRecovery("thread", history)
+        recovery = delegation.DispatchRecovery("thread", history)
         _, dispatch = engine._delegation_tools(project, recovery=recovery)
         assert "all unfinished deliverables within your assignment" in recovery.prompt
         assert "before splitting one" in recovery.prompt and '["web", "codex"]' in recovery.prompt
@@ -9299,8 +9323,8 @@ async def test_mcp_batch_results_and_applied_receipts(root_context):
     full = sum(len(json.dumps(item)) for item in details)
     print(f"Applied receipts, JSON characters: two single results {full}, grouped {short}")
     assert short < full
-    with root_agent_module._claim_writes(workspace, [{"claim_id": "other", "write_paths": ["b"]}],
-                                        root_agent_module._DispatchScope(root_agent_module._DispatchBudget())):
+    with delegation.claim_writes(workspace, [{"claim_id": "other", "write_paths": ["b"]}],
+                                        delegation.DispatchScope(delegation.DispatchBudget())):
         busy, ok = (await collect(task_names=["b", "a"]))["tasks"]
         assert busy["status"] == "collection_error" and "conflict" in busy["error"]
         assert ok == confirmed["tasks"][0]
@@ -9762,7 +9786,7 @@ async def test_mcp_delivery_evidence_survives_restart(root_context, reason, labe
     assert all(secret not in str(row.result) for secret in ("private data", "private error"))
     assert reply["results"][0]["empty_files"] == (["draft"] if reason == "empty_only" else [])
     engine.store.set_turn(project.id, turn_id="turn2", status="running")
-    recovery = root_agent_module._DispatchRecovery("thread", history)
+    recovery = delegation.DispatchRecovery("thread", history)
     _, tool = engine._delegation_tools(project, recovery=recovery)
     recovery.start("thread", "turn2")
     try:
@@ -9805,7 +9829,7 @@ async def test_mcp_apply_reviewed_patch_by_id(root_context, resumed):
     b = await send("other", action="result", task_name="b", wait_seconds=5)
     with pytest.raises(ValueError, match="review"):
         await send("substitute", **{**params, "task_name": "b"})
-    recovery = root_agent_module._DispatchRecovery("thread", history)
+    recovery = delegation.DispatchRecovery("thread", history)
     if resumed:
         engine.store.set_turn(project.id, turn_id="new", status="running")
         _, tool = engine._delegation_tools(project, recovery=recovery)
@@ -9825,8 +9849,8 @@ async def test_mcp_apply_reviewed_patch_by_id(root_context, resumed):
         with pytest.raises(ValueError, match="only"):
             await send("extra", **params, wait_seconds=0)
         assert (workspace / "a").read_text() == "dirty\n"
-        with root_agent_module._claim_writes(workspace, [{"claim_id": "parallel", "write_paths": ["a"]}],
-                                            root_agent_module._DispatchScope(root_agent_module._DispatchBudget())):
+        with delegation.claim_writes(workspace, [{"claim_id": "parallel", "write_paths": ["a"]}],
+                                            delegation.DispatchScope(delegation.DispatchBudget())):
             with pytest.raises(ValueError, match="conflict"):
                 await send("busy", **params)
         receipt = await send("accept", **params)
@@ -9893,7 +9917,7 @@ async def test_mcp_large_patch_review_and_apply(root_context, background, resume
     with pytest.raises(ValueError, match="only"):
         await send("group-page", action="result", task_names=["large"], patch_offset=1)
 
-    recovery = root_agent_module._DispatchRecovery("thread", history)
+    recovery = delegation.DispatchRecovery("thread", history)
     if resume:
         engine.store.set_turn(project.id, turn_id="new", status="running")
         _, tool = engine._delegation_tools(project, recovery=recovery)

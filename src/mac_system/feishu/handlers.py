@@ -31,16 +31,15 @@ from mac_system.core.agent_work_items import (
 from mac_system.core.provider_status import status_lines
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
+from mac_system.core.delegation import BATCH_LIMIT_KEY, DEFAULT_BATCH_LIMIT, delegation_batch_limit
 from mac_system.core.root_agent import (
     BackgroundTerminalCleanupError,
-    BATCH_LIMIT_KEY,
-    DEFAULT_BATCH_LIMIT,
     ProjectResetError,
     ProjectThreadChangedError,
-    delegation_batch_limit,
 )
 from mac_system.agents.ds_models import model_default
-from mac_system.agents.lead_adapters import lead_backend_model, selected_model, worker_display
+from mac_system.agents.adapters import session_commands, short_display, worker_display
+from mac_system.agents.lead_adapters import lead_backend_model, selected_model
 from mac_system.core.workflow_links import build_mobile_workflow_url
 from mac_system.feishu.bridge import FeishuBridge, FeishuBridgeError
 from mac_system.feishu.callback_inbox import (
@@ -327,7 +326,7 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
         await _send_card(ctx, open_id, "模型选项已失效", "执行助手已变化，请重新发送 `/model`。", color="orange")
         return
     is_codex = provider == "codex"
-    assistant = {"codex": "Codex", "claude_code": "Claude Code", "dsh": "DSH"}.get(provider, provider)
+    assistant = short_display(provider)
     default_model = model_default(provider)
     # model_default() is None for Claude/DSH: "no explicit choice" means the
     # assistant's own interface default (.env), not a model named "default".
@@ -1433,6 +1432,8 @@ async def _handle_command(
             return
         settings = ctx.service.settings
         requested = argument.casefold()
+        commands = session_commands()
+        choices = "、".join(f"`/agent {key}`" for key in commands)
         if not requested or requested in {"status", "list"}:
             row = _project_session(ctx, project)
             current = row.provider
@@ -1445,17 +1446,15 @@ async def _handle_command(
                 f"**当前**：{_lead_label(settings, current, project.context)}\n\n{saved}"
                 "**后端状态**（额度/限流自动记录，成功运行或手动切换后解除）：\n"
                 + "\n".join(backend_lines)
-                + "\n\n发送 `/agent codex`、`/agent kimi` 、`/agent claude` 或 `/agent dsh` 切换后续消息。"
+                + f"\n\n发送 {choices} 切换后续消息。"
                 "`/agents` 查看外部 Coding-Agent。",
             )
             return
-        provider = {"codex": "codex", "kimi": "kimi_code",
-                    "kimi_code": "kimi_code", "claude": "claude_code",
-                    "claude_code": "claude_code", "dsh": "dsh"}.get(requested)
+        provider = requested if requested in commands.values() else commands.get(requested)
         if provider is None:
             await _send_card(
                 ctx, open_id, "助手名称不支持",
-                "可用命令：`/agent codex`、`/agent kimi`、`/agent claude`、`/agent dsh`。", color="orange",
+                f"可用命令：{choices}。", color="orange",
             )
             return
         try:
@@ -1823,7 +1822,7 @@ async def _handle_command(
             await _send_card(ctx, open_id, "模型选项已失效", "执行助手已变化，请重新发送 `/model`。", color="orange")
             return
         default_model = model_default(provider)
-        assistant = {"codex": "Codex", "claude_code": "Claude Code", "dsh": "DSH"}.get(provider, provider)
+        assistant = short_display(provider)
         if not argument:
             await _show_model_picker(ctx, open_id, project)
             return
@@ -2214,13 +2213,7 @@ async def _show_agent_history(ctx: FeishuHandlerContext, open_id: str, argument:
 
 
 async def _show_agents(ctx: FeishuHandlerContext, open_id: str) -> None:
-    display_names = {
-        "claude_code": "Claude Code", "dsh": "DeepSeek Harness",
-        "kimi_code": "Kimi Code",
-        "codex": "Codex CLI",
-        "pi": "Pi",
-        "zcode": "Zcode",
-    }
+    display_names = {"codex": "Codex CLI", "zcode": "Zcode"}
     status_names = {
         "available": "🟢 可用",
         "disabled": "⚪ 未启用",
@@ -2244,12 +2237,12 @@ async def _show_agents(ctx: FeishuHandlerContext, open_id: str) -> None:
         else:
             detail.append("暂无真实运行样本")
         rows.append(
-            f"**{display_names.get(name, name)}**{f' · {model}' if model else ''} · {status_names.get(status, status)}\n"
+            f"**{display_names.get(name, worker_display(name))}**{f' · {model}' if model else ''} · {status_names.get(status, status)}\n"
             f"{' · '.join(detail)}"
         )
     body = (
         "\n\n".join(rows)
-        + "\n\nRoot 会根据任务和近期真实结果决定是否调用；你也可以直接说“这次用 Kimi Code 检查”。"
+        + "\n\n这里显示外部运行时及默认模型状态。实际可派工的助手以本轮 `list_agents` 返回的名单为准。"
     )
     await _send_card(ctx, open_id, "Coding-Agent", body)
 
