@@ -39,6 +39,18 @@ SHUTDOWN_INTERRUPTED_ERROR = (
 )
 
 
+def _restart_target(row: RootAgentSession) -> str | None:
+    """An unbound takeover has a MAC identity until thread/start returns."""
+    if row.native_thread_id:
+        return row.native_thread_id
+    handoff = row.provider_handoff or {}
+    if (row.active_history_round_id and handoff.get("round_id") == row.active_history_round_id
+            and handoff.get("status") == "pending" and handoff.get("to_provider") == row.provider
+            and not handoff.get("to_thread_id")):
+        return handoff["id"]
+    return None
+
+
 class RootSessionStore:
     """Small transactional API; it does not decide project workflow."""
 
@@ -88,6 +100,9 @@ class RootSessionStore:
 
     def set_native_thread(self, project_id: str, native_thread_id: str) -> RootAgentSession:
         row = self.ensure(project_id)
+        pending = row.provider_handoff or {}
+        if not row.native_thread_id and pending and _restart_target(row):
+            row.provider_handoff = {**pending, "to_thread_id": native_thread_id}
         row.native_thread_id = native_thread_id
         if row.active_history_round_id:
             history = self.session.get(
@@ -98,7 +113,7 @@ class RootSessionStore:
                 history.updated_at = _now()
                 self.session.add(history)
         self.session.add(row)
-        return self.set_turn(project_id, turn_id=None, status="idle")
+        return self.set_turn(project_id, turn_id=None, status="running" if row.active_history_round_id else "idle")
 
     def clear_native_thread(self, project_id: str) -> RootAgentSession:
         """Detach the project from its current native thread.
@@ -252,6 +267,8 @@ class RootSessionStore:
                     )
                     .values(status="cancelled", updated_at=_now())
                 )
+            if row.provider_handoff.get("restore"):
+                row.provider_handoff = None
             if commit:
                 self.session.commit()
 
@@ -448,10 +465,11 @@ class RootSessionStore:
         row = self.ensure(project_id)
         project = self.session.get(Project, project_id)
         request = str(row.last_user_request or "").strip()
+        target = _restart_target(row)
         if (
             not row.restart_recovery_pending
             or not request
-            or not row.native_thread_id
+            or not target
             or project is None
             or project.status != "active"
             or (project.context or {}).get("runtime_reset_required")
@@ -459,7 +477,7 @@ class RootSessionStore:
         ):
             return None
         return (
-            row.native_thread_id,
+            target,
             request,
             row.last_request_origin or "human",
             row.last_parent_decision_id,
@@ -553,7 +571,7 @@ class RootSessionStore:
             or history.project_id != project_id
             or latest_history is None
             or latest_history.id != history_round_id
-            or not row.native_thread_id
+            or not _restart_target(row)
             or not str(row.last_user_request or "").strip()
         ):
             return False
@@ -832,7 +850,7 @@ def recover_interrupted_native_turns(session: Session) -> list[str]:
         )
         if was_interrupted:
             if (
-                row.native_thread_id
+                _restart_target(row)
                 and str(row.last_user_request or "").strip()
                 and (has_pending_history or row.restart_recovery_pending)
                 and (project is None or project.status == "active")

@@ -1852,6 +1852,10 @@ class RootAgentEngine:
                             reply_context=reply_context,
                         )
                     break
+            # The startup job was claimed by its durable handoff id. Only a
+            # real native id may enter thread/resume or dispatch recovery.
+            if recovery_thread_id and not begun.native_thread_id:
+                recovery_thread_id = None
             run_started = monotonic()
             request_scheduled_at = scheduled_monotonic or run_started
             self._turn_timings[project_id] = _TurnTiming(
@@ -2246,7 +2250,7 @@ class RootAgentEngine:
                 handoff_start = (
                     round_id is not None
                     and _ROOT_HANDOFF_STARTS.get(project_id) == round_id
-                    and (handle is None or handle.provider == "kimi_code")
+                    and (handle is None or handle.provider == (row.provider_handoff or {}).get("to_provider"))
                 )
                 if handoff_start or handle is None or not (
                     round_id or turn_id or shutdown_round_id or handle.runtime.active_turn_id
@@ -2649,7 +2653,7 @@ class RootAgentEngine:
         after a successful turn can never cause a second execution.
         """
         pinned_thread_id = recovery_thread_id or expected_thread_id
-        if not pinned_thread_id:
+        if not pinned_thread_id and (self.store.ensure(project.id).provider_handoff or {}).get("status") != "pending":
             await self._maybe_restore_quota_failover(project)
         durable = self.store.ensure(project.id)
         round_id = durable.active_history_round_id
@@ -2727,11 +2731,10 @@ class RootAgentEngine:
                             self._handoff_public_context(project, text),
                             reason=stale.detail, quota_override=True, original_model=observed[2],
                         )
-                    if await self._auto_switch_quota(project, stale.detail or "额度或并发受限", observed):
+                    if await self._auto_switch_quota(project, stale.detail or "额度或并发受限", observed, text):
                         channel_retried = True
-                        if not handoff_round_is_active():
-                            return interrupted_handoff()
-                        return await execute(self._handoff_public_context(project, text, provider_now))
+                        pending = self.store.ensure(project.id).provider_handoff
+                        return await run_handoff(pending["public_context"], pending=pending)
                     raise ProjectLeadRuntimeError(f"{provider_now} 已标记额度受限，当前无可用接管目标。")
             if starting_handoff:
                 with _ROOT_THREADS_GUARD:
@@ -2767,12 +2770,11 @@ class RootAgentEngine:
                                    } for e in result.events)
                 )
                 if can_retry and timing.first_tool is None:
-                    quota_switch = await self._auto_switch_quota(project, quota_detail, obs)
+                    quota_switch = await self._auto_switch_quota(project, quota_detail, obs, text)
             if quota_switch:
                 channel_retried = True
-                if not handoff_round_is_active():
-                    return interrupted_handoff()
-                return await execute(self._handoff_public_context(project, text, provider_now))
+                pending = self.store.ensure(project.id).provider_handoff
+                return await run_handoff(pending["public_context"], pending=pending)
             if (not pinned_thread_id and not starting_handoff and not channel_retried
                     and is_vision_failure(quota_detail)
                     and backend_channel(self.settings, provider, project.context) != "openrouter"):
@@ -2842,7 +2844,11 @@ class RootAgentEngine:
                 with _ROOT_THREADS_GUARD:
                     if not handoff_round_is_active():
                         return interrupted_handoff()
-                    notice = self._stage_handoff_notice(project, pending)
+                    if "notice_id" in pending:
+                        notice = (self.session.get(NotificationOutbox, pending["notice_id"])
+                                  if pending["notice_id"] else None)
+                    else:
+                        notice = self._stage_handoff_notice(project, pending)
                 await self._send_switch_notice(notice)
                 root, result = await execute(text, starting_handoff=True)
                 with _ROOT_THREADS_GUARD:
@@ -2947,12 +2953,6 @@ class RootAgentEngine:
                     or project.id in _ROOT_STOPS or project.id in _PROJECT_RESETTING):
                 raise ProjectThreadChangedError("项目执行已变化，取消本次回切。")
         previous = durable.provider
-        durable.provider = original
-        durable.native_thread_id = None
-        durable.provider_handoff = None
-        durable.restart_recovery_pending = False
-        durable.last_error = None
-        durable.updated_at = _now()
         context = {**(project.context or {})}
         context.pop("quota_failover", None)
         if original in DS_PROVIDERS and "original_choice" in marker:
@@ -2962,9 +2962,6 @@ class RootAgentEngine:
         context["execution_provider"] = original
         context["project_lead_provider"] = original
         project.context = context
-        project.updated_at = _now()
-        self.session.add(durable)
-        self.session.add(project)
         await self.service.log_event(
             project.id,
             "INFO",
@@ -2973,14 +2970,17 @@ class RootAgentEngine:
         )
         label = self.lead_runtime_registry.display_name(original)
         substitute = self.lead_runtime_registry.display_name(previous)
-        notice = self._stage_switch_notice(
-            project, f"quota-restore:{original}",
+        notice = self._prepare_quota_handoff(
+            project, durable, original, "",
             f"[{self._project_display_name(project)}] 已自动切回 {label}",
             f"{label} 已恢复可用。临时接管期间由 {substitute} 完成的工作与记录均已保留。",
-            color="green",
+            restore=True,
         )
+        if not round_id:
+            durable.provider_handoff = None
         self.session.commit()
-        await self._send_switch_notice(notice)
+        if not round_id:
+            await self._send_switch_notice(notice)
 
     def _handoff_public_context(self, project, trigger, previous=None):
         # Only the current project's public management history, never native
@@ -3037,7 +3037,7 @@ class RootAgentEngine:
         from mac_system.agents.ds_models import ds_model_name
         return unusable_backend(self.session, provider, channel, ds_model_name("flash")) is not None
 
-    async def _auto_switch_quota(self, project, detail, observed):
+    async def _auto_switch_quota(self, project, detail, observed, trigger=""):
         """Choose one eligible replacement. Codex-origin handoffs use run_handoff."""
         provider, channel, model = observed
         if channel == "openrouter":
@@ -3100,30 +3100,47 @@ class RootAgentEngine:
             "original_choice": selected_model(provider, project.context),
         })
         marker.update(temporary_provider=target, switched_at=now.isoformat())
-        row.provider, row.native_thread_id, row.provider_handoff = target, None, None
-        row.active_turn_id = None
-        row.last_error = None
-        row.updated_at = project.updated_at = now
         project.context = {
             **context, "execution_provider": target, "project_lead_provider": target,
             "quota_failover": marker,
         }
-        self.session.add_all([project, row])
         await self.service.log_event(
             project.id, "WARNING", "Temporary quota takeover",
             {"from_provider": provider, "to_provider": target, "choice": choice,
              "original_provider": marker["original_provider"], "history_round_id": round_id},
         )
         target_label = worker_display(target) + (f"（{choice}）" if choice else "")
-        notice = self._stage_switch_notice(
-            project, f"quota-takeover:{target}:{choice or 'default'}",
+        self._prepare_quota_handoff(
+            project, row, target, trigger,
             f"[{self._project_display_name(project)}] {target_label} 临时接管",
             f"{worker_display(provider)} 的额度或并发受限。{target_label} 将接续未完成的工作。"
             "原选择已保留，确认恢复可用后在下一轮切回。",
         )
         self.session.commit()
-        await self._send_switch_notice(notice)
         return True
+
+    def _prepare_quota_handoff(self, project, row, target, trigger, title, body, *, restore=False):
+        # Codex assigns native ids at thread/start. Until then the handoff id
+        # identifies the recovery claim and its single outbox notification.
+        handoff_id = generate_id("handoff")
+        notice = self._stage_switch_notice(
+            project, "provider-handoff", title, body, handoff_id=handoff_id,
+            color="green" if restore else "orange",
+        )
+        row.provider_handoff = {
+            "id": handoff_id, "round_id": row.active_history_round_id, "status": "pending",
+            "from_provider": row.provider, "from_thread_id": row.native_thread_id,
+            "to_provider": target, "to_thread_id": None, "restore": restore,
+            "public_context": self._handoff_public_context(project, trigger, row.provider),
+            "notice_id": notice.id if notice else None,
+        }
+        row.provider, row.native_thread_id, row.active_turn_id = target, None, None
+        if row.active_history_round_id:
+            row.status = project.execution_status = "running"
+        row.last_error = None
+        row.updated_at = project.updated_at = _now()
+        self.session.add_all([project, row])
+        return notice
 
     async def _auto_switch_vision_provider(self, project, vision_detail: str) -> bool:
         """Move a text-only-model project to the vision-capable Codex assistant.
@@ -3185,12 +3202,12 @@ class RootAgentEngine:
             # The durable outbox owns delivery. A network error cannot undo a switch.
             logger.warning("Switch notice delivery failed: %s", notice.id, exc_info=True)
 
-    def _stage_switch_notice(self, project, event, title, body, *, color="orange"):
+    def _stage_switch_notice(self, project, event, title, body, *, color="orange", handoff_id=None):
         if not project.feishu_chat_id:
             return
         row = self.store.ensure(project.id)
         turn = row.active_history_round_id or row.active_turn_id or generate_id("switch")
-        key = f"{event}:{project.id}:{turn}"
+        key = f"{event}:{handoff_id}" if handoff_id else f"{event}:{project.id}:{turn}"
         return self.service.enqueue_notification(
             dedupe_key=key, project_id=project.id, recipient_id=project.feishu_chat_id, commit=False,
             recipient_type="chat_id", intent_type="report",
@@ -3366,7 +3383,6 @@ class RootAgentEngine:
                 else:
                     native_id = await root.create_thread()
                 self.store.set_native_thread(project.id, native_id)
-                self.store.set_turn(project.id, turn_id=None, status="running")
                 next_context = dict(project.context or {})
                 next_context.pop("root_thread_reset_pending", None)
                 project.context = {
@@ -8701,6 +8717,7 @@ class RootAgentEngine:
                 failure_id = generate_id("root-failure")
                 history = notice = None
                 if user_request is not None:
+                    recovery_store.finish_provider_handoff(project_id, "failed", commit=False)
                     title = f"[{self._project_display_name(project)}] 本轮未完成"
                     visible_error = _compact_text(error, limit=1_200)
                     content = (

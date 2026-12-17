@@ -454,7 +454,7 @@ async def test_kimi_quota_hands_off_to_codex_once(takeover, marked):
     assert (marker["original_provider"], marker["temporary_provider"]) == ("kimi_code", "codex")
     assert engine.store.ensure(project.id).provider == project.context["execution_provider"] == "codex"
     notice = session.exec(select(NotificationOutbox).where(
-        NotificationOutbox.dedupe_key.startswith("quota-takeover:"))).one()
+        NotificationOutbox.dedupe_key.startswith("provider-handoff:"))).one()
     assert notice.status == "sent" and notice.attempt_count == 1
     assert session.exec(select(ProjectHistoryRound)).one().report_ref
     if marked:
@@ -516,3 +516,61 @@ async def test_quota_after_tool_does_not_replay_the_request(takeover):
         await engine.run(project.id, "保留已完成操作")
     assert unusable_backend(session, "kimi_code", None)
     assert [c[0] for c in calls if c[1] == "run"] == ["kimi_code"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["queued", "sent", "bound", "restoring", "stopped"])
+async def test_restart_during_quota_handoff_keeps_one_target_and_one_notice(takeover, boundary):
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine, calls, control = takeover
+    project = session.get(Project, "proj-root")
+    project.context = {**project.context, "execution_provider": "kimi_code"}
+    session.commit()
+    engine.store.ensure(project.id, provider="kimi_code")
+    engine.store.set_native_thread(project.id, "previous-kimi")
+    row = engine.store.begin_turn(project.id, user_request="核对进度后继续")
+    original_round = row.active_history_round_id
+    control["codex"] = "completed"
+    if boundary == "restoring":
+        project.context = {**project.context, "quota_failover": {
+            "original_provider": "codex", "temporary_provider": "kimi_code"}}
+        session.commit()
+        await engine._maybe_restore_quota_failover(project)
+    else:
+        record_backend_status(session, "kimi_code", None, "quota_exhausted")
+        assert await engine._auto_switch_quota(
+            project, "quota exceeded", ("kimi_code", None, None), "接管前的公开请求")
+    pending = row.provider_handoff
+    assert pending["to_provider"] == "codex" and row.native_thread_id is None
+    assert pending["from_thread_id"] == "previous-kimi" and pending["round_id"] == original_round
+    notice = session.get(NotificationOutbox, pending["notice_id"])
+    assert notice.status == "pending"
+    if boundary == "sent":
+        await retry_notification(engine.service, engine.feishu_bridge, notice)
+    elif boundary == "bound":
+        engine.store.set_native_thread(project.id, "assigned-by-codex")
+        assert row.provider_handoff["to_thread_id"] == "assigned-by-codex"
+    session.expire_all()
+    assert project.id in recover_interrupted_native_turns(session)
+    claim, request, *_ = engine.store.get_restart_recovery(project.id)
+    assert claim == ("assigned-by-codex" if boundary == "bound" else pending["id"])
+    if boundary == "stopped":
+        stopped, _ = await engine.stop_turn(project.id)
+        assert stopped and notice.status == "cancelled"
+    result = await engine.run(project.id, "恢复后继续", visible_request=request,
+                              request_origin="system_recovery", recovery_thread_id=claim)
+    assert engine.store.get_restart_recovery(project.id) is None
+    if boundary == "stopped":
+        assert result is None and not calls
+        return
+    assert result.status == "completed"
+    assert [c[0] for c in calls if c[1] == "run"] == ["codex"]
+    resumes = [c[2] for c in calls if c[1] == "resume"]
+    assert resumes == (["assigned-by-codex"] if boundary == "bound" else [])
+    prompt = next(c[2] for c in calls if c[1] == "run")
+    assert "恢复后继续" in prompt and "核对进度后继续" in prompt
+    assert session.exec(select(ProjectHistoryRound)).one().id == original_round
+    assert notice.status == "sent" and notice.attempt_count == 1
+    assert len(session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key.startswith("provider-handoff:"))).all()) == 1
