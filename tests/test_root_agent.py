@@ -10318,7 +10318,8 @@ async def test_stop_prevents_handoff_from_replaying_original_request(
             durable = RootSessionStore(witness).ensure(project_id)
             if stop_at is None:
                 assert result.status == "completed"
-                assert durable.provider_handoff["status"] == "completed"
+                # The outer _run owns the terminal commit, including report pages.
+                assert engine.store.ensure(project_id).provider_handoff["status"] == "completed"
                 assert len(sent_prompts) == 1 and "原始任务" in sent_prompts[0]
                 assert len(sent_cards) == 1
                 assert witness.exec(select(CardProjection)).one().lifecycle_status == "published"

@@ -574,3 +574,46 @@ async def test_restart_during_quota_handoff_keeps_one_target_and_one_notice(take
     assert notice.status == "sent" and notice.attempt_count == 1
     assert len(session.exec(select(NotificationOutbox).where(
         NotificationOutbox.dedupe_key.startswith("provider-handoff:"))).all()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["codex-to-kimi", "quota", "restore"])
+async def test_first_committed_handoff_result_is_already_closed_and_deliverable(takeover, path):
+    from sqlalchemy import event
+    from sqlmodel import Session
+    from mac_system.models import RootAgentSession
+
+    session, engine, calls, control = takeover
+    project = session.get(Project, "proj-root")
+    target = "kimi_code" if path == "codex-to-kimi" else "codex"
+    if target == "codex":
+        engine.store.ensure(project.id, provider="kimi_code")
+        context = {**project.context, "execution_provider": "kimi_code"}
+        if path == "restore":
+            context["quota_failover"] = {"original_provider": "codex", "temporary_provider": "kimi_code"}
+        project.context = context
+        control.update(kimi_code=ProjectLeadRuntimeError("quota exceeded"), codex="completed")
+        session.commit()
+    snapshots = []
+
+    @event.listens_for(session, "after_commit")
+    def first_result(_):
+        if snapshots or not any(c[:2] == (target, "run") for c in calls):
+            return
+        # Observe the exact first durable boundary following the provider
+        # response, before any follow-up send or state repair can hide a gap.
+        with Session(engine.bind) as witness:
+            row = witness.exec(select(RootAgentSession)).one()
+            history = witness.exec(select(ProjectHistoryRound)).one()
+            pages = witness.exec(select(NotificationOutbox).where(
+                NotificationOutbox.dedupe_key.startswith("root-result:"))).all()
+            snapshots.append((row.status, row.active_history_round_id, history.report_status,
+                              (row.provider_handoff or {}).get("status"), [p.status for p in pages],
+                              recover_interrupted_native_turns(witness)))
+
+    try:
+        assert (await engine.run(project.id, "执行一次")).status == "completed"
+    finally:
+        event.remove(session, "after_commit", first_result)
+    assert snapshots == [("idle", None, "delivery_pending",
+                          None if path == "restore" else "completed", ["pending"], [])]

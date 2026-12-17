@@ -2853,7 +2853,9 @@ class RootAgentEngine:
                 root, result = await execute(text, starting_handoff=True)
                 with _ROOT_THREADS_GUARD:
                     self.session.refresh(self.store.ensure(project.id))
-                    self.store.finish_provider_handoff(project.id, result.status)
+                    # _run commits this with the report outbox, closed history
+                    # round and idle projection. No intermediate restart point.
+                    self.store.finish_provider_handoff(project.id, result.status, commit=False)
                 return root, result
             finally:
                 with _ROOT_THREADS_GUARD:
