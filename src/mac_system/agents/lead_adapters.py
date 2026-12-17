@@ -208,7 +208,7 @@ def quota_fallback(settings, provider, registered, context, unavailable):
                 ds_model_runtime(settings, candidate, compose_ds_choice(channel, "flash"))
             except RuntimeError:
                 continue
-            # A saved selection for the target must not override the channel we just checked.
-            updated = write_ds_selection(context, candidate, channel if channel != default else None, "flash")
+            # Pin both fields even on the default channel. Its default model may be different.
+            updated = write_ds_selection(context, candidate, channel, "flash")
             return candidate, channel, updated
     return None

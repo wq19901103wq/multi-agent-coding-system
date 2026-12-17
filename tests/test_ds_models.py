@@ -257,9 +257,7 @@ async def test_kimi_quota_failure_auto_switches_provider_and_retries_turn(root_c
     assert durable.native_thread_id is None
     context = session.get(Project, "proj-root").context
     assert context["execution_provider"] == "claude_code"
-    # The chosen channel equals the effective .env default, so no explicit
-    # per-project selection is persisted.
-    assert channel_context_key("claude_code") not in context
+    assert read_ds_selection(context, "claude_code") == ("deepseek", "flash")
     assert any("Kimi quota" in (row.message or "")
                for row in session.exec(select(EventLog).where(EventLog.project_id == "proj-root")))
 
@@ -429,14 +427,16 @@ async def test_saved_ds_choice_cannot_redirect_kimi_handoff_to_exhausted_channel
 
     session, engine = root_context
     engine.settings = settings(ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic",
-                               CLAUDE_MODEL="deepseek-v4-flash")
+                               CLAUDE_MODEL="deepseek-v4-pro")
     engine.store.ensure("proj-root", provider="kimi_code")
     project = session.get(Project, "proj-root")
     project.context = write_ds_selection(project.context, "claude_code", "volcengine", "flash")
+    record_backend_status(session, "claude_code", "deepseek", "quota_exhausted", model="deepseek-v4-pro")
     record_backend_status(session, "claude_code", "volcengine", "quota_exhausted", model="deepseek-v4-flash")
     assert await engine._auto_switch_kimi_provider(project, _KIMI_LIMIT_DETAIL)
     assert engine._backend_observation(project, "claude_code") == ("claude_code", "deepseek", "deepseek-v4-flash")
     await engine.set_lead_provider(project.id, "claude_code")
+    assert unusable_backend(session, "claude_code", "deepseek", "deepseek-v4-pro")
     assert unusable_backend(session, "claude_code", "volcengine", "deepseek-v4-flash")
     await engine.set_lead_model(project.id, "volcengine-flash")
     assert not unusable_backend(session, "claude_code", "volcengine", "deepseek-v4-flash")

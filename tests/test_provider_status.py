@@ -118,3 +118,15 @@ def test_success_clears_legacy_provider_mark_without_touching_other_model(sessio
     record_backend_status(session, "codex", None, "ok", model="current")
     assert unusable_backend(session, "codex", None, "current") is None
     assert unusable_backend(session, "codex", None, "other") is not None
+
+
+@pytest.mark.parametrize("scope", [None, "volcengine"])
+def test_explicit_model_does_not_reopen_siblings_after_broad_rejection(session, scope):
+    record_backend_status(session, "claude_code", scope, "quota_exhausted")
+    clear_backend_marks(session, "claude_code", "volcengine", "flash")
+    assert not unusable_backend(session, "claude_code", "volcengine", "flash")
+    assert unusable_backend(session, "claude_code", "volcengine", "pro")
+    if scope is None:
+        assert unusable_backend(session, "claude_code", "deepseek", "flash")
+    record_backend_status(session, "claude_code", scope, "quota_exhausted")
+    assert unusable_backend(session, "claude_code", "volcengine", "flash")

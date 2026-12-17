@@ -29,6 +29,7 @@ def backend_key(provider: str, channel: str | None = None, model: str | None = N
 def record_backend_status(
     session: Session, provider: str, channel: str | None,
     status: str, detail: str = "", *, model: str | None = None, commit: bool = True,
+    manual: bool = False,
 ) -> None:
     """Allow one transaction with the worker result that produced the observation."""
 
@@ -39,7 +40,7 @@ def record_backend_status(
     # Independent workers can observe the same rejection at the same time.
     statement = insert(BackendStatus).values(id=key, **values)
     session.execute(statement.on_conflict_do_update(index_elements=["id"], set_=values))
-    if status == "ok":
+    if status == "ok" and not manual:
         # A successful call also disproves older, less specific observations.
         for parent in {provider, backend_key(provider, channel)} - {key}:
             row = session.get(BackendStatus, parent)
@@ -62,19 +63,24 @@ def unusable_backend(
     only that instance.
     """
 
-    keys = dict.fromkeys((backend_key(provider, channel, model), backend_key(provider, channel), provider))
-    for key in keys:
-        row = session.get(BackendStatus, key)
-        if row is not None and row.status == "quota_exhausted":
-            return row
-    return None
+    exact = backend_key(provider, channel, model)
+    # Only an exact choice can override a broader rejection. A newer
+    # provider/channel rejection still supersedes that choice.
+    row = session.exec(
+        select(BackendStatus).where(
+            BackendStatus.id.in_({exact, backend_key(provider, channel), provider}),
+            (BackendStatus.status == "quota_exhausted") | (BackendStatus.id == exact),
+        ).order_by(BackendStatus.updated_at.desc(), BackendStatus.id.desc())
+        .limit(1).execution_options(populate_existing=True)
+    ).first()
+    return row if row and row.status == "quota_exhausted" else None
 
 
 def clear_backend_marks(session: Session, provider: str, channel: str | None,
                         model: str | None, *, commit: bool = True) -> None:
     """A manual choice reopens that route without clearing unrelated instances."""
     if unusable_backend(session, provider, channel, model):
-        record_backend_status(session, provider, channel, "ok", model=model, commit=commit)
+        record_backend_status(session, provider, channel, "ok", model=model, commit=commit, manual=True)
 
 
 def status_overview(session: Session) -> dict[str, BackendStatus]:
