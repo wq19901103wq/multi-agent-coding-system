@@ -2703,6 +2703,7 @@ async def test_request_user_input_card_updates_then_resolves(ctx, monkeypatch):
             ],
         }],
         request_item_id="request-style",
+        executor_label="Claude Code · z-ai/glm-5.3:free",
     )
     interaction.card_message_id = "om-card"
     ctx.service.session.add(interaction)
@@ -2758,6 +2759,7 @@ async def test_request_user_input_card_updates_then_resolves(ctx, monkeypatch):
     )
     assert selected is not None
     assert "炫酷" in str(selected)
+    assert "Claude Code · z-ai/glm-5.3:free" in str(selected)
     await handle_card_action(
         ctx,
         ButtonAction(
@@ -2785,7 +2787,8 @@ async def test_request_user_input_card_updates_then_resolves(ctx, monkeypatch):
         ctx.service.get_card_projection(f"question:{interaction.id}").lifecycle_status
         == "recalled"
     )
-    assert any("已提交：炫酷" in str(card) for _recipient, _kind, card in ctx.bridge.cards)
+    assert any("已提交：炫酷" in str(card) and "Claude Code · z-ai/glm-5.3:free" in str(card)
+               for _recipient, _kind, card in ctx.bridge.cards)
     stored_assessment = ctx.service.get_project_decision(assessment.id)
     assert stored_assessment.status == "resolved_by_user"
     assert stored_assessment.user_override == "炫酷"

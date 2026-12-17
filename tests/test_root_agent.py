@@ -6087,6 +6087,7 @@ async def test_native_request_user_input_waits_for_durable_feishu_answer(root_co
         raise AssertionError("request_user_input was not persisted")
 
     root = session.exec(select(RootAgentSession)).one()
+    assert interaction.executor_label == "Codex · gpt-6.2-sol"
     assert root.status == "waiting_user"
     assert session.get(Project, "proj-root").execution_status == "waiting_user"
 

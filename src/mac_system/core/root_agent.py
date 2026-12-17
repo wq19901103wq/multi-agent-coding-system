@@ -6045,6 +6045,7 @@ class RootAgentEngine:
             ASYNC_USER_INPUT_STAGE,
             event.thread_id,
             questions,
+            executor_label=self._card_executor(project),
             request_item_id=request_key,
             commit=False,
         )
@@ -6062,7 +6063,7 @@ class RootAgentEngine:
                 questions,
                 self.lead_runtime_registry.display_name(ASYNC_CARD_PROVIDER),
                 ASYNC_USER_INPUT_STAGE,
-                executor_label=self._card_executor(project),
+                executor_label=interaction.executor_label,
                 project_name=self._project_display_name(project),
                 chat_id=project.feishu_chat_id,
                 chat_type=project.feishu_chat_type,
@@ -7741,7 +7742,7 @@ class RootAgentEngine:
             questions,
             self.lead_runtime_registry.display_name(self.store.ensure(project.id).provider),
             "native_approval",
-            executor_label=self._card_executor(project),
+            executor_label=current.executor_label,
             state="ROOT_AGENT_WAITING_USER",
             project_name=self._project_display_name(project),
             chat_id=project.feishu_chat_id,
@@ -7776,9 +7777,13 @@ class RootAgentEngine:
         return self.lead_runtime_registry.display_name(self.store.ensure(project_id).provider)
 
     def _card_executor(self, project: Project) -> str:
+        """Capture the original executor once, including any model reported mid-turn."""
         state = self._progress.get(project.id)
         if state:
-            return f"{state.root_provider_name} · {state.root_model or '模型未报告'}"
+            with _ROOT_THREADS_GUARD:
+                handle = _ROOT_THREADS.get(project.id)
+                active = getattr(handle.runtime, "active_model", None) if handle and handle.engine is self else None
+            return f"{state.root_provider_name} · {active or state.root_model or '模型未报告'}"
         provider = self.store.settings_view(project).provider
         model = lead_backend_model(self.settings, provider, project.context)
         return f"{self.lead_runtime_registry.display_name(provider)} · {model or '模型未报告'}"
@@ -8011,7 +8016,7 @@ class RootAgentEngine:
                 card = build_question_batch_card(
                     interaction_id, interaction_id, questions,
                     self._approval_provider(project.id), "native_approval",
-                    executor_label=self._card_executor(project),
+                    executor_label=interaction.executor_label,
                     state="ROOT_AGENT_WAITING_USER",
                     project_name=self._project_display_name(project),
                     chat_id=grant["chat_id"], chat_type="p2p",
@@ -8100,6 +8105,7 @@ class RootAgentEngine:
             "native_approval",
             request_key,
             questions,
+            executor_label=self._card_executor(project),
             request_item_id=request_key,
             requested_to="project_owner" if owner_first else "user",
             escalated_to_user=not owner_first,
@@ -8142,7 +8148,7 @@ class RootAgentEngine:
                     questions,
                     self._approval_provider(project.id),
                     "native_approval",
-                    executor_label=self._card_executor(project),
+                    executor_label=interaction.executor_label,
                     state="ROOT_AGENT_WAITING_USER",
                     project_name=self._project_display_name(project),
                     chat_id=project.feishu_chat_id,
@@ -8340,6 +8346,7 @@ class RootAgentEngine:
             "conversation",
             f"root:{item_id}",
             questions,
+            executor_label=self._card_executor(project),
             request_item_id=item_id,
             requested_to="user",
             escalated_to_user=True,
@@ -8379,7 +8386,7 @@ class RootAgentEngine:
                 questions,
                 "root_agent",
                 "conversation",
-                executor_label=self._card_executor(project),
+                executor_label=interaction.executor_label,
                 state="ROOT_AGENT_WAITING_USER",
                 project_name=self._project_display_name(project),
                 chat_id=project.feishu_chat_id,

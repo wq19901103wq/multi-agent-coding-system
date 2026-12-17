@@ -2891,7 +2891,6 @@ def _select_question_option(
     project: Project, *, replay: bool = False, commit: bool = True,
 ) -> dict[str, Any]:
     questions = _question_payload(service.get_questions_for_interaction(interaction.id))
-    provider = RootSessionStore(service.session, default_provider=service.settings.project_lead_provider).settings_view(project).provider
     selected = dict(interaction.selected_options or {})
     target_id = str((action.extras or {}).get("question_id") or "")
     if not replay and target_id and action.option_key:
@@ -2901,9 +2900,9 @@ def _select_question_option(
         interaction.id,
         interaction.id,
         questions,
-        worker_display(provider),
+        interaction.agent,
         interaction.stage or "conversation",
-        executor_label=_lead_label(service.settings, provider, project.context),
+        executor_label=interaction.executor_label or "原助手及模型未记录",
         state=action.state or "ROOT_AGENT_WAITING_USER",
         project_name=project.name or project.id,
         chat_id=project.feishu_chat_id,
@@ -3153,14 +3152,13 @@ async def _handle_question_action(
             "steered": "答案已提交给原会话",
             "queued": "答案已记录，等待原会话接收",
         }.get(delivered, "答案已记录，发送未成功")
-    provider = _project_session(ctx, project).provider
     receipt = build_question_batch_card(
         interaction.id,
         interaction.id,
         question_payload,
-        worker_display(provider),
+        interaction.agent,
         interaction.stage or "conversation",
-        executor_label=_lead_label(ctx.service.settings, provider, project.context),
+        executor_label=interaction.executor_label or "原助手及模型未记录",
         state=action.state or "ROOT_AGENT_WAITING_USER",
         project_name=project.name or project.id,
         chat_id=project.feishu_chat_id,

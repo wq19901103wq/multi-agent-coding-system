@@ -235,6 +235,7 @@ class QuestionInteraction(SQLModel, table=True):
     origin_round: int = 1
     resume_state: str = "ACTIVE"
     agent: str = "root_agent"
+    executor_label: Optional[str] = None
     stage: Optional[str] = "conversation"
     batch_key: str
     status: str = SQLField(default="pending", index=True)
