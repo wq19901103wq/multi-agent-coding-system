@@ -95,8 +95,8 @@ def _codex_mcp_only() -> dict[str, Any]:
             # The native v2 thread limit belongs to spawn_agent, which is disabled.
             "root_agent_usage_hint_text": (
                 "Earlier Codex slot counts apply only to native spawn_agent, disabled here. "
-                "MAC delegation has no local concurrency slots. max_tasks_per_call limits "
-                "one submission only. Independent batches can overlap."
+                "MAC delegation has no local concurrency slots. Each top-level submission shares "
+                "its task limit with descendants. Independent batches can overlap."
             ),
             "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE}
 

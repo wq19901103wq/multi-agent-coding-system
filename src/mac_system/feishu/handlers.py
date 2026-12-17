@@ -33,9 +33,11 @@ from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
 from mac_system.core.root_agent import (
     BackgroundTerminalCleanupError,
-    MAX_TASKS_PER_CALL,
+    BATCH_LIMIT_KEY,
+    DEFAULT_BATCH_LIMIT,
     ProjectResetError,
     ProjectThreadChangedError,
+    delegation_batch_limit,
 )
 from mac_system.agents.ds_models import model_default
 from mac_system.agents.lead_adapters import lead_backend_model, selected_model, worker_display
@@ -294,6 +296,13 @@ def _model_pending(row: RootAgentSession, project: Project) -> bool:
 def _lead_label(settings, provider, context):
     model = lead_backend_model(settings, provider, context)
     return f"{worker_display(provider)} · {model or '助手默认模型'}"
+
+
+def _batch_limit_label(context):
+    limit = delegation_batch_limit(context)
+    if limit is None:
+        return "不限"
+    return f"{limit} 个" + ("（默认）" if BATCH_LIMIT_KEY not in (context or {}) else "")
 
 
 async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: Project, page: int = 0) -> None:
@@ -1358,6 +1367,7 @@ async def _handle_command(
                     "- `/agent`：查看项目执行助手；`/agent codex`、`/agent kimi` 切换后续消息\n"
                     "- `/owner` 或 `/ow`：查看 Owner；加 `on` / `off` 可启用或关闭\n"
                     "- `/multi` 查看本项目派工模式，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式\n"
+                    "- `/multi limit 16` 设置每批任务上限（含下级），`/multi limit off` 放开，`/multi limit default` 恢复默认\n"
                     "- 卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务\n"
                     "- `/new` 或 `/n`：清空当前项目对话（目录不变）\n"
                     "- `/model`：显示可点击的模型选项；也可 `/model 模型名`，`default` 恢复默认\n"
@@ -1488,12 +1498,16 @@ async def _handle_command(
             await _send_card(ctx, open_id, "项目派工模式", "请先创建或切换项目。", color="orange")
             return
         usage = (
+            "`/multi limit 16` 设置每批上限，数字可换成其他正整数。\n"
+            f"`/multi limit off` 放开上限，`/multi limit default` 恢复默认 {DEFAULT_BATCH_LIMIT} 个。\n"
             "`/multi native` 回退到助手原生策略，仍可使用子 Agent。\n"
             "卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务。\n"
             "`/multi proactive` 恢复 MAC 按需派工。\n"
             "`/multi default` 恢复默认模式。"
         )
         action = argument.casefold() or "status"
+        if action == "limit":
+            action = "status"
         try:
             mode, inherited = await ctx.orchestrator.root_multi_agent_mode(project.id, action)
         except (ValueError, RuntimeError) as exc:
@@ -1502,23 +1516,29 @@ async def _handle_command(
         label = "MAC 按需派工" if mode == "proactive" else "助手原生策略"
         source = "跟随全局默认" if inherited else "项目单独设置"
         row = _project_session(ctx, project)
-        deferred = "codex_multi_agent_mode" in (row.next_turn_settings or {}).get("context", {})
+        pending = (row.next_turn_settings or {}).get("context", {})
+        next_context = row.next_context(project.context)
+        deferred = "codex_multi_agent_mode" in pending
+        limit_label = _batch_limit_label(next_context)
+        if BATCH_LIMIT_KEY in pending:
+            limit_label = f"本轮 {_batch_limit_label(project.context)}，下一轮 {limit_label}"
         if (project.context or {}).get("runtime_reset_required"):
             source += "，清理未确认，请用 /reset 重试"
         title = "项目派工模式" if action == "status" else (
-            "派工设置已保存，下一轮生效" if deferred else "派工设置已生效"
+            "派工设置已保存，下一轮生效" if deferred or BATCH_LIMIT_KEY in pending else "派工设置已生效"
         )
         concurrency = (
-            f"MAC 不设本地并发上限。每次最多提交 {MAX_TASKS_PER_CALL} 个任务，可分批连续提交。"
-            "云端仍可能限流，已记录的限制见 `/agent`。"
-            if mode == "proactive" else "并发由助手原生设置决定，云端仍可能限流。"
+            "MAC 不设本地并发上限。不同批次可以同时运行。云端限流记录见 `/agent`。"
+            if mode == "proactive" else "并发由助手原生设置决定，MAC 每批上限仅在按需派工时生效。"
         )
         await _send_card(
             ctx, open_id, title,
             f"**{project.name or project.id}** · {'下一轮使用' if deferred else ''}{label} `{mode}`（{source}）\n\n"
-            f"{_lead_label(ctx.service.settings, row.next_provider, row.next_context(project.context))}\n\n"
+            f"{_lead_label(ctx.service.settings, row.next_provider, next_context)}\n\n"
+            f"**MAC 每批任务上限**：{limit_label}\n"
+            "主助手每次派工单独计数，包含本批直接派出的任务和所有下级追加的任务。完成后不返还次数。\n\n"
             f"{concurrency}\n\n"
-            "支持 MAC 派工的助手共用项目设置。运行中也可修改，本轮不受影响。"
+            "支持 MAC 派工的助手共用本项目设置。运行中修改，下一轮生效。"
             + (f"\n\n{usage}" if action == "status" else ""),
         )
         return

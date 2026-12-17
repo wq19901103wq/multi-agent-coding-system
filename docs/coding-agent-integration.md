@@ -25,9 +25,9 @@ Codex 关闭原生派工后，查询同事前也要求读取完整的 `multi-age
 - `list_agents({})` 返回当前可选执行器、权限、本地工具 `tools`、能力说明、近期进程指标、超时上限、剩余任务数和可写范围。用户指名时，调用者选对应 ID，无法执行时说明原因，不自行换人。派工前补齐材料，确认隔离副本能取得所需输入和依赖版本。用 `requires` 列出实施和验证需要的工具。例如只交补丁可按需声明 `["read_files"]` 并申请写权限，还要读文件并运行测试时声明 `["read_files", "shell"]`。写权限不保证有 Shell。已声明的工具不匹配时，整批在启动前退回。
 - 首次派发纯文本任务可省略 `requires`。用 `retry_of` 重试时，省略该字段会沿用上次声明，服务重启后也一样。若已附齐材料，重试只需处理文本，可显式传 `requires: []`。工具声明不改变访问权限。
 - 同一调用方在同一轮内，执行器、权限、写入文件集合和任务正文相同（忽略首尾空白）时，同批或在途的重复单会在启动前被拒绝。后台任务按提示取回原结果，同步任务等原调用返回。不同执行器可接同一份盲评输入。同一执行器做独立对照时，在正文说明各自的复核角度或样本编号。任务结束后输入可能变化，不凭正文自动复用旧答案。
-- `delegate_tasks` 接收 1 至 4 项独立任务，同批并行。优先传 `action=start` 和 `tasks`，收到任务名后立即继续手头工作。省略 `action` 兼容旧调用，等待整批后按输入顺序返回。每项均提供 `assignee`、项目内唯一的 `task_name`、用户可读的 `reason`、自包含的 `message`、`access` 和 `timeout_seconds`。写任务另需 `write_paths`。结果逐项看 `success`、`message`、`message_truncated`、`error` 和未应用的 `patch`，只续做未完成的部分。
+- `delegate_tasks` 接收一项或多项独立任务，同批并行。优先传 `action=start` 和 `tasks`，收到任务名后立即继续手头工作。省略 `action` 兼容旧调用，等待整批后按输入顺序返回。每项均提供 `assignee`、项目内唯一的 `task_name`、用户可读的 `reason`、自包含的 `message`、`access` 和 `timeout_seconds`。写任务另需 `write_paths`。结果逐项看 `success`、`message`、`message_truncated`、`error` 和未应用的 `patch`，只续做未完成的部分。
 - 派工方在同一轮用 `delegate_tasks` 传单个 `task_name` 和 `action=status` 查进度、`action=result` 取结果、`action=cancel` 取消该项。取结果默认立即返回，可用 `wait_seconds` 最多等 30 秒，超时仍在运行，可以稍后再取。取消会经过 `cancelling`，待 `cancelled` 后再分配文件。结束本轮或结束当前子任务前收取所需结果，未完成的下级任务随调用方关闭而取消。任务名只能在本次调用方绑定内查询。
-- 一次顶层调用及其后代合计最多 8 项。子任务不得原样转交祖先任务，截止时间不得推迟，只读不能转派写，写只能再分配自己声明的文件子集。任务关系由父任务 ID 记录。任务结束，私有端点关闭。每次新的顶层调用重新计数。
+- 一次顶层调用及其后代合计默认最多 8 项。用 `/multi limit 16` 调整数值、`/multi limit off` 放开、`/multi limit default` 恢复默认。`list_agents` 的 `remaining_tasks_in_batch` 为当前剩余任务数，`null` 表示不限。已接收的任务完成后仍计数；收取结果不占用任务数。子任务不得原样转交祖先任务，截止时间不得推迟，只读不能转派写，写只能再分配自己声明的文件子集。任务关系由父任务 ID 记录。任务结束，私有端点关闭。每次新的顶层调用重新计数。
 - 注册表只列出可选能力。每一级派工方都必须为每项任务明确填写 `access`，没有默认值。缺少权限、越权或指定助手不支持时，整批在启动前退回派工方，不换人、不降级。
 - Codex、Claude Code、Kimi 和 DSH 都能派工、接只读任务和交回隔离修改。Claude Code、Kimi 和 DSH 通过私有 MCP `write_file` 修改指定文件，可传 `old_text` 做唯一匹配替换。
 - Kimi 和 DSH 接单时复用 `_McpOnlyCliRuntime`，原生文件、终端和子任务工具关闭。声明 `read_files` 后，MAC 用私有 Git 副本提供 `read_file`，按项目相对路径读取 UTF-8 文本，每页最多 16384 个字符。用返回的 `next_offset` 继续，直到它为空。不需要文件或命令的只读任务可以直接交接文本。

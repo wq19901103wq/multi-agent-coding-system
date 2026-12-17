@@ -888,14 +888,26 @@ def _provider_selection_guidance(
     return "\n".join(lines)
 
 
-MAX_TASKS_PER_CALL = 4
-_DEFAULT_BATCH_BUDGET = 8
+DEFAULT_BATCH_LIMIT = 8
+BATCH_LIMIT_KEY = "delegation_batch_limit"
+
+
+def delegation_batch_limit(context: dict | None) -> int | None:
+    # A null context edit removes a project override. Only an explicit "off" removes the cap.
+    value = (context or {}).get(BATCH_LIMIT_KEY)
+    if value == "off":
+        return None
+    return value if type(value) is int and value > 0 else DEFAULT_BATCH_LIMIT
 
 
 @dataclass
 class _DispatchBudget:
-    remaining: int = _DEFAULT_BATCH_BUDGET  # Shared across all branches of a top-level batch.
+    remaining: int | None = DEFAULT_BATCH_LIMIT  # Shared across all branches of a top-level batch.
     batch_id: str = field(default_factory=lambda: uuid4().hex)
+
+    def count(self, tasks: int) -> None:
+        if self.remaining is not None:
+            self.remaining = max(0, self.remaining - tasks)
 
 
 @dataclass
@@ -1672,8 +1684,16 @@ class RootAgentEngine:
         self, project_id: str, action: str = "status"
     ) -> tuple[str, bool]:
         """Return the project delegation mode and whether it follows the default."""
-        if action not in ("status", "native", "proactive", "default"):
+        limit = re.fullmatch(r"limit\s+(default|off|[1-9][0-9]*)", action)
+        if not limit and action not in ("status", "native", "proactive", "default"):
             raise ValueError("未知派工模式，设置未更改。")
+        if limit:
+            value = limit[1]
+            if value.isdigit():
+                try:
+                    value = int(value)
+                except ValueError:
+                    raise ValueError("派工上限不是有效正整数，设置未更改。") from None
         if action == "status":
             self.session.expire_all()
             project = self.service.require_project(project_id)
@@ -1684,7 +1704,12 @@ class RootAgentEngine:
         async with self._edit_turn_settings(project_id) as (row, _, context):
             if not self.lead_runtime_registry.supports_mcp(row.next_provider):
                 raise RuntimeError("当前助手暂未接入 MAC 派工工具，无法使用 `/multi`。")
-            if action == "default":
+            if limit:
+                if value == "default":
+                    context.pop(BATCH_LIMIT_KEY, None)
+                else:
+                    context[BATCH_LIMIT_KEY] = value
+            elif action == "default":
                 context.pop("codex_multi_agent_mode", None)
             else:
                 context["codex_multi_agent_mode"] = action
@@ -3959,8 +3984,7 @@ class RootAgentEngine:
     def _delegation_tools(self, project: Project, scope: _DispatchScope | None = None,
                           *, recovery: _DispatchRecovery | None = None) -> list[DynamicTool]:
         limit = max(10, self.settings.agent_timeout_seconds)
-        batch_size = MAX_TASKS_PER_CALL
-        budget = _DEFAULT_BATCH_BUDGET
+        budget = delegation_batch_limit(project.context)
         text = {"type": "string", "minLength": 1, "pattern": r"\S"}
         fields = {
             "assignee": {**text, "description": "Exact id you chose from list_agents."},
@@ -4011,13 +4035,13 @@ class RootAgentEngine:
                 "summary_only": {"type": "boolean", "description": "For result, omit diffs and baselines. "
                                  "Collect full result before applying."},
                 "task_names": {
-                    "type": "array", "items": text, "minItems": 1, "maxItems": batch_size, "uniqueItems": True,
+                    "type": "array", "items": text, "minItems": 1, "uniqueItems": True,
                     "description": "For action=result alone. Collect ready results in order without waiting. "
                                    "Confirmed applied changes return short receipts. Use task_name for details.",
                 },
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 30},
                 "tasks": {
-                    "type": "array", "minItems": 1, "maxItems": batch_size,
+                    "type": "array", "minItems": 1,
                     "items": {"type": "object", "additionalProperties": False,
                               "properties": fields, "required": required},
                 },
@@ -4027,7 +4051,7 @@ class RootAgentEngine:
         def roster(arguments, context):
             current = scope or _DispatchScope(_DispatchBudget(budget))
             catalog = self._delegation_catalog(project.id, context, current)
-            if not current.budget.remaining:
+            if current.budget.remaining == 0:
                 catalog = {}
             profiles = self._available_worker_profiles(catalog)
             with Session(self.bind) as session:
@@ -4048,7 +4072,7 @@ class RootAgentEngine:
                 "parent_remaining_seconds": (None if current.deadline is None
                                              else max(0, int(current.deadline - monotonic()))),
                 "remaining_tasks_in_batch": current.budget.remaining,
-                "max_tasks_per_call": batch_size,
+                "max_tasks_per_call": current.budget.remaining,
                 "selection_guidance": _SELECTION_GUIDANCE,
                 "permitted_write_paths": current.write_paths,
                 **notices(context),
@@ -4374,8 +4398,6 @@ class RootAgentEngine:
                                                       or not job.call.get("synchronous")) for job in existing):
                     raise ValueError("Task name already used. Collect results by task_name.")
             calls = []
-            if len(names) > current.budget.remaining:
-                raise ValueError("Shared delegation budget exhausted. Finish locally.")
             for task in arguments["tasks"]:
                 if " ".join(task["message"].split()) in current.objectives:
                     raise ValueError("Cannot delegate an ancestor's task unchanged")
@@ -4432,9 +4454,14 @@ class RootAgentEngine:
                 if key in synchronous:
                     raise ValueError(f"Already running in a synchronous batch. Await {synchronous[key]}.")
                 batch[key] = call["task_name"]
+            # A retry lookup above can yield. Check the shared count just before admission.
+            remaining = current.budget.remaining
+            if remaining is not None and len(calls) > remaining:
+                raise ValueError(f"Batch limit exceeded: {remaining} tasks remaining including descendants. "
+                                 "No tasks started. See /multi for this project's setting.")
             if action is None:  # Older clients expect ordered, joint trial results.
                 with _claim_writes(project_path, calls, current):
-                    current.budget.remaining -= len(calls)
+                    current.budget.count(len(calls))
                     synchronous.update(batch)
                     try:
                         raw, outcome = await execute(calls, context, current)
@@ -4495,7 +4522,7 @@ class RootAgentEngine:
                                            "attempt": 0, "requires": call["requires"]},
                             }))
                     session.commit()
-                current.budget.remaining -= len(calls)
+                current.budget.count(len(calls))
                 for index, (call, claim) in enumerate(zip(calls, claims)):
                     schedule(call, context, current, claim, index)
                 rollback.pop_all()
@@ -4522,7 +4549,8 @@ class RootAgentEngine:
                     ).where(AgentSession.project_id == project.id,
                             AgentSession.result["batch_id"].as_string().in_({r.result["batch_id"] for r in rows})
                     ).group_by(AgentSession.result["batch_id"].as_string())):
-                        budgets[key] = _DispatchBudget(max(0, budget - used), key)
+                        budgets[key] = _DispatchBudget(budget, key)
+                        budgets[key].count(used)
 
             def restore(context):
                 for index, row in enumerate(rows):
@@ -4622,7 +4650,9 @@ class RootAgentEngine:
                         "an available assignee before calling delegate_tasks.",
                         {"type": "object", "properties": {}, "additionalProperties": False},
                         roster, mcp_only=True),
-            DynamicTool("delegate_tasks", f"Use action=start with 1–{batch_size} tasks to run in the background. "
+            DynamicTool("delegate_tasks", "Use action=start with one or more tasks to run in the background. "
+                        "Each top-level batch shares its limit with descendants. Check list_agents for "
+                        "remaining_tasks_in_batch (null means unlimited). Independent batches can overlap. "
                         "Completion notices arrive in the active turn or on the next MAC reply as indicated. "
                         "Work in parallel without polling. Group ready results with action=result and task_names. "
                         "Use action=status, result or cancel with one task_name from this caller. "
@@ -5221,10 +5251,9 @@ class RootAgentEngine:
         """Execute one native batch request as concurrent provider calls."""
 
         agents = arguments.get("agents")
-        maximum = 4
-        if not isinstance(agents, list) or not (1 if delegated else 2) <= len(agents) <= maximum:
-            if delegated:
-                raise ValueError(f"delegate_tasks requires one to {maximum} tasks")
+        if delegated and (not isinstance(agents, list) or not agents):
+            raise ValueError("delegate_tasks requires at least one task")
+        if not delegated and (not isinstance(agents, list) or not 2 <= len(agents) <= 4):
             raise ValueError("run_external_agents requires two to four agent tasks")
         task_names = [
             str(agent.get("task_name") or "")

@@ -297,6 +297,13 @@ async def test_running_project_commands_and_card_share_saved_choices(ctx, monkey
 
     await send("/model")
     old_choice = choices(ctx.bridge.cards[-1][2])[1]
+    ack = await send("/multi limit 12")
+    assert "已保存，下一轮生效" in ack and "本轮 8 个（默认），下一轮 12 个" in ack
+    assert "delegation_batch_limit" not in project.context
+    assert "下一轮 不限" in await send("/multi limit off")
+    assert "下一轮 不限" in await send("/multi limit")
+    assert "8 个（默认）" in await send("/multi limit default")
+    assert not store.ensure(project.id).next_turn_settings
     ack = await send("/multi native")
     assert "已保存，下一轮生效" in ack and "/multi emergency" not in ack
     assert "下一轮使用助手原生策略" in ack

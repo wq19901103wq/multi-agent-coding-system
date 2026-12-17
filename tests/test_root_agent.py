@@ -1388,8 +1388,8 @@ async def test_root_uses_native_codex_environment_and_multi_agent(
             "disable_native_tools": True,
             "root_agent_usage_hint_text": (
                 "Earlier Codex slot counts apply only to native spawn_agent, disabled here. "
-                "MAC delegation has no local concurrency slots. max_tasks_per_call limits "
-                "one submission only. Independent batches can overlap."
+                "MAC delegation has no local concurrency slots. Each top-level submission shares "
+                "its task limit with descendants. Independent batches can overlap."
             ),
             "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE,
         },
@@ -7441,8 +7441,8 @@ def test_codex_delegation_mode_round_trip(root_context, tmp_path, expose_roles):
         "disable_native_tools": True,
         "root_agent_usage_hint_text": (
             "Earlier Codex slot counts apply only to native spawn_agent, disabled here. "
-            "MAC delegation has no local concurrency slots. max_tasks_per_call limits "
-            "one submission only. Independent batches can overlap."
+            "MAC delegation has no local concurrency slots. Each top-level submission shares "
+            "its task limit with descendants. Independent batches can overlap."
         ),
         "multi_agent_mode_hint_text": _DELEGATION_GUIDANCE,
     }
@@ -8974,6 +8974,8 @@ async def test_mcp_resume_bound_jobs(root_context, graceful, times_out, monkeypa
 
     session, engine = root_context
     project = session.get(Project, "proj-root")
+    project.context = {**project.context, "delegation_batch_limit": "off" if graceful else 6}
+    session.commit()
     started = asyncio.Event()
     calls = []
     engine.settings.agent_timeout_seconds = 1200
@@ -8984,6 +8986,9 @@ async def test_mcp_resume_bound_jobs(root_context, graceful, times_out, monkeypa
         if task_prompt == "Perform done":
             assert not (await _worker_call(mcp_endpoint, "write_file", path="old", content="patch\n"))["isError"]
         elif task_prompt == "Perform work":
+            listing = await _worker_call(mcp_endpoint, "list_agents")
+            left = json.loads(listing["content"][0]["text"])["remaining_tasks_in_batch"]
+            assert left == (None if graceful else 3)
             if not started.is_set():
                 started.set()
                 await asyncio.Event().wait()
@@ -9261,7 +9266,7 @@ async def test_mcp_batch_results_and_applied_receipts(root_context):
         return dispatch.handler({"action": "result", **options}, ctx)
 
     names = ["b", "review", "a", "c"]
-    for invalid in ([], ["a", "a"], names + ["extra"]):
+    for invalid in ([], ["a", "a"]):
         with pytest.raises(ValidationError):
             await collect(task_names=invalid)
     for extra in ({"task_name": "a"}, {"wait_seconds": 0}, {"tasks": jobs}, {"action": "cancel"}):

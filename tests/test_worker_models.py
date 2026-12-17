@@ -289,11 +289,11 @@ async def test_mac_submission_size_does_not_limit_concurrent_workers(root_contex
 
     _, roster, send = _dispatch_fixture(root_context, "codex", run)
     limit = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))["max_tasks_per_call"]
-    assert limit == 4
+    assert limit == 8
     tasks = [_job(f"independent-{i}", "codex") for i in range(5)]
     try:
-        await send("batch1", *tasks[:limit], action="start")
-        await send("batch2", *tasks[limit:], action="start")
+        await send("batch1", *tasks[:4], action="start")
+        await send("batch2", *tasks[4:], action="start")
         await asyncio.wait_for(ready.wait(), 5)
     finally:
         release.set()

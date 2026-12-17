@@ -1,5 +1,6 @@
 """Parallel dispatch and deferred turn settings with offline workers."""
 import asyncio
+import json
 
 import pytest
 
@@ -18,7 +19,7 @@ def setup_project(root_context, tmp_path):
 @pytest.mark.asyncio
 async def test_project_parallel_batch(root_context, tmp_path):
     engine, project = setup_project(root_context, tmp_path)
-    limit = 4
+    limit = 8
     project.context = {**project.context, "delegation_concurrency": 1}
     engine.session.commit()
     started, release = asyncio.Event(), asyncio.Event()
@@ -37,7 +38,7 @@ async def test_project_parallel_batch(root_context, tmp_path):
     context = ToolContext("thread", "turn", "start", dispatch.name, owned)
     tools = roster.handler({}, context)
     assert tools["max_tasks_per_call"] == limit
-    assert tools["remaining_tasks_in_batch"] == max(8, limit)
+    assert tools["remaining_tasks_in_batch"] == limit
     names = [f"unit-{i}" for i in range(limit)]
     await dispatch.handler({"action": "start", "tasks": [_job(name, "new_worker") for name in names]}, context)
     try:
@@ -52,6 +53,43 @@ async def test_project_parallel_batch(root_context, tmp_path):
     first = engine.store.get_agent(project.id, names[0])
     assert "project_queue_ms" not in first.result
     assert "project_limit" not in first.result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,limit", [("default", 8), ("2", 2), ("12", 12), ("off", None)])
+async def test_batch_limit_counts_descendants_and_resets_for_each_submission(root_context, tmp_path, value, limit):
+    engine, project = setup_project(root_context, tmp_path)
+    await engine.multi_agent_mode(project.id, "limit " + value)
+    counts = []
+
+    async def run(name, task_prompt, mcp_endpoint, **kwargs):
+        if task_prompt != "Perform outer":
+            return "ok"
+        async def remaining():
+            reply = await _worker_call(mcp_endpoint, "list_agents")
+            return json.loads(reply["content"][0]["text"])["remaining_tasks_in_batch"]
+
+        counts.append(await remaining())
+        tasks = [_job(f"child-{i}", "codex") for i in range((limit or 11) - 1)]
+        reply = await _worker_call(mcp_endpoint, "delegate_tasks", tasks=tasks)
+        assert not reply.get("isError"), reply
+        counts.append(await remaining())
+        reply = await _worker_call(mcp_endpoint, "delegate_tasks", tasks=[_job("extra", "codex")])
+        assert bool(reply.get("isError")) == (limit is not None)
+        return "ok"
+
+    _, roster, send = _dispatch_fixture(root_context, "codex", run)
+    ctx = ToolContext("thread", "turn", "lookup", "list_agents")
+    assert roster({}, ctx)["remaining_tasks_in_batch"] == limit
+    if limit:
+        with pytest.raises(ValueError, match="Batch limit exceeded"):
+            await send("bad", *[_job(f"bad-{i}", "codex") for i in range(limit + 1)], action="start")
+        assert engine.store.get_agent(project.id, "bad-0") is None
+    result = await send("one", _job("outer", "claude_code"))
+    assert result["success"], result
+    assert counts == ([limit - 1, 0] if limit else [None, None])
+    assert roster({}, ctx)["remaining_tasks_in_batch"] == limit
+    assert (await send("next", _job("independent", "codex")))["success"]
 
 
 @pytest.mark.asyncio
@@ -76,6 +114,7 @@ async def test_turn_settings_survive_recovery_and_apply_once_on_next_turn(root_c
         await commands.set_lead_model(project_id, "volcengine-flash", expected_provider="dsh")
         await commands.start_new_thread(project_id)
         await commands.multi_agent_mode(project_id, "native")
+        await commands.multi_agent_mode(project_id, "limit off")
         with pytest.raises(ValueError):
             await commands.multi_agent_mode(project_id, "19")
 
@@ -130,12 +169,14 @@ async def test_turn_settings_survive_recovery_and_apply_once_on_next_turn(root_c
         assert history.user_instructions[-1]["actor_open_id"] == "actor"
     await engine.run(project_id, "recover", request_origin="system_recovery", recovery_thread_id="original")
     assert seen == [("original", "codex", None, "proactive")]
+    assert "delegation_batch_limit" not in project.context
     assert not engine.store.ensure(project_id).restart_recovery_pending
     assert engine.store.ensure(project_id).next_turn_settings
     await engine.run(project_id, "next")
     assert seen[1] == ("fresh", "dsh", "volcengine-flash", "native")
     assert not engine.store.ensure(project_id).next_turn_settings
     assert project.context["unrelated"] == "preserved"
+    assert project.context["delegation_batch_limit"] == "off"
     assert "root_thread_reset_pending" not in project.context
 
 

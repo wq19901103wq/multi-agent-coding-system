@@ -2544,15 +2544,24 @@ async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch
     assert "跟随全局默认" in await send("/multi")
     assert ctx.service.get_pending_intent("ou-user", "oc-chat") is None
     status = await send("/multi status")
-    assert "MAC 不设本地并发上限" in status and "每次最多提交 4 个任务" in status
+    assert "MAC 不设本地并发上限" in status and "8 个（默认）" in status
+    assert "下级" in status and "/multi limit off" in status and "/multi limit default" in status
     assert "Codex · gpt-6.2-sol" in status
-    for invalid in ("8", "limit default", "1.5", "8 extra"):
+    assert "上限**：16 个" in await send("/multi limit 16")
+    assert "上限**：16 个" in await send("/multi")
+    assert "delegation_batch_limit" not in other.context
+    for invalid in ("8", "limit 0", "limit -1", "limit 1.5", "limit off extra", "8 extra"):
         assert "设置未更改" in await send("/multi " + invalid)
+    assert selected.context["delegation_batch_limit"] == 16
+    assert "上限**：不限" in await send("/multi limit off")
     assert "delegation_concurrency" not in selected.context
     assert "原生策略 `native`" in await send("/multi native")
     assert "设置未更改" in await send("/multi typo")
     status = await send("/multi status")
     assert "原生策略 `native`" in status and "并发由助手原生设置决定" in status
+    assert "上限**：不限" in status
+    assert "8 个（默认）" in await send("/multi limit default")
+    assert "delegation_batch_limit" not in selected.context
     assert selected.context["codex_multi_agent_mode"] == "native"
     assert "codex_multi_agent_mode" not in other.context
     store = RootSessionStore(ctx.service.session)
