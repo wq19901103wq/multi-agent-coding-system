@@ -17,6 +17,9 @@ from sqlmodel import Session, select
 from mac_system.models import BackendStatus
 
 
+_DEFAULT_ROUTE = "<default>"
+
+
 def backend_key(provider: str, channel: str | None = None, model: str | None = None) -> str:
     """Registry key for one backend; model scopes the vendor x account x instance."""
 
@@ -63,7 +66,9 @@ def unusable_backend(
     only that instance.
     """
 
-    exact = backend_key(provider, channel, model)
+    # A manual choice of the CLI's unnamed default is narrower than a
+    # provider/channel refusal, even when both lack an advertised model id.
+    exact = backend_key(provider, channel, model or _DEFAULT_ROUTE)
     # Only an exact choice can override a broader rejection. A newer
     # provider/channel rejection still supersedes that choice.
     row = session.exec(
@@ -80,7 +85,8 @@ def clear_backend_marks(session: Session, provider: str, channel: str | None,
                         model: str | None, *, commit: bool = True) -> None:
     """A manual choice reopens that route without clearing unrelated instances."""
     if unusable_backend(session, provider, channel, model):
-        record_backend_status(session, provider, channel, "ok", model=model, commit=commit, manual=True)
+        record_backend_status(session, provider, channel, "ok", model=model or _DEFAULT_ROUTE,
+                              commit=commit, manual=True)
 
 
 def status_overview(session: Session) -> dict[str, BackendStatus]:

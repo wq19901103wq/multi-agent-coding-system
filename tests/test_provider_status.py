@@ -130,3 +130,14 @@ def test_explicit_model_does_not_reopen_siblings_after_broad_rejection(session, 
         assert unusable_backend(session, "claude_code", "deepseek", "flash")
     record_backend_status(session, "claude_code", scope, "quota_exhausted")
     assert unusable_backend(session, "claude_code", "volcengine", "flash")
+
+
+@pytest.mark.parametrize("provider,channel", [("dsh", "volcengine"), ("kimi_code", None)])
+def test_manual_default_only_reopens_unnamed_route(session, provider, channel):
+    record_backend_status(session, provider, channel, "quota_exhausted")
+    clear_backend_marks(session, provider, channel, None)
+    assert not unusable_backend(session, provider, channel)
+    assert unusable_backend(session, provider, channel, "flash")
+    assert unusable_backend(session, provider, channel, "pro")
+    record_backend_status(session, provider, channel, "quota_exhausted")
+    assert unusable_backend(session, provider, channel)

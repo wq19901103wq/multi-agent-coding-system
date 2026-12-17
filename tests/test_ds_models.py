@@ -440,3 +440,17 @@ async def test_saved_ds_choice_cannot_redirect_kimi_handoff_to_exhausted_channel
     assert unusable_backend(session, "claude_code", "volcengine", "deepseek-v4-flash")
     await engine.set_lead_model(project.id, "volcengine-flash")
     assert not unusable_backend(session, "claude_code", "volcengine", "deepseek-v4-flash")
+
+
+@pytest.mark.asyncio
+async def test_manual_dsh_default_preserves_block_on_named_models(root_context):
+    from mac_system.core.provider_status import record_backend_status, unusable_backend
+
+    session, engine = root_context
+    engine.settings = settings(DEEPSEEK_BASE_URL="https://ark.cn-beijing.volces.com/api/coding")
+    engine.store.ensure("proj-root", provider="codex")
+    record_backend_status(session, "dsh", "volcengine", "quota_exhausted")
+    await engine.set_lead_provider("proj-root", "dsh")
+    assert not unusable_backend(session, "dsh", "volcengine")
+    assert unusable_backend(session, "dsh", "volcengine", "deepseek-v4-flash")
+    assert unusable_backend(session, "dsh", "volcengine", "deepseek-v4-pro")
