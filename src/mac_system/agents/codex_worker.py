@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from mac_system.agents.runtime import (
+    WorkerSession,
     _JsonLineCliRuntime,
     try_parse_json,
 )
@@ -17,8 +18,20 @@ from mac_system.agents.runtime import (
 
 class CodexRuntime(_JsonLineCliRuntime):
     provider_name = "codex"
+    supports_worker_resume = True
     delegation_access = frozenset({"read_only", "workspace_write"})
     delegation_tools = ("read_files", "shell")
+
+    def _configure_worker_session(self, cmd: list[str], session: WorkerSession, env: dict) -> None:
+        # Keep exec-wide sandbox, model, cwd and this attempt's MCP options before resume.
+        cmd.remove("--ephemeral")
+        if session.resume_id:
+            cmd[-1:-1] = ["resume", session.resume_id]
+
+    def _observe_worker_session(self, line: str, session: WorkerSession) -> None:
+        event = try_parse_json(line)
+        if event and event.get("type") == "thread.started":
+            session.started(event.get("thread_id"))
 
     def _configure_mcp(self, cmd: list[str], env: dict[str, str], endpoint: dict) -> None:
         from mac_system.agents.codex_runtime import (

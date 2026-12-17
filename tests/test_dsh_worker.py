@@ -223,3 +223,45 @@ async def test_delegated_cli_error_preserves_provider_message_only(tmp_path):
     assert not result.success and result.failure["provider"] == "dsh"
     assert "quota exceeded" in result.failure["message"]
     assert "private" not in str(result.failure) + result.logs
+
+
+async def test_dsh_worker_native_resume_with_new_mcp_and_same_history(tmp_path):
+    from uuid import uuid4
+    from mac_system.agents.runtime import WorkerSession
+
+    if not worker(tmp_path).executable.is_file():
+        pytest.skip("project-local DSH CLI unavailable")
+    requests, identities = [], []
+
+    async def respond(reader, writer):
+        head = await reader.readuntil(b"\r\n\r\n")
+        length = next(int(line.split(b":")[1]) for line in head.lower().splitlines()
+                      if line.startswith(b"content-length:"))
+        requests.append(json.loads(await reader.readexactly(length)))
+        body = messages_stream({"type": "text", "text": "first-answer" if len(requests) == 1 else "second-answer"})
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                     + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+        await writer.drain()
+        writer.close()
+
+    task = uuid4().hex
+    async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        for index in range(2):
+            mcp = MacMCP(SimpleNamespace(tools={}, active_turn_id="turn", thread_id="worker", _requests=0),
+                         extensions_only=True)
+            endpoint = await mcp.start()
+            native = WorkerSession(identities[0] if index else None, identities.append, task)
+            try:
+                result = await worker(tmp_path, base).execute(
+                    "external", f"step-{index}", "", tmp_path, tmp_path, [], None, ["Read"], [], 15,
+                    mcp_endpoint={**endpoint, "timeout_seconds": 15}, worker_session=native,
+                )
+                assert result.success, (result.failure, result.logs)
+                assert mcp.token not in str(requests)
+            finally:
+                await mcp.close()
+                if index or not identities:
+                    native.close()
+    assert len(identities) == 2 and identities[0] == identities[1]
+    assert "first-answer" in json.dumps(requests[-1]["messages"])

@@ -473,3 +473,43 @@ def test_claude_worker_helpers_are_compatible():
     }
     assert extract_cost_info(None) is None
     assert extract_cost_info("no usage here") is None
+
+
+@pytest.mark.parametrize("provider", ["pi", "kimi_code"])
+def test_worker_resumes_only_its_own_session(provider, tmp_path, monkeypatch):
+    import hashlib
+    from uuid import uuid4
+    from mac_system.agents.runtime import WorkerSession
+
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    worker = PiRuntime(Path("pi")) if provider == "pi" else KimiCodeRuntime(Path("kimi"))
+    env = {"KIMI_SHARE_DIR": str(tmp_path / "kimi-test")}
+    recorded = []
+    first = WorkerSession(None, recorded.append, "task")
+    cmd = worker.build_command("work", tmp_path, [])
+    worker._configure_worker_session(cmd, first, env)
+    cwd = first.private_directory()
+    if provider == "pi":
+        assert "--no-session" not in cmd and cmd[cmd.index("--session-dir") + 1] == str(cwd)
+        worker._observe_worker_session(json.dumps({"type": "session", "id": str(uuid4())}), first)
+        target = cwd / f"time_{recorded[0]}.jsonl"
+    else:
+        assert cmd[cmd.index("--work-dir") + 1] == str(cwd)
+        assert cmd[cmd.index("--session") + 1] == recorded[0]
+        key = hashlib.md5(str(cwd).encode(), usedforsecurity=False).hexdigest()
+        target = Path(env["KIMI_SHARE_DIR"]) / "sessions" / key / recorded[0] / "context.jsonl"
+        target.parent.mkdir(parents=True)
+    again = WorkerSession(recorded[0], recorded.append, "task")
+    with pytest.raises(ValueError, match="unavailable"):
+        worker._configure_worker_session(worker.build_command("resume", tmp_path, []), again, env)
+    target.write_text("{}\n")
+    cmd = worker.build_command("resume", tmp_path, [])
+    worker._configure_worker_session(cmd, again, env)
+    assert cmd[cmd.index("--session") + 1] == (str(target) if provider == "pi" else recorded[0])
+    if provider == "pi":
+        worker._observe_worker_session(json.dumps({"type": "session", "id": recorded[0]}), again)
+    assert recorded == [recorded[0]] * 2
+    with pytest.raises(ValueError, match="private worker directory"):
+        WorkerSession(recorded[0], recorded.append, "other").private_directory()
+    again.close()
+    assert not cwd.exists()

@@ -7,14 +7,44 @@ from pathlib import Path
 from typing import Any
 
 from mac_system.agents.ds_models import ds_model_name, effective_channel
-from mac_system.agents.runtime import _McpOnlyCliRuntime
+from mac_system.agents.runtime import _McpOnlyCliRuntime, try_parse_json
 from mac_system.config import Settings
 
 
 class DshWorker(_McpOnlyCliRuntime):
     provider_name = "dsh"
+    supports_worker_resume = True
     isolated_without_mcp = True
     materializes_worktree_changes = False
+
+    def _configure_worker_session(self, cmd, session, env):
+        cwd = session.private_directory()
+        # DSH's headless runner requires the original cwd and a persistence
+        # backend. The MCP patch and launch profile remain in the disposable home.
+        path = Path(env["DSH_HOME"]) / "profiles/mac-worker/cordis.patch.yml"
+        profile = json.loads(path.read_text())
+        plugins = profile[0]["insert"]
+        # Use the headless reader without a search index, as in dsh-base.
+        state = {
+            "session-persistence-jsonl": {"root": str(cwd / "sessions")},
+            "session-query-sqlite": {"path": ":memory:", "openAt": "never"},
+            "session-checkpoint-policy": {},
+        }
+        plugins[2:2] = [{"id": name, "name": "@deepseek-ai/dsh-" + name, "config": config}
+                        for name, config in state.items()]
+        if session.resume_id:
+            runner = next(entry for entry in plugins if entry["id"] == "headless")
+            runner["config"]["sessionId"] = "session-" + session.resume_id
+        path.write_text(json.dumps(profile), encoding="utf-8")
+        return cwd
+
+    def _observe_worker_session(self, line, session):
+        event = try_parse_json(line)
+        if event and event.get("type") == "session":
+            identity = event.get("sessionId") or ""
+            if not identity.startswith("session-") or event.get("cwd") != str(session.private_directory()):
+                raise ValueError("Unexpected DSH worker session")
+            session.started(identity.removeprefix("session-"))
 
     def __init__(self, settings: Settings):
         binary = settings.dsh_bin.expanduser()

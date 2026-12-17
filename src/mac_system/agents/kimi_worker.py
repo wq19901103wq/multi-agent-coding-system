@@ -7,11 +7,13 @@ compatibility.
 """
 
 import ast
+import hashlib
 import json
 import os
 import re
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from mac_system.agents.kimi_runtime import kimi_mcp_options
 from mac_system.agents.runtime import (
@@ -23,6 +25,23 @@ from mac_system.agents.runtime import (
 
 class KimiCodeRuntime(_McpOnlyCliRuntime):
     provider_name = "kimi_code"
+    supports_worker_resume = True
+
+    def _configure_worker_session(self, cmd, session, env):
+        # Kimi scopes --session to --work-dir and will silently create a
+        # new conversation if the old context is absent. Require it on resume.
+        cwd = session.private_directory()
+        if session.resume_id:
+            key = hashlib.md5(str(cwd).encode(), usedforsecurity=False).hexdigest()
+            context = Path(env["KIMI_SHARE_DIR"]) / "sessions" / key / session.resume_id / "context.jsonl"
+            if not context.is_file() or not context.stat().st_size:
+                raise ValueError("Kimi worker session context unavailable")
+        identity = session.resume_id or str(uuid4())
+        cmd[cmd.index("--work-dir") + 1] = str(cwd)
+        cmd.extend(["--session", identity])
+        # In print mode the caller assigns the ID, as in the Kimi Wire adapter.
+        session.started(identity)
+        return cwd
 
     def _process_env(self, runtime_env: dict[str, str] | None) -> dict[str, str]:
         if not runtime_env or "worker_home" not in runtime_env:

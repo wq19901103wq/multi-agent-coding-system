@@ -373,3 +373,94 @@ async def test_mac_submission_size_does_not_limit_concurrent_workers(root_contex
         for i, task in enumerate(tasks):
             result = await send(f"get-{i}", action="result", task_name=task["task_name"], wait_seconds=5)
             assert result["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("graceful", [True, False])
+async def test_codex_worker_resumes_exact_thread_and_unsubmitted_draft(root_context, router, monkeypatch, graceful):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from mac_system.core import root_agent as root
+    from mac_system.core.root_sessions import recover_interrupted_external_agents
+    from mac_system.agents import runtime
+
+    session, engine = root_context
+    workspace, _, _ = _dispatch_fixture(root_context, "codex", None)
+    (workspace / "draft.txt").write_text("original\n")
+    engine.runtime = router
+    project = engine.service.require_project("proj-root")
+    history = engine.store.begin_turn(project.id, user_request="write").active_history_round_id
+    engine.store.set_turn(project.id, turn_id="turn", status="running")
+    _, dispatch = engine._delegation_tools(project)
+    tasks, calls = set(), []
+    saved = asyncio.Event()
+    native = "123e4567-e89b-12d3-a456-426614174000"
+    monkeypatch.setattr(runtime._DetachedToolProcessGuard, "poll", lambda _: [])
+    observe = runtime.WorkerSession.started
+
+    def capture(self, identity):
+        observe(self, identity)
+        saved.set()
+
+    monkeypatch.setattr(runtime.WorkerSession, "started", capture)
+
+    async def spawn(*cmd, cwd, env, **kwargs):
+        path = Path(cwd) / "draft.txt"
+        assert "--ephemeral" not in cmd and "--last" not in cmd
+        assert cmd[cmd.index("-s") + 1] == "workspace-write"
+        assert cmd[cmd.index("--model") + 1] == LUNA
+        assert cmd[cmd.index("-C") + 1] == cwd
+        proc = SimpleNamespace(stdout=asyncio.StreamReader(), stderr=asyncio.StreamReader(),
+                               returncode=0, pid=0, wait=AsyncMock(return_value=0))
+        proc.stderr.feed_eof()
+        proc.stdout.feed_data((json.dumps({"type": "thread.started", "thread_id": native}) + "\n").encode())
+        if not calls:
+            assert "resume" not in cmd and path.read_text() == "original\n"
+            path.write_text("part one\n")
+        else:
+            assert cmd[-3:-1] == ("resume", native) and "finish only what remains" in cmd[-1]
+            assert calls[0][0] == cwd and calls[0][1] != env["MAC_MCP_TOKEN"]
+            assert path.read_text() == "part one\n"
+            path.write_text("part one\npart two\n")
+            proc.stdout.feed_data(b'{"type":"item.completed","item":{"type":"agent_message","text":"done"}}\n'
+                                  b'{"type":"turn.completed"}\n')
+            proc.stdout.feed_eof()
+        calls.append((cwd, env["MAC_MCP_TOKEN"]))
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    await dispatch.handler({"action": "start", "tasks": [_job("draft", "codex", "draft.txt")]},
+                           ToolContext("thread", "turn", "start", dispatch.name, tasks))
+    await asyncio.wait_for(saved.wait(), 5)
+    session.expire_all()
+    job = engine.store.get_agent(project.id, "draft")
+    assert job.status == "running" and job.native_session_id == native
+    running = job.result
+    handle = root._RootHandle(None, asyncio.get_running_loop(), "codex", shutdown_round_id=history)
+    monkeypatch.setitem(root._ROOT_THREADS, project.id, handle)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    monkeypatch.delitem(root._ROOT_THREADS, project.id)
+    session.expire_all()
+    if not graceful:
+        # Only the pre-cancellation database image and private directory survive a hard exit.
+        job.status, job.result = "running", running
+        session.commit()
+        assert recover_interrupted_external_agents(session) == [job.id]
+    assert Path(calls[0][0]).exists()
+    engine.store.set_turn(project.id, turn_id="turn2", status="running")
+    recovery = _DispatchRecovery("thread", history)
+    _, restored = engine._delegation_tools(project, recovery=recovery)
+    recovery.start("thread", "turn2")
+    try:
+        reply = await restored.handler({"action": "result", "task_name": "draft", "wait_seconds": 5},
+                                       ToolContext("thread", "turn2", "collect", restored.name))
+        assert reply["success"], reply
+        assert "-original\n+part one\n+part two" in reply["results"][0]["patch"]
+        assert (workspace / "draft.txt").read_text() == "original\n"
+        assert len(calls) == 2 and not Path(calls[0][0]).exists()
+        session.expire_all()
+        assert job.native_session_id == native and job.result["resume"]["attempt"] == 1
+    finally:
+        await recovery.close()

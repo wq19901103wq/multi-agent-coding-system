@@ -134,6 +134,9 @@ def _fingerprint(mode: int, content: bytes) -> dict:
 
 
 class _WorkingCopy:
+    keep_for_restart = False
+    reopened = False
+
     def __init__(self, directory: Path, workspace: Path, paths: list[str], parent: _WorkingCopy | None):
         self.path = directory / "work"
         self.path.mkdir()
@@ -146,6 +149,39 @@ class _WorkingCopy:
         self.empty_creations: list[str] = []
         self.base: dict[str, dict | None] = {name: None for name in paths}
         self.base.update({str(name): _fingerprint(*entry) for name, entry in self._before.items()})
+
+    def checkpoint(self) -> dict:
+        """Only host-owned fingerprints go in SQLite. Unsubmitted edits stay private."""
+        info = self.path.parent.stat()
+        digest = hashlib.sha256()
+        for name, (mode, content_hash) in sorted(self._other.items()):
+            digest.update(os.fsencode(name) + b"\0" + mode.to_bytes(4, "big") + content_hash)
+        return {"directory": str(self.path.parent), "device": info.st_dev, "inode": info.st_ino,
+                "base": self.base, "other": digest.hexdigest()}
+
+    @classmethod
+    def reopen(cls, saved: dict, source: Path, paths: list[str]) -> _WorkingCopy:
+        """Rebuild the *original* diff base, never treating a draft as the baseline."""
+        directory = Path(saved["directory"])
+        info = directory.lstat()
+        if (directory.parent != Path(tempfile.gettempdir()).resolve()
+                or not directory.name.startswith(("mac-write-", "mac-read-"))
+                or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or (info.st_dev, info.st_ino) != (saved["device"], saved["inode"])):
+            raise ValueError("Private worker directory changed during restart")
+        copy = cls.__new__(cls)
+        copy.reopened = True
+        copy.path = directory / "work"
+        copy._declared = set(paths)
+        copy.empty_creations = []
+        copy.base = saved["base"]
+        copy._before = {}
+        if set(copy.base) != copy._declared or _stage_base(source, None, copy.base, originals=copy._before):
+            raise ValueError("Worker source changed during restart")
+        _, copy._other = _inventory(copy.path, copy._declared)
+        if copy.checkpoint() != saved:
+            raise ValueError("Changes outside declared write_paths during restart")
+        return copy
 
     async def read_file(self, path: str, offset: int = 0) -> dict:
         """Read a bounded UTF-8 excerpt of an inventoried snapshot file."""
@@ -270,7 +306,7 @@ class _WorkingCopy:
         return patch
 
 
-def _stage_base(source: Path, dest: Path | None, base: dict) -> list[str]:
+def _stage_base(source: Path, dest: Path | None, base: dict, *, originals=None) -> list[str]:
     """Compare declared files safely. Stage only when a trial tree is requested."""
     conflicts = []
     remaining = _MAX_FILES
@@ -290,6 +326,8 @@ def _stage_base(source: Path, dest: Path | None, base: dict) -> list[str]:
                 if remaining < 0 or _fingerprint(info.st_mode, content) != expected:
                     conflicts.append(path)
                     continue
+                if originals is not None:
+                    originals[Path(path)] = (info.st_mode, content)
                 if dest is None:
                     continue
                 target = dest / path
@@ -432,10 +470,19 @@ async def _offload(fn, *args):
 
 
 @asynccontextmanager
-async def isolated_workspace(workspace: Path, write_paths: list[str], *, parent: _WorkingCopy | None = None):
+async def isolated_workspace(workspace: Path, write_paths: list[str], *, parent: _WorkingCopy | None = None,
+                             checkpoint: dict | None = None):
     paths = normalize_write_paths(write_paths) if write_paths else []
-    directory = tempfile.TemporaryDirectory(prefix="mac-write-" if paths else "mac-read-")
+    copy = None
+    if checkpoint:
+        copy = await _offload(_WorkingCopy.reopen, checkpoint, parent.path if parent else workspace, paths)
+        directory = copy.path.parent
+    else:
+        directory = Path(tempfile.mkdtemp(prefix="mac-write-" if paths else "mac-read-")).resolve()
     try:
-        yield await _offload(_WorkingCopy, Path(directory.name).resolve(), workspace, paths, parent)
+        if copy is None:
+            copy = await _offload(_WorkingCopy, directory, workspace, paths, parent)
+        yield copy
     finally:
-        await asyncio.to_thread(directory.cleanup)
+        if not copy or not copy.keep_for_restart:
+            await asyncio.to_thread(shutil.rmtree, directory)

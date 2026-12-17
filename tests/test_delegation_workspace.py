@@ -268,3 +268,24 @@ async def test_apply_reviewed_rejects_unsafe_files(repo):
     assert (repo / "outside").read_text() == "old\n"
     with pytest.raises(ValueError, match="Protected"):
         await apply_reviewed(repo, item["patch"], {".codex/a": None}, {".codex/a": {}})
+
+
+@pytest.mark.asyncio
+async def test_resumed_workspace_requires_same_directory_base_and_allowed_files(repo):
+    import shutil
+    async with isolated_workspace(repo, ["draft.txt"]) as work:
+        checkpoint = work.checkpoint()
+        work.write_file("draft.txt", "in progress")
+        work.keep_for_restart = True
+    try:
+        for invalid in (dict(checkpoint, inode=0), dict(checkpoint, other="changed")):
+            with pytest.raises(ValueError):
+                async with isolated_workspace(repo, ["draft.txt"], checkpoint=invalid):
+                    pytest.fail("unexpected access")
+        (repo / "draft.txt").write_text("new user edit")
+        with pytest.raises(ValueError, match="source changed"):
+            async with isolated_workspace(repo, ["draft.txt"], checkpoint=checkpoint):
+                pytest.fail("unexpected overwrite")
+        assert (repo / "draft.txt").read_text() == "new user edit"
+    finally:
+        shutil.rmtree(work.path.parent)

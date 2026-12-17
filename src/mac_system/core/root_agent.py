@@ -57,7 +57,7 @@ from mac_system.agents.lead_adapters import (
 )
 from mac_system.agents.ds_models import DS_PROVIDERS, is_quota_failure, is_vision_failure
 from mac_system.agents.process_lifecycle import snapshot_host_execution, host_execution_has_exited
-from mac_system.agents.runtime import AgentRuntime
+from mac_system.agents.runtime import AgentRuntime, WorkerSession
 from mac_system.config import Settings, load_agent_config
 from mac_system.core.lock_manager import ProjectLockManager, get_default_lock_manager
 from mac_system.core.provider_status import (
@@ -1016,7 +1016,7 @@ def _recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
 
 
 def _restart_dispatch_budget(saved: dict, requested: int, limit: int, parent_deadline: float | None) -> dict:
-    """An interrupted worker loses its private copy. Budget one fresh attempt within both caps."""
+    """Charge work before the interruption against the existing service and parent limits."""
     now = time()
     remaining = saved["expires"] - now
     if remaining <= 0 or requested > limit:
@@ -4590,7 +4590,20 @@ class RootAgentEngine:
                             catalog = self._delegation_catalog(project.id, context, current)
                             if row.access not in catalog.get(row.provider, ()):
                                 raise ValueError("原执行者或权限已不可用")
+                            profile = self.runtime.provider_profiles().get(row.provider) or {}
+                            # A CLI may report a fixed default but accept no model argument.
+                            # Check that default without forging an explicit selection.
+                            if call.get("model") and not profile.get("models"):
+                                if call["model"] != worker_model(row.provider, profile, self.settings):
+                                    raise ValueError("原子任务的默认模型已变化")
+                                call.pop("model")
                             self._resolve_worker_model(row.provider, call.get("model"))
+                            if row.native_session_id and not self.runtime.can_resume_worker(row.provider):
+                                raise ValueError("原执行者已不支持恢复该会话")
+                            if data.get("cloud") and data["cloud"] != billing_cloud(
+                                self.settings, row.provider, profile={**profile, "model": data.get("model")}
+                            ):
+                                raise ValueError("原子任务的云渠道已变化")
                             if call["requires"] and not set(call["requires"]).issubset(
                                     self.runtime.delegation_tools_for(row.provider)):
                                 raise ValueError("原执行者已不支持任务所需的工具")
@@ -4604,6 +4617,8 @@ class RootAgentEngine:
                                 with Session(self.bind) as writer:
                                     # Atomically consume this interruption once, before launching.
                                     retry = {**data, "resume": renewed}
+                                    if "model" not in call:
+                                        retry.pop("model", None)
                                     retry.pop("interrupted")
                                     retry.pop("error", None)
                                     changed = writer.execute(update(AgentSession).where(
@@ -4654,7 +4669,9 @@ class RootAgentEngine:
                                "Consider whole deliverables for parallel work before splitting one.")
             if rows:
                 recovery.restore = restore
-                recovery.prompt += _recovery_job_prompt(rows, fresh_copy=scope is not None)
+                recovery.prompt += _recovery_job_prompt(
+                    rows, fresh_copy=scope is not None and not (scope.snapshot and scope.snapshot.reopened)
+                )
 
         async def delegate(arguments, context):
             reply = await dispatch(arguments, context)
@@ -4737,18 +4754,23 @@ class RootAgentEngine:
         return tools
 
     @staticmethod
+    def _worker_restarting(project_id, round_id):
+        with _ROOT_THREADS_GUARD:
+            handle = _ROOT_THREADS.get(project_id)
+            return bool(handle and round_id and handle.shutdown_round_id == round_id
+                        and handle.stop_round_id != round_id)
+
+    @staticmethod
     def _finish_interrupted_agent(session, row, cancelled, reason):
         data = dict(row.result)
         round_id = data.get("resume", {}).get("round")
-        with _ROOT_THREADS_GUARD:
-            handle = _ROOT_THREADS.get(row.project_id)
-            if (cancelled and handle and round_id and handle.shutdown_round_id == round_id
-                    and handle.stop_round_id != round_id and not data.get("cancelled")):
-                data["interrupted"] = True
-                data["resume"] = {**data["resume"], "interrupted_at": time()}
-                reason = "服务重启中断了子任务"
-            elif cancelled:
-                data["cancelled"] = True
+        if (cancelled and not data.get("cancelled")
+                and RootAgentEngine._worker_restarting(row.project_id, round_id)):
+            data["interrupted"] = True
+            data["resume"] = {**data["resume"], "interrupted_at": time()}
+            reason = "服务重启中断了子任务"
+        elif cancelled:
+            data["cancelled"] = True
         RootSessionStore(session).update_agent(row, status="failed", latest_message=reason, result=data)
 
     def _available_external_providers(self, project: Project) -> set[str]:
@@ -4942,6 +4964,7 @@ class RootAgentEngine:
                                    f" · 续跑时限 {effective_limit} 秒")
             if resume:
                 lineage["resume"] = resume
+            native_id = agent.native_session_id if resume and resume["attempt"] else None
             if previous := agent.result.get("retry_of"):
                 lineage["retry_of"] = previous
             tool_store.update_agent(
@@ -5009,6 +5032,7 @@ class RootAgentEngine:
 
                         paths = tuple(arguments["write_paths"])
                         snapshot = delegated.snapshot
+                        checkpoint = (resume or {}).get("snapshot")
                         if snapshot:
                             workspace = snapshot.path
                         # Writers already have a private copy. Use the same disposable
@@ -5018,13 +5042,51 @@ class RootAgentEngine:
                                   and (bool(paths) or self.runtime.uses_verification_shell(provider)))
                         read_files = ("read_files" in arguments.get("requires", ())
                                       and self.runtime.uses_mcp_reader(provider))
-                        if paths or verify or read_files:
+                        if paths or verify or read_files or checkpoint:
                             from mac_system.agents.delegation_workspace import isolated_workspace
 
                             snapshot = await stack.enter_async_context(
-                                isolated_workspace(workspace, list(paths), parent=snapshot)
+                                isolated_workspace(workspace, list(paths), parent=snapshot, checkpoint=checkpoint)
                             )
                             workspace = snapshot.path
+                            if resume and not resume["attempt"]:
+                                # Bind the host's original base before granting the worker access.
+                                resume = {**resume, "snapshot": snapshot.checkpoint()}
+                                tool_store.update_agent(agent, status="running", latest_message=initial_activity,
+                                                        result={**agent.result, "resume": resume})
+
+                                def retain_interrupted_copy(exc_type, exc, traceback):
+                                    if isinstance(exc, asyncio.CancelledError):
+                                        snapshot.keep_for_restart = self._worker_restarting(project.id, resume["round"])
+
+                                stack.push(retain_interrupted_copy)
+                        if resume and self.runtime.can_resume_worker(provider):
+                            def save_worker_id(session_id):
+                                with Session(self.bind) as db:
+                                    saved = db.execute(update(AgentSession).where(
+                                        AgentSession.id == agent.id, AgentSession.status == "running",
+                                        AgentSession.result["spawn_tool_call_id"].as_string() == tool_call_id,
+                                        AgentSession.native_session_id == native_id,
+                                    ).values(native_session_id=session_id))
+                                    if saved.rowcount != 1:
+                                        raise RuntimeError("Worker attempt is no longer current")
+                                    db.commit()
+
+                            native = WorkerSession(native_id, save_worker_id, agent.id)
+                            options["worker_session"] = native
+
+                            def close_worker_session(exc_type, exc, traceback):
+                                if (not isinstance(exc, asyncio.CancelledError) or resume["attempt"]
+                                        or not native.confirmed or not self._worker_restarting(project.id, resume["round"])):
+                                    native.close()
+
+                            stack.push(close_worker_session)
+                            if native_id:
+                                message = (
+                                    "MAC restarted. Resume the same assignment in this session. "
+                                    "Check existing work first and finish only what remains. "
+                                    "Use the current tools and do not repeat completed actions.\n" + message
+                                )
                         child = _DispatchScope(
                             budget=delegated.budget, parent_id=agent.id,
                             parents=(*delegated.parents, arguments["claim_id"]),

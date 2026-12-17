@@ -16,7 +16,7 @@ from typing import Any
 from mac_system.agents import openrouter, verification_shell
 from mac_system.agents.ds_models import is_quota_failure
 from mac_system.agents.runtime import (
-    AgentRuntimeResult, _ProcessRuntime, _ACTIVE_PROCESSES, _ACTIVE_PROCESS_LOCK,
+    AgentRuntimeResult, WorkerSession, _ProcessRuntime, _ACTIVE_PROCESSES, _ACTIVE_PROCESS_LOCK,
     _DetachedToolProcessGuard, _STREAM_READER_LIMIT, normalize_optional_nulls,
     parse_json_output, scan_output_files, strip_ansi, summarize_tool_input,
     try_parse_json, validate_agent_output,
@@ -169,6 +169,7 @@ class ClaudeCodeRuntime(_ProcessRuntime):
     def _scan_output_files(self, worktree: Path) -> list[Path]:
         return scan_output_files(worktree)
 
+    supports_worker_resume = True
     delegation_access = frozenset({"read_only", "workspace_write"})
     verification_via_mcp = verification_shell.AVAILABLE
     delegation_tools = ("read_files", "shell") if verification_via_mcp else ("read_files",)
@@ -338,6 +339,7 @@ class ClaudeCodeRuntime(_ProcessRuntime):
         max_tool_calls: int | None = None,
         preferred_provider: str | None = None,
         *, mcp_endpoint: dict | None = None,
+        worker_session: WorkerSession | None = None,
     ) -> AgentRuntimeResult:
         # Write system prompt to temp file
         with tempfile.NamedTemporaryFile(
@@ -361,6 +363,7 @@ class ClaudeCodeRuntime(_ProcessRuntime):
                 runtime_env=runtime_env,
                 max_tool_calls=max_tool_calls,
                 mcp_endpoint=mcp_endpoint,
+                worker_session=worker_session,
             )
         finally:
             try:
@@ -384,17 +387,23 @@ class ClaudeCodeRuntime(_ProcessRuntime):
         max_tool_calls: int | None = None,
         preferred_provider: str | None = None,
         *, mcp_endpoint: dict | None = None,
+        worker_session: WorkerSession | None = None,
     ) -> AgentRuntimeResult:
         # Claude's native Edit/Write accept absolute paths. A delegated writer
         # edits through the worker's private, path-scoped MCP endpoint only.
         writer = bool(mcp_endpoint and set(allowed_tools) == {"Read", "Edit", "Write", "Bash"})
         if mcp_endpoint and not writer and set(allowed_tools) != {"Read"}:
             raise ValueError("Unsupported Claude delegation permissions")
+        if worker_session is not None and not mcp_endpoint:
+            raise ValueError("Claude worker sessions require MCP delegation")
         cmd = self._build_command(
             system_prompt_file=system_prompt_file,
             allowed_tools=["Read"] if mcp_endpoint else allowed_tools,
             readonly_dirs=readonly_dirs,
         )
+        resume_id = getattr(worker_session, "resume_id", None)
+        if resume_id is not None:
+            cmd.extend(["--resume", resume_id])
 
         def _result_output_files() -> list[Path]:
             # A read-only turn cannot have materialized artifacts. Recursively
@@ -604,7 +613,15 @@ class ClaudeCodeRuntime(_ProcessRuntime):
                     "EVENT %s (task=%s)", event_type, task_id,
                 )
 
-                if event_type == "assistant":
+                if (
+                    worker_session is not None
+                    and event_type == "system"
+                    and event.get("subtype") == "init"
+                ):
+                    session_id = event.get("session_id")
+                    if session_id:
+                        worker_session.started(session_id)
+                elif event_type == "assistant":
                     msg = event.get("message", {})
                     content = msg.get("content", [])
                     if isinstance(content, dict):
@@ -716,6 +733,11 @@ class ClaudeCodeRuntime(_ProcessRuntime):
                         cost_info=extract_cost_info(result_event),
                         tool_calls=tool_calls,
                         failure=api_failure,
+                    )
+                if worker_session and not worker_session.confirmed:
+                    return AgentRuntimeResult(
+                        False, None, [], logs, extract_cost_info(result_event), tool_calls,
+                        failure={"provider": "claude_code", "message": "Claude worker session ID missing"},
                     )
                 raw_result = str(result_event.get("result", "") or "")
                 if output_schema is None:

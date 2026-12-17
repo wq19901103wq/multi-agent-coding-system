@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import importlib
 import json
 import logging
@@ -15,6 +16,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from uuid import UUID
 
 import psutil
 from jsonschema import RefResolver
@@ -371,6 +373,50 @@ class AgentRuntimeResult:
     raw_result: str | None = None
 
 
+@dataclass
+class WorkerSession:
+    """Identity of one delegated CLI, never a project or a 'last session' lookup."""
+    resume_id: str | None
+    save: Callable[[str], None]
+    task_id: str = ""
+    confirmed: bool = field(default=False, init=False)
+    _directory: Path | None = field(default=None, init=False)
+
+    def __post_init__(self):
+        if self.resume_id is not None:
+            self.resume_id = str(UUID(self.resume_id))
+
+    def started(self, native_id: str) -> None:
+        if not isinstance(native_id, str) or str(UUID(native_id)) != native_id:
+            raise ValueError("Invalid worker session identity")
+        if self.resume_id and native_id != self.resume_id:
+            raise ValueError("Worker resumed an unexpected session")
+        if not self.confirmed:
+            self.save(native_id)
+            self.resume_id = native_id
+            self.confirmed = True
+
+    def private_directory(self) -> Path:
+        """Stable cwd for directory-scoped CLIs. Keep per-launch MCP secrets elsewhere."""
+        if self._directory is None:
+            if not self.task_id:
+                raise ValueError("Missing worker task identity")
+            name = hashlib.sha256(self.task_id.encode()).hexdigest()
+            path = Path(tempfile.gettempdir()).resolve() / ("mac-session-" + name)
+            if not self.resume_id:
+                path.mkdir(mode=0o700)
+            if (path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid()
+                    or path.stat().st_mode & 0o077):
+                raise ValueError("Missing or invalid private worker directory")
+            self._directory = path
+        return self._directory
+
+    def close(self):
+        if self._directory is not None:
+            shutil.rmtree(self._directory)
+            self._directory = None
+
+
 class AgentRuntime(ABC):
     # Runtime capability used by the Orchestrator's Coder artifact contract.
     # Production runtimes execute filesystem tools in the task worktree. Test
@@ -382,6 +428,10 @@ class AgentRuntime(ABC):
     delegation_tools: tuple[str, ...] = ()
     verification_via_mcp = False
     read_via_mcp = False
+    supports_worker_resume = False
+
+    def can_resume_worker(self, provider: str) -> bool:
+        return self.supports_worker_resume
 
     def uses_mcp_reader(self, provider: str) -> bool:
         return self.read_via_mcp
@@ -525,6 +575,12 @@ class _JsonLineCliRuntime(_ProcessRuntime):
     def _configure_mcp(self, cmd: list[str], env: dict[str, str], endpoint: dict) -> None:
         raise ValueError("This runtime has no MCP transport")
 
+    def _configure_worker_session(self, cmd: list[str], session: WorkerSession, env: dict) -> Path | None:
+        raise ValueError("This runtime has no native worker sessions")
+
+    def _observe_worker_session(self, line: str, session: WorkerSession) -> None:
+        raise ValueError("This runtime has no native worker sessions")
+
     async def execute(
         self,
         agent_type: str,
@@ -543,6 +599,7 @@ class _JsonLineCliRuntime(_ProcessRuntime):
         max_tool_calls: int | None = None,
         preferred_provider: str | None = None,
         *, mcp_endpoint: dict | None = None,
+        worker_session: WorkerSession | None = None,
     ) -> AgentRuntimeResult:
         prompt = task_prompt
         if system_prompt:
@@ -568,11 +625,14 @@ class _JsonLineCliRuntime(_ProcessRuntime):
         env = self._process_env(runtime_env)
         if mcp_endpoint:
             self._configure_mcp(cmd, env, mcp_endpoint)
+        cwd = worktree
+        if worker_session:
+            cwd = self._configure_worker_session(cmd, worker_session, env) or worktree
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=str(worktree),
+            cwd=str(cwd),
             env=env,
             limit=_STREAM_READER_LIMIT,
             start_new_session=os.name != "nt",
@@ -629,6 +689,8 @@ class _JsonLineCliRuntime(_ProcessRuntime):
                     if not clean.strip():
                         continue
                     stdout_lines.append(clean)
+                    if worker_session and not worker_session.confirmed:
+                        self._observe_worker_session(clean, worker_session)
                     if progress_callback or max_tool_calls is not None:
                         line_text, line_tools, _, _ = self.parse_events([clean])
                         if (
@@ -702,6 +764,8 @@ class _JsonLineCliRuntime(_ProcessRuntime):
             final_text, tool_calls, cost_info, provider_error = self.parse_events(
                 stdout_lines
             )
+            if worker_session and not worker_session.confirmed and not provider_error and proc.returncode == 0:
+                provider_error = "Worker did not confirm its session identity"
             logs = stdout_text + ("\n--- stderr ---\n" + stderr_text if stderr_text else "")
             if provider_error or proc.returncode != 0 or not (final_text or "").strip():
                 diagnostic = None
@@ -797,7 +861,10 @@ class _McpOnlyCliRuntime(_JsonLineCliRuntime):
         runtime_env: dict[str, str] | None = None, max_tool_calls: int | None = None,
         preferred_provider: str | None = None,
         *, mcp_endpoint: dict | None = None,
+        worker_session: WorkerSession | None = None,
     ) -> AgentRuntimeResult:
+        if worker_session and not mcp_endpoint:
+            raise ValueError("Managed worker sessions require MCP delegation")
         if mcp_endpoint is None and not self.isolated_without_mcp:
             return await super().execute(
                 agent_type, task_prompt, system_prompt, workspace, worktree, context_files,
@@ -822,7 +889,7 @@ class _McpOnlyCliRuntime(_JsonLineCliRuntime):
                 agent_type, task_prompt, system_prompt, Path(home), Path(home), [],
                 output_schema, [], [], timeout_seconds, task_id, progress_callback,
                 runtime_env={"worker_home": home}, max_tool_calls=max_tool_calls if mcp_endpoint else 0,
-                mcp_endpoint=mcp_endpoint,
+                mcp_endpoint=mcp_endpoint, worker_session=worker_session,
             )
         # Raw events can include private reasoning, file contents and transport details.
         result.logs = "" if result.success else redact_text(result.logs.split("\n")[-1])
@@ -905,6 +972,9 @@ class RuntimeRouter(AgentRuntime):
 
     def uses_mcp_reader(self, provider: str) -> bool:
         return getattr(self.providers[provider], "read_via_mcp", False)
+
+    def can_resume_worker(self, provider: str) -> bool:
+        return getattr(self.providers[provider], "supports_worker_resume", False)
 
     def uses_verification_shell(self, provider: str) -> bool:
         return getattr(self.providers[provider], "verification_via_mcp", False)

@@ -27,6 +27,23 @@ class PiRuntime(_JsonLineCliRuntime):
     """
 
     provider_name = "pi"
+    supports_worker_resume = True
+
+    def _configure_worker_session(self, cmd, session, env):
+        directory = session.private_directory()
+        cmd.remove("--no-session")
+        cmd[1:1] = ["--session-dir", str(directory)]
+        if session.resume_id:
+            # Pi accepts partial UUIDs and searches globally. Use only the exact local file.
+            files = list(directory.glob(f"*_{session.resume_id}.jsonl"))
+            if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+                raise ValueError("Pi worker session unavailable")
+            cmd[1:1] = ["--session", str(files[0])]
+
+    def _observe_worker_session(self, line, session):
+        event = try_parse_json(line)
+        if event and event.get("type") == "session":
+            session.started(event.get("id"))
 
     def __init__(
         self,
