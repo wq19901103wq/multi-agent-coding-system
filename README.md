@@ -442,20 +442,25 @@ Owner 是与执行 Agent 隔离的用户项目代理，不是 Coordinator、Revi
 | Claude Code | 官方 SDK 保留原生会话，原生问题与审批映射到飞书卡片 | `/agent claude` |
 | DeepSeek Harness | 官方 ACP profile，支持持久会话、取消和一次性审批 | `/agent dsh` |
 
-`/agent` 查看当前项目执行助手，切换须等当前轮空闲。切换后会由目标后端开启原生会话。
+`/agent` 查看当前项目执行助手。切换可随时提交，运行中的项目会在下一轮生效。切换后由目标后端开启原生会话。
 `/agents` 查看可单独调用的外部 CLI 及其可用性。外部调用有独立的命令、认证和会话，
 项目执行助手仍负责原项目的进度和最终汇报。 [后端、渠道与模型的配置关系](docs/architecture.md#agent--渠道--模型-关系)
 
 MAC 派工默认使用独立会话。派工助手在 `list_agents` 里查看每个接单助手的
-`profile.models`，每个助手最多列两个模型原名。`profile.model` 是默认值。
-用户指定模型时按指定项执行，否则派工助手可按任务需要在 `delegate_tasks`
-的单项任务中填写 `model`。省略时沿用默认模型，同助手重试省略时保留上次选择。
-Codex 派工默认用 `gpt-6.2-sol`，需要更强推理能力时可选 `gpt-6.3-astra`。
-这两个原生模型 ID 由 `agent_config.json` 的 `runtimes.codex.model` 和
-`alternate_model` 指定，独立于 Codex 自身的默认模型。
-只有一个合适的型号时省略 `alternate_model`。Kimi 派工使用 `kimi-code/k3.1-pro`，
-本机 Kimi CLI 需要先通过原生 `/model` 同步到这个型号。Pi 仅供外部任务使用，
-沿用本机 Pi 支持的 `deepseek-v4-flash`。
+`profile.models`，其中 `profile.model` 是日常派工的默认型号。
+用户指定助手或模型时尊重其选择。其他任务优先选能胜任的低成本模型。
+复杂任务可在 `delegate_tasks` 的单项任务中填写 `model`，不额外调用模型判断难度。
+新任务省略时采用默认模型，同助手重试省略时保留上次选择。默认模型受限时不自动升级。
+
+| 派工助手 | 日常默认 | 高难度任务选项 |
+| --- | --- | --- |
+| Codex | `gpt-6-luna` | 复杂编码用 `gpt-6.2-sol`，极难推理用 `gpt-6.3-astra` |
+| Kimi | `kimi-code/kimi-for-coding` | `kimi-code/k3.1-pro` |
+| Claude Code、DSH | 火山 Flash 1214 | 沿用已配置的 Flash |
+| Pi | `deepseek-v4-flash` | 沿用 Flash |
+
+在 `agent_config.json` 使用 `model` 设置默认值，`alternate_models` 列出其他可选型号，兼容单项 `alternate_model`。
+主助手和 Owner 使用独立配置。OpenRouter 免费入口须主动选择，派工不会自动跨云发送项目内容。
 
 Claude Code 和 DSH 的 Flash 派工按各自的接口地址匹配 `worker_models_by_endpoint`。
 火山方舟 Coding 接口只提供一个派工候选 `deepseek-v4-1-flash-1214-261214`。

@@ -14,7 +14,7 @@ from mac_system.models import AgentSession
 from tests.test_root_agent import _dispatch_fixture, _job, root_context
 
 
-SOL, ASTRA = "gpt-6.2-sol", "gpt-6.3-astra"
+LUNA, SOL, ASTRA = "gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"
 FLASH, PRO = "deepseek-v4-flash", "deepseek-v4-pro"
 ARK = "https://ark.cn-beijing.volces.com/api/coding"
 ARK_FLASH = "deepseek-v4-1-flash-1214-261214"
@@ -37,8 +37,10 @@ def router(tmp_path):
 @pytest.mark.asyncio
 async def test_worker_models_are_native_names_on_the_configured_route(router, tmp_path, monkeypatch):
     profiles = router.provider_profiles()
-    assert profiles["codex"]["models"] == [SOL, ASTRA]
-    assert profiles["kimi_code"]["models"] == ["kimi-code/k3.1-pro"]
+    assert profiles["codex"]["models"] == [LUNA, SOL, ASTRA]
+    assert profiles["kimi_code"]["models"] == ["kimi-code/kimi-for-coding", "kimi-code/k3.1-pro"]
+    assert router.resolve_worker_model("kimi_code") == "kimi-code/kimi-for-coding"
+    assert router.resolve_worker_model("codex", SOL) == SOL
     assert profiles["pi"]["models"] == [FLASH]
     for name in ("claude_code", "dsh"):
         assert profiles[name]["models"] == [ARK_FLASH]
@@ -96,7 +98,8 @@ async def test_models_isolated_parallel_rejected_before_reservation_and_visible(
     engine.runtime = router
     evidence = roster({}, ToolContext("thread", "turn", "lookup", "list_agents"))
     profiles = {a["id"]: a["profile"] for a in evidence["agents"]}
-    assert profiles["codex"]["model"] == SOL and profiles["codex"]["models"] == [SOL, ASTRA]
+    assert "lowest-cost" in evidence["selection_guidance"]
+    assert profiles["codex"]["model"] == LUNA and profiles["codex"]["models"] == [LUNA, SOL, ASTRA]
     first = _job("first", "codex")
     second = dict(_job("second", "codex"), model=ASTRA)
     for invalid in (PRO, "gpt-6.1-sol", "high", "--model", "astra"):
@@ -117,14 +120,14 @@ async def test_models_isolated_parallel_rejected_before_reservation_and_visible(
     monkeypatch.setattr(type(router.providers["codex"]), "execute", run)
     result = await send("parallel", first, second)
     assert result["success"], result
-    assert [r["message"] for r in result["results"]] == [SOL, ASTRA]
-    assert [r["model"] for r in result["results"]] == [SOL, ASTRA]
+    assert [r["message"] for r in result["results"]] == [LUNA, ASTRA]
+    assert [r["model"] for r in result["results"]] == [LUNA, ASTRA]
     session.expire_all()
     for row in session.exec(select(AgentSession)):
         assert row.result["model"] == calls[row.id]
         step = engine._progress["proj-root"].agent_executions["external:" + row.id]
         assert step.model == calls[row.id]
-    assert router.providers["codex"].model == SOL
+    assert router.providers["codex"].model == LUNA
 
 
 @pytest.mark.asyncio
@@ -193,11 +196,11 @@ async def test_quota_settles_attempt_and_hides_only_rejected_model(root_context,
     assert unusable_backend(session, "claude_code", "volcengine", ARK_FLASH)
     assert not unusable_backend(session, "claude_code", "deepseek", ARK_FLASH)
     assert not unusable_backend(session, "claude_code", "volcengine", PRO)
-    record_backend_status(session, "codex", None, "quota_exhausted", model=SOL)
+    record_backend_status(session, "codex", None, "quota_exhausted", model=LUNA)
     for entries in [roster({}, ctx)["agents"], (await engine._list_external_agents(project, {}, ctx))["providers"]]:
         profiles = {item["id"]: item["profile"] for item in entries}
         assert "claude_code" not in profiles
-        assert profiles["codex"]["models"] == [ASTRA]
+        assert profiles["codex"]["models"] == [SOL, ASTRA]
         assert profiles["codex"]["model"] is None
     for task in [dict(_job("again", "claude_code"), retry_of="attempt"), _job("other", "codex")]:
         with pytest.raises(ValueError, match="Model unavailable"):

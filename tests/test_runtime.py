@@ -16,13 +16,13 @@ from mac_system.agents.runtime import (
 from mac_system.config import load_agent_config
 
 
-def test_configured_external_codex_uses_sol(tmp_path):
+def test_configured_external_codex_uses_luna(tmp_path):
     config = load_agent_config(Path(__file__).resolve().parents[1] / "agent_config.json")
     runtime = CodexRuntime(Path("/usr/bin/codex"), config["runtimes"]["codex"]["model"])
 
     command = runtime.build_command("read-only check", tmp_path, ["Read"])
 
-    assert command[command.index("--model") + 1] == "gpt-6.2-sol"
+    assert command[command.index("--model") + 1] == "gpt-6-luna"
 
 
 def test_optional_nulls_are_omitted_without_changing_required_values():

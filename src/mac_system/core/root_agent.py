@@ -829,13 +829,17 @@ def _compact_text(value: Any, *, limit: int = 4_000) -> str | None:
     return f"{value[:half]}\n... [output compacted] ...\n{value[-half:]}"
 
 
-_SELECTION_GUIDANCE = "Honor the user’s named assignee. Otherwise choose a suitable available agent."
+_SELECTION_GUIDANCE = (
+    "Honor the user's explicit agent and model. Otherwise prefer the lowest-cost capable agent "
+    "and its default model. Reserve premium models for unusually difficult tasks. "
+    "If the default is unavailable, do not silently upgrade."
+)
 
 _WORKER_MODEL_FIELD = {
     "type": "string", "minLength": 1,
     "description": (
         "Optional exact ID from this assignee's profile.models. Use profile.model by default. "
-        "Honor the user's choice. Choose the alternative only if the task benefits from it. "
+        "Honor the user's choice. Prefer low cost. Only upgrade for genuinely complex work. "
         "Same-assignee retries retain the prior model when omitted."
     ),
 }

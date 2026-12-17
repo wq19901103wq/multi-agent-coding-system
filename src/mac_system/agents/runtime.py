@@ -1105,10 +1105,14 @@ def build_agent_runtime(settings: Any, agent_config: dict[str, Any]) -> AgentRun
         worker.model, alternate = ds_worker_models(
             settings, name, worker.model, agent_config.get("worker_models_by_endpoint", {})
         )
-        alternate = runtime_cfg.get(name, {}).get("alternate_model") or alternate
+        config = runtime_cfg.get(name, {})
+        alternatives = config.get("alternate_models", [config.get("alternate_model") or alternate])
+        if not isinstance(alternatives, list):
+            raise ValueError(f"Expected alternate_models to be a list for {name}")
         models = [worker.model]
-        if isinstance(alternate, str) and alternate.strip() and alternate.strip() != worker.model:
-            models.append(alternate.strip())
+        for choice in alternatives:
+            if isinstance(choice, str) and choice.strip() and choice.strip() not in models:
+                models.append(choice.strip())
         provider_profiles[name].update(model=worker.model, models=models)
     return RuntimeRouter(
         providers,
