@@ -2032,6 +2032,7 @@ def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
     for phrase in (
         "只有建议权", "本轮完整汇报", "本轮汇报中的一项具体事实", "旧 Owner 结论和未选的选项",
         "只有用户明确选中 execute", "record_only 只记录选择", "后续普通查询不能恢复已暂停的工作",
+        "不要用 record_only 代替执行选项",
         "至少两处不同真人消息或选择", "不得写入 project_policy_observations",
         "即使正确原则已存在也要指明替换关系", "不要为了显得考虑全面而批量重读旧汇报",
         "被测对象就是已对齐的当前候选", "对象跑错、条件不可比或数据泄漏",

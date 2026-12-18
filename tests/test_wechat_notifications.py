@@ -503,6 +503,8 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
         choice = queue_wechat_reminder(service, project_id="p", event_key="decision:choice", decision_id="choice")
         await retry_wechat_reminder(service, choice)
         assert "2. 继续" in requests[-1]
+        if kind == "record_only":
+            assert "2. 继续【仅记录】" in requests[-1]
     if kind == "changed":
         question.options = list(reversed(opts))
         service.session.commit()
@@ -585,6 +587,8 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
     bridge.update_card.assert_awaited_once()
     original, card = bridge.update_card.await_args.args
     assert original == target and "微信已作答" in str(card) and "继续" in str(card)
+    if owner:
+        assert ("未启动新任务" if kind == "record_only" else "已提交执行") in str(card["body"])
     assert "button" not in str(card) and "submit_selected_options" not in str(card)
     if kind == "embedded":
         assert "原始报告" in str(card)

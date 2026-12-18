@@ -126,7 +126,10 @@ def choice_for(service, account, notice) -> Choice | None:
     lines = [f"MAC · {p.name or p.id}  #{code}", prompt]
     for n, (label, option) in enumerate(zip(labels, options), 1):
         detail = option.get("description")
-        lines.append(f"{n}. {label}" + (f"（{detail}）" if detail else ""))
+        effect = ""
+        if decision_id:
+            effect = {"execute": "【执行】", "record_only": "【仅记录】"}.get(option.get("action"), "")
+        lines.append(f"{n}. {label}{effect}" + (f"（{detail}）" if detail else ""))
     lines.append("长按这条消息，点「引用」后回复选项数字。只有这一题时，也可以直接回数字。")
     text = "\n".join(lines)
     if len(text.encode()) > 1800 or redact_text(text) != text:

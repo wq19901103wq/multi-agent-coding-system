@@ -3306,6 +3306,7 @@ async def test_owner_choice_button_updates_card_and_continues_root(ctx):
     assert ctx.bridge.updates == []
     assert "你的选择" in str(ctx.bridge.cards[-1][2])
     assert "优先稳定性" in str(ctx.bridge.cards[-1][2])
+    assert "已提交执行" in ctx.bridge.cards[-1][2]["config"]["summary"]["content"]
     assert ctx.orchestrator.scheduled[-1][0] == project.id
     assert ctx.orchestrator.visible_requests[-1] == "我选择：优先稳定性"
 
@@ -3353,6 +3354,9 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
         status="advice" if kind == "advice" else "requires_user",
         chat_id="oc-chat",
     )
+    buttons = [node for node in _card_nodes(card) if node.get("tag") == "button"]
+    assert [b["text"]["content"] for b in buttons] == ["执行 · 采纳建议", "仅记录 · 暂不采纳"]
+    assert [b["behaviors"][0]["value"]["option_key"] for b in buttons] == ["采纳建议", "暂不采纳"]
     message_id = await deliver_card(
         ctx.service,
         ctx.bridge,
@@ -3393,6 +3397,10 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
     assert stored.user_override == "暂不采纳"
     assert "queued_user_input" not in stored.answer_payload
     assert len(ctx.orchestrator.scheduled) == before
+    receipt = ctx.bridge.cards[-1][2]
+    assert "未启动新任务" in str(receipt["body"])
+    assert "未启动新任务" in receipt["config"]["summary"]["content"]
+    assert "已按你的选择继续" not in str(receipt)
 
 
 @pytest.mark.asyncio
@@ -3438,6 +3446,7 @@ async def test_owner_choice_execution_survives_receipt_failure_and_retry(ctx, mo
         NotificationOutbox.dedupe_key == f"project-owner-choice-receipt:{decision.id}",
     )).one()
     assert receipt.status == "failed"
+    assert "已提交执行" in str(receipt.payload["card"]["body"])
     assert await retry_notification(ctx.service, ctx.bridge, receipt)
     assert receipt.status == "sent"
     await handle_card_action(ctx, action)

@@ -852,6 +852,7 @@ async def _update_project_decision_card(
                 "outcome": owner_outcome,
                 "decision": owner_decision,
                 "decision_id": decision.id,
+                "execution_status": decision.execution_status,
                 "options": (
                     list(decision.options or [])
                     if decision.status == "requires_user"
@@ -2491,6 +2492,7 @@ async def handle_card_action(
                     impact=updated.impact,
                     reversible=updated.reversible,
                     status="resolved_by_user",
+                    execution_status=updated.execution_status,
                     actor_model=updated.actor_model,
                     actor_usage=updated.actor_usage,
                     actor_duration_seconds=updated.actor_duration_seconds,

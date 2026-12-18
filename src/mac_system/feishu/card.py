@@ -109,46 +109,10 @@ def _append_owner_review(
     decision_id = str(owner_review.get("decision_id") or "").strip()
     chat_id = owner_review.get("chat_id")
     chat_type = str(owner_review.get("chat_type") or "p2p")
-    visible_options = [
-        {
-            "label": str(item.get("label") or "").strip()[:80],
-            "description": str(item.get("description") or "").strip()[:240],
-        }
-        for item in (owner_review.get("options") or [])
-        if isinstance(item, dict) and str(item.get("label") or "").strip()
-    ]
-    if outcome in {"advise", "require_user"} and decision_id and visible_options:
-        for index, option in enumerate(visible_options):
-            if option["description"]:
-                elements.append(
-                    {
-                        "tag": "markdown",
-                        "content": (
-                            f"**{format_card_markdown(option['label'])}**："
-                            f"{format_card_markdown(option['description'])}"
-                        ),
-                    }
-                )
-            elements.append(
-                {
-                    "tag": "button",
-                    "text": _plain_text(option["label"]),
-                    "type": "primary_filled" if index == 0 else "default",
-                    "behaviors": [
-                        {
-                            "type": "callback",
-                            "value": {
-                                "approval_id": decision_id,
-                                "decision_id": decision_id,
-                                "action": "select_owner_option",
-                                "option_key": option["label"],
-                                "chat_id": chat_id,
-                                "chat_type": chat_type,
-                            },
-                        }
-                    ],
-                }
-            )
+    if outcome in {"advise", "require_user"} and decision_id:
+        _append_owner_options(elements, owner_review.get("options"), decision_id, chat_id, chat_type)
+    elif outcome == "resolved_by_user":
+        elements.append({"tag": "markdown", "content": _owner_choice_receipt(owner_review.get("execution_status"))})
     if (
         outcome == "decide"
         and decision_id
@@ -173,6 +137,49 @@ def _append_owner_review(
                 ],
             }
         )
+
+
+def _owner_choice_receipt(execution_status: str | None) -> str:
+    if execution_status in {"user_queued", "submitted"}:
+        return "已提交执行"
+    if execution_status == "not_applicable":
+        return "仅记录了你的选择，未启动新任务"
+    return "已收到你的选择"
+
+
+def _append_owner_options(elements, options, decision_id, chat_id, chat_type):
+    first = True
+    for item in options or ():
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()[:80]
+        if not label:
+            continue
+        description = str(item.get("description") or "").strip()[:240]
+        if description:
+            elements.append({
+                "tag": "markdown",
+                "content": f"**{format_card_markdown(label)}**：{format_card_markdown(description)}",
+            })
+        # Keep the original option key for callbacks from either channel.
+        prefix = {"execute": "执行 · ", "record_only": "仅记录 · "}.get(item.get("action"), "")
+        elements.append({
+            "tag": "button",
+            "text": _plain_text(prefix + label),
+            "type": "primary_filled" if first else "default",
+            "behaviors": [{
+                "type": "callback",
+                "value": {
+                    "approval_id": decision_id,
+                    "decision_id": decision_id,
+                    "action": "select_owner_option",
+                    "option_key": label,
+                    "chat_id": chat_id,
+                    "chat_type": chat_type,
+                },
+            }],
+        })
+        first = False
 
 
 def build_project_decision_card(
@@ -210,13 +217,11 @@ def build_project_decision_card(
         "awaiting_adjustment": "等待你说明要怎么调整",
         "adjustment_requested": "已收到你的调整要求",
         "application_failed": "决定未能应用，已改为询问你",
-        "resolved_by_user": "已按你的选择继续",
+        "resolved_by_user": _owner_choice_receipt(execution_status),
         "expired": "原问题已经失效",
         "superseded": "这项决定已被后续决定替代",
         "advice": "这是一条建议，等待你的选择",
     }.get(status, "AI 决策记录")
-    if status == "resolved_by_user" and via_wechat:
-        status_text = "已通过微信提交"
     primary_label = (
         "建议"
         if status == "advice"
@@ -281,50 +286,10 @@ def build_project_decision_card(
             _progress_panel("···", evidence_rows, expanded=details_expanded)
         )
 
-    visible_options = [
-        {
-            "label": str(item.get("label") or "").strip()[:80],
-            "description": str(item.get("description") or "").strip()[:240],
-        }
-        for item in (options or [])
-        if isinstance(item, dict) and str(item.get("label") or "").strip()
-    ]
-    if status in {"requires_user", "advice"} and visible_options:
+    if status in {"requires_user", "advice"} and options:
         elements.append({"tag": "hr"})
-        elements.append(
-            {"tag": "markdown", "content": "**请选择一项**"}
-        )
-        for index, option in enumerate(visible_options):
-            if option["description"]:
-                elements.append(
-                    {
-                        "tag": "markdown",
-                        "content": (
-                            f"**{format_card_markdown(option['label'])}**："
-                            f"{format_card_markdown(option['description'])}"
-                        ),
-                    }
-                )
-            elements.append(
-                {
-                    "tag": "button",
-                    "text": _plain_text(option["label"]),
-                    "type": "primary_filled" if index == 0 else "default",
-                    "behaviors": [
-                        {
-                            "type": "callback",
-                            "value": {
-                                "approval_id": decision_id,
-                                "decision_id": decision_id,
-                                "action": "select_owner_option",
-                                "option_key": option["label"],
-                                "chat_id": chat_id,
-                                "chat_type": chat_type,
-                            },
-                        }
-                    ],
-                }
-            )
+        elements.append({"tag": "markdown", "content": "**请选择一项**"})
+        _append_owner_options(elements, options, decision_id, chat_id, chat_type)
 
     agent_rows = [
         f"Project Owner{f' · {actor_model}' if actor_model else ' · 模型未报告'}"
@@ -362,17 +327,18 @@ def build_project_decision_card(
                 ],
             }
         )
+    summary_label = {
+        "advice": "AI 建议",
+        "requires_user": "需要你选择",
+        "resolved_by_user": status_text,
+    }.get(status, "AI 已替你决定")
     summary = re.sub(
         r"\s+",
         " ",
         re.sub(
             r"[`*_#>\[\]]",
             "",
-            (
-                f"{project_name} "
-                f"{'AI 建议' if status == 'advice' else '需要你选择' if status == 'requires_user' else '你的选择' if status == 'resolved_by_user' else 'AI 已替你决定'} "
-                f"{decision}"
-            ),
+            f"{project_name} {summary_label} {decision}",
         ),
     ).strip()[:500]
     return {
