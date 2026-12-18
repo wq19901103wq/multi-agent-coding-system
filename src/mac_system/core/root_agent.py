@@ -295,6 +295,10 @@ _RESET_WAIT_SECONDS = 30.0
 _STOP_PROVIDER_SECONDS = 15.0
 
 
+class _TaskSuperseded(Exception):
+    """A user action won before the automatic request reached its provider."""
+
+
 class ProjectResetError(ProjectLeadRuntimeError):
     """Input was not accepted because explicit reset superseded it."""
 
@@ -2711,6 +2715,13 @@ class RootAgentEngine:
                     return self._recovery_target(project, recovery_thread_id, round_id) is not None
                 return self._can_failover(project.id)
 
+            def check_assignment():
+                self.session.refresh(project)
+                self.session.refresh(durable)
+                if (durable.active_history_round_id != round_id
+                        or not self.service.claimed_task_active(project, durable)):
+                    raise _TaskSuperseded()
+
             root.handoff_available = handoff_available
             try:
                 # An exhausted thread with no saved jobs continues with empty
@@ -2718,15 +2729,17 @@ class RootAgentEngine:
                 if recovery and (text or recovery.restore):
                     text += recovery.prompt
                 if task_continuation:
-                    self.session.refresh(project)
-                    self.session.refresh(durable)
-                    if (durable.active_history_round_id != round_id
-                            or not self.service.claimed_task_active(project, durable)):
-                        return interrupted_handoff()
+                    check_assignment()
+                    root.before_turn_start = check_assignment
                 result = await root.run_turn(text)
+            except _TaskSuperseded:
+                await self._release_root(project.id, root)
+                return interrupted_handoff()
             except ProjectLeadRuntimeError as exc:
                 runtime_error, result = exc, None
             finally:
+                if task_continuation:
+                    root.before_turn_start = None
                 root.handoff_available = None
                 if recovery:
                     timing.dispatch_recovery = None

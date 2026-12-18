@@ -252,6 +252,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
             try:
                 await self.report_turn(events)
                 async with self._input_lock:
+                    self.check_turn_start()
                     await self._send_input(text)
                 while True:
                     # A native result ends the prompt. Give the CLI a short

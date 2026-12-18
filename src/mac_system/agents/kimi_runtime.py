@@ -163,6 +163,7 @@ class KimiWireThread(ProjectLeadRuntime):
                     return False
                 # No await before stdin.write. Interrupts after the write
                 # must cancel the provider's turn instead.
+                self.check_turn_start()
                 self._prompt_start = None
             if self._process is None or self._process.returncode is not None:
                 raise KimiWireError("Kimi process is not running")

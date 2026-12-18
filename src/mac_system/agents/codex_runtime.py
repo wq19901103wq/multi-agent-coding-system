@@ -1702,6 +1702,8 @@ class CodexAppServerThread(ProjectLeadRuntime):
             raise AppServerProtocolError("Codex app-server is not running")
         data = json.dumps(dict(message), ensure_ascii=False, separators=(",", ":"))
         async with self._write_lock:
+            if message.get("method") == "turn/start":
+                self.check_turn_start()
             process.stdin.write((data + "\n").encode("utf-8"))
             await process.stdin.drain()
 

@@ -9,6 +9,7 @@ import httpx
 import pytest
 from sqlmodel import Session, select
 
+from mac_system.agents.codex_runtime import CodexAppServerThread
 from mac_system.api import main
 from mac_system.core import root_agent as root
 from mac_system.core.notification_service import deliver_card, retry_notification
@@ -284,6 +285,52 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
                 assert await retry_notification(ProjectService(drain), bridge, item) == "original-report"
             bridge.update_card.assert_awaited_once()
             assert "已安排续做" in str(bridge.update_card.await_args.args[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["pause", "message"])
+async def test_automatic_request_cancelled_at_native_write_lock(root_context, monkeypatch, tmp_path, change):
+    session, engine = root_context
+    project = engine.service.require_project("proj-root")
+    row = engine.store.set_native_thread(project.id, "thread")
+    session.add(ProjectOwnerReview(
+        id="source", project_id=project.id, request_item_id="source",
+        status="completed", outcome="advise", continue_execution=True,
+        input_payload={"claimed_task": {"source_ref": "source:instruction:1",
+                                        "binding": engine.service.task_binding(project, row)}},
+    ))
+    engine.store.begin_turn(project.id, user_request="旧续办", request_origin="task_continuation")
+    recover_interrupted_native_turns(session)
+    runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
+    runtime.thread_id = "thread"
+    runtime.close = AsyncMock()
+    stdin = SimpleNamespace(write=Mock(side_effect=AssertionError("old prompt written")), drain=AsyncMock())
+    runtime._process = SimpleNamespace(stdin=stdin)
+    monkeypatch.setattr(engine.lead_runtime_registry, "create", Mock(return_value=runtime))
+    entered = asyncio.Event()
+    send = runtime._send
+    async def waiting(message):
+        assert message["method"] == "turn/start"
+        entered.set()
+        await send(message)
+    monkeypatch.setattr(runtime, "_send", waiting)
+    async with runtime._write_lock:
+        turn = asyncio.create_task(engine.run(project.id, "旧续办", request_origin="system_recovery",
+                                              recovery_thread_id="thread"))
+        await asyncio.wait_for(entered.wait(), 3)
+        if change == "message":
+            assert not await engine.steer(project.id, "先做新任务")
+            root._persist_queued_request(session.get_bind(), project.id, "先做新任务", "human", datetime.utcnow())
+        else:
+            with Session(session.get_bind()) as other:
+                service = ProjectService(other)
+                await service.pause_project(project.id)
+                await service.resume_project(project.id)
+    assert (await asyncio.wait_for(turn, 3)).status == "interrupted"
+    stdin.write.assert_not_called()
+    assert not runtime._pending
+    if change == "message":
+        assert engine.store.ensure(project.id).last_user_request == "先做新任务"
 
 
 @pytest.mark.asyncio

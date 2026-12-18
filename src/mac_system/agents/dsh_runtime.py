@@ -146,6 +146,8 @@ class DshACPThread(ProjectLeadRuntime):
         async with self._write_lock:
             if self._process is None or self._process.returncode is not None:
                 raise ProjectLeadRuntimeError("DSH ACP process is not running")
+            if message.get("method") == "session/prompt":
+                self.check_turn_start()
             self._process.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
             await self._process.stdin.drain()
 

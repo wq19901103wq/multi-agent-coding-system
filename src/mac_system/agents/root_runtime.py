@@ -262,6 +262,13 @@ class ProjectLeadRuntime(ABC):
     # Bound only for the current host turn. Adapters may yield further
     # retries to an eligible backup, but never select or start it.
     handoff_available: Callable[[], bool] | None = None
+    before_turn_start: Callable[[], None] | None = None
+
+    def check_turn_start(self) -> None:
+        """After transport waits, immediately before the first native submission."""
+        check, self.before_turn_start = self.before_turn_start, None
+        if check:
+            check()
 
     async def _host_request(self, request: ApprovalRequest | UserInputRequest) -> JsonObject:
         if self.server_request_handler is None:
