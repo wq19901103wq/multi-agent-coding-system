@@ -85,7 +85,7 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     schedule = Mock()
     monkeypatch.setattr(root, "schedule_root_turn", schedule)
     if interruption == "pause_during_review":
-        async def late_result(**kwargs):
+        async def late_result(_project, **kwargs):
             with Session(session.get_bind()) as other:
                 commands = ProjectService(other)
                 await commands.pause_project(project.id)
