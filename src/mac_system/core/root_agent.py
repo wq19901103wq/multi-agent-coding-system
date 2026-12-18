@@ -687,9 +687,7 @@ def _pending_task_session(service, project, review, pending) -> RootAgentSession
             or latest != review.input_payload.get("history_round_id")
             or not root.native_thread_id or pending["binding"] != service.task_binding(project, root)
             or service.get_pending_question_interaction(project.id)
-            or service.session.exec(select(ProjectDecision.id).where(
-                ProjectDecision.project_id == project.id, ProjectDecision.execution_status == "user_queued",
-            ).limit(1)).first()):
+            or service.has_queued_user_choice(project.id)):
         return None
     return root
 
@@ -1731,11 +1729,18 @@ class RootAgentEngine:
                         recovery = self.store.get_restart_recovery(project_id)
                         if recovery is None or recovery[0] != recovery_thread_id:
                             return
+                        if recovery[2] == "task_continuation":
+                            task_pin = {"expected_thread_id": recovery_thread_id,
+                                        "expected_provider": self.store.settings_view(project).provider}
                     elif request_origin in {"human", "human_aligned"}:
                         # A human message can win the lock before the scheduled restart.
                         # Resume once on the original thread with that message included.
                         # The later startup job sees the consumed marker and exits.
                         interrupted = self.store.get_restart_recovery(project_id)
+                        if interrupted and interrupted[2] == "task_continuation":
+                            # New human input replaces the automatic request.
+                            # Never concatenate it into a human-authorized turn.
+                            interrupted = None
                         if interrupted:
                             recovery_thread_id, previous_request, _, previous_parent = interrupted
                             history = latest_project_human_context(
@@ -2591,7 +2596,7 @@ class RootAgentEngine:
 
     async def _run_with_failover(
         self, project, trigger, progress_state, *, expected_thread_id: str | None = None,
-        expected_provider: str = ASYNC_CARD_PROVIDER,
+        expected_provider: str | None = None,
         recovery_thread_id: str | None = None, resume_on_backup: bool = False,
     ):
         """One host-visible takeover per turn after native recovery is exhausted.
@@ -2603,12 +2608,7 @@ class RootAgentEngine:
         if not pinned_thread_id and (self.store.ensure(project.id).provider_handoff or {}).get("status") != "pending":
             await self._maybe_restore_quota_failover(project)
         durable = self.store.ensure(project.id)
-        task_continuation = durable.last_request_origin == "task_continuation"
-        if recovery_thread_id and task_continuation:
-            # Startup dispatches all interrupted turns as system_recovery.
-            # A claimed assignment remains pinned, including on a second restart.
-            expected_thread_id = recovery_thread_id
-            expected_provider = durable.provider
+        task_continuation = expected_provider is not None or durable.last_request_origin == "task_continuation"
         round_id = durable.active_history_round_id
         handoff = durable.provider_handoff or {}
         # Restart can land between persisting the target and starting its turn.
@@ -2636,7 +2636,7 @@ class RootAgentEngine:
                     if not handoff_round_is_active():
                         return interrupted_handoff()
             provider = self.store.ensure(project.id).provider
-            if expected_thread_id and provider != expected_provider:
+            if expected_thread_id and provider != (expected_provider or ASYNC_CARD_PROVIDER):
                 raise ProjectThreadChangedError("原助手已切换，未向其他助手发送请求。")
             provider_name = self.lead_runtime_registry.display_name(provider)
             if progress_state.root_provider_name != provider_name:
@@ -2720,7 +2720,8 @@ class RootAgentEngine:
                 if task_continuation:
                     self.session.refresh(project)
                     self.session.refresh(durable)
-                    if not self.service.claimed_task_active(project, durable):
+                    if (durable.active_history_round_id != round_id
+                            or not self.service.claimed_task_active(project, durable)):
                         return interrupted_handoff()
                 result = await root.run_turn(text)
             except ProjectLeadRuntimeError as exc:

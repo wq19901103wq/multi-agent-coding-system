@@ -1995,15 +1995,22 @@ class ProjectService:
         return (project.status == "active" and not context.get("auto_recovery_paused")
                 and cancelled < since.isoformat())
 
+    def has_queued_user_choice(self, project_id: str) -> bool:
+        return self.session.exec(select(ProjectDecision.id).where(
+            ProjectDecision.project_id == project_id, ProjectDecision.execution_status == "user_queued",
+        ).limit(1)).first() is not None
+
     def claimed_task_active(self, project: Project, root: RootAgentSession) -> bool:
         """Check the same claim after a slow resume or a service restart."""
         claim = self.session.exec(select(ProjectOwnerReview).where(
             ProjectOwnerReview.project_id == project.id,
             ProjectOwnerReview.input_payload["claimed_task"]["source_ref"].as_string().is_not(None),
         ).order_by(ProjectOwnerReview.created_at.desc()).limit(1)).first()
-        return bool(claim and self.owner_task_active(project, claim.created_at)
+        return bool(claim and root.last_request_origin == "task_continuation"
+                    and self.owner_task_active(project, claim.created_at)
                     and claim.input_payload["claimed_task"]["binding"] == self.task_binding(project, root)
                     and not (project.context or {}).get("queued_user_request_ts")
+                    and not self.has_queued_user_choice(project.id)
                     and self.is_project_owner_enabled(project.id))
 
     def owner_turn_is_current(self, project, review, notice) -> bool:

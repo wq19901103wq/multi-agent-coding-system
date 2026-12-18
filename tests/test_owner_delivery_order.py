@@ -54,7 +54,7 @@ def test_unfinished_task_requires_current_assignment_and_no_user_decision():
     "new_input", "switch", "writer", "claude", "failed_delivery", "steer_after_claim",
     "switch_after_claim", "pause_after_claim", "new_input_after_claim",
     "pause_during_review", "pause_resume_after_claim", "new_task_after_resume",
-    "pause_in_resume", "pause_before_restart",
+    "pause_in_resume", "pause_before_restart", "input_in_resume",
 ])
 async def test_unfinished_task_resumes_only_original_input_once(root_context, monkeypatch, interruption):
     session, engine = root_context
@@ -165,6 +165,15 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
         assert schedule.call_count == (2 if interruption == "restart" else 1)
     runtime = SimpleNamespace(thread_id=None, create_thread=AsyncMock(), close=AsyncMock())
     async def resume(thread_id):
+        if interruption == "input_in_resume":
+            assert not await engine.steer(project.id, "只做新任务")
+            root._persist_queued_request(session.get_bind(), project.id, "只做新任务", "human", datetime.utcnow())
+            with Session(session.get_bind()) as other:
+                recover_interrupted_native_turns(other)
+                assert other.get(Project, project.id).context["queued_user_request_ts"]
+                saved = root.RootSessionStore(other).ensure(project.id)
+                assert (saved.last_request_origin, saved.last_user_request) == ("human", "只做新任务")
+                assert not saved.restart_recovery_pending
         if interruption == "pause_in_resume":
             with Session(session.get_bind()) as other:
                 commands = ProjectService(other)
@@ -229,6 +238,12 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     runtime.create_thread.assert_not_awaited()
     reviewer.assert_awaited_once()
     assert not service.list_recoverable_project_owner_reviews()
+    if interruption == "input_in_resume":
+        runtime.resume_thread.assert_awaited_once_with("thread")
+        run.assert_not_awaited()
+        assert engine.store.ensure(project.id).last_user_request == "只做新任务"
+        assert service.require_project(project.id).context["queued_user_request_ts"]
+        return
     if interruption not in {"pause", "disabled", "switch", "new_input", "writer", "after_claim", "pause_in_resume"}:
         run.assert_awaited_once()
         runtime.resume_thread.assert_awaited_once_with("thread")
@@ -269,6 +284,44 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
                 assert await retry_notification(ProjectService(drain), bridge, item) == "original-report"
             bridge.update_card.assert_awaited_once()
             assert "已安排续做" in str(bridge.update_card.await_args.args[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["direct", "queued", "choice"])
+async def test_human_input_replaces_automatic_recovery_without_inheriting_it(root_context, monkeypatch, kind):
+    session, engine = root_context
+    project = engine.service.require_project("proj-root")
+    row = engine.store.set_native_thread(project.id, "thread")
+    session.add(ProjectOwnerReview(
+        id="source", project_id=project.id, request_item_id="source",
+        status="completed", outcome="advise", continue_execution=True,
+        input_payload={"claimed_task": {"source_ref": "source:instruction:1",
+                                        "binding": engine.service.task_binding(project, row)}},
+    ))
+    engine.store.begin_turn(project.id, user_request="旧续办", request_origin="task_continuation")
+    recover_interrupted_native_turns(session)
+    assert engine.store.get_restart_recovery(project.id)[1] == "旧续办"
+    if kind == "choice":
+        choice = engine.service.create_project_decision(
+            project.id, request_item_id="report:new", native_turn_id="new", question="做什么？",
+            options=[{"label": "新指令", "action": "execute"}], decision="新指令", rationale="", impact="",
+            reversible=True, confidence="high", answer_payload={}, context_refs=[], actor_model="owner",
+            status="requires_user", decision_type="advice",
+        )
+        engine.service.claim_owner_choice(choice.id, "新指令", "user", "feishu", execution_request="新指令")
+        recover_interrupted_native_turns(session)
+        assert engine.store.get_restart_recovery(project.id) == ("thread", "新指令", "human", choice.id)
+        return
+    if kind == "queued":
+        assert engine.store.pend_queued_request(project.id, "新指令")
+        assert not engine.store.get_restart_recovery(project.id)
+    run = AsyncMock(return_value=(SimpleNamespace(thread_id="thread"),
+                                  root.TurnResult("thread", "new", "completed", None, ())))
+    monkeypatch.setattr(engine, "_run_with_failover", run)
+    await engine.run(project.id, "新指令")
+    assert run.await_args.args[1] == "新指令"
+    assert engine.store.ensure(project.id).last_request_origin == "human"
+    assert engine.store.ensure(project.id).last_user_request == "新指令"
 
 
 @pytest.mark.asyncio

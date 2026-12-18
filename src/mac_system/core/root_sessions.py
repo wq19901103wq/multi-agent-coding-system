@@ -519,14 +519,17 @@ class RootSessionStore:
         traffic scheduled this way that never reaches ``begin_turn`` (task
         cancelled, process restart) would otherwise vanish silently.  This
         records the request plus a timestamp so a later recovery scan can
-        pick the project back up.  Only a queued (idle, no active turn)
-        session is stamped; running turns are steered natively instead.
+        pick the project back up. A native turn is steered instead. An
+        automatic remainder that hasn't reached the provider yields to input.
         """
 
         row = self.ensure(project_id)
-        # The interrupted request is still live until its continuation starts.
-        # Do not replace its text or authority with a later queued message.
-        if row.status != "idle" or row.active_turn_id is not None or row.restart_recovery_pending:
+        replacing_task = row.last_request_origin == "task_continuation" and (
+            row.status == "running" or row.restart_recovery_pending
+        )
+        if row.active_turn_id is not None or (
+            not replacing_task and (row.status != "idle" or row.restart_recovery_pending)
+        ):
             return False
         request = str(user_request or "").strip()
         if not request:
@@ -551,8 +554,12 @@ class RootSessionStore:
             self.session.rollback()
             return False
         project = self.session.get(Project, project_id, populate_existing=True)
-        if (project.context or {}).get(PENDING_CONTINUATION):
+        if replacing_task or (project.context or {}).get(PENDING_CONTINUATION):
             self.finish_active_history_round(project_id, status="interrupted", commit=False)
+        if replacing_task:
+            row.status = "idle"
+            row.restart_recovery_pending = False
+            row.last_parent_decision_id = None
         row.last_user_request = request
         row.last_request_origin = "human"
         self.session.add(row)
@@ -995,7 +1002,9 @@ def recover_interrupted_native_turns(session: Session) -> list[str]:
                                              project.workspace_path, root.native_thread_id]):
             continue
         request = queued["text"]
-        if root.restart_recovery_pending or context.get("queued_user_request_ts"):
+        if root.last_request_origin == "task_continuation":
+            RootSessionStore(session).finish_active_history_round(project.id, status="interrupted", commit=False)
+        elif root.restart_recovery_pending or context.get("queued_user_request_ts"):
             prior = root.last_user_request or ""
             if prior and prior != request:
                 request = prior + "\n\n用户已提交的补充选择（请先核对是否已处理）：\n" + request
