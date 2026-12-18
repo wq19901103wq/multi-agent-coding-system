@@ -3396,7 +3396,8 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
 
 
 @pytest.mark.asyncio
-async def test_owner_choice_execution_survives_receipt_failure_and_retry(ctx, monkeypatch):
+@pytest.mark.parametrize("status", ["idle", "running", "waiting_user", "owner_reviewing"])
+async def test_owner_choice_execution_survives_receipt_failure_and_retry(ctx, monkeypatch, status):
     import httpx
     from mac_system.core.notification_service import retry_notification
     from mac_system.models import NotificationOutbox
@@ -3417,6 +3418,7 @@ async def test_owner_choice_execution_survives_receipt_failure_and_retry(ctx, mo
         state="requires_user", decision_id=decision.id, option_key="运行验证",
         extras={}, chat_id="oc-chat", message_id="original",
     )
+    ctx.service.set_execution_status(project.id, status)
     observed = []
 
     async def offline(*args, **kwargs):
@@ -3427,6 +3429,7 @@ async def test_owner_choice_execution_survives_receipt_failure_and_retry(ctx, mo
         patch.setattr(ctx.bridge, "_send_interactive", offline)
         await handle_card_action(ctx, action)
     assert observed == [1]
+    assert not ctx.orchestrator.steered
     clicked = ctx.service.get_project_decision(decision.id)
     assert clicked.user_override == "运行验证"
     assert clicked.execution_status == "user_queued"

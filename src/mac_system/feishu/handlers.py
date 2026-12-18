@@ -741,7 +741,9 @@ async def _deliver_to_root(
         if project.status == "paused":
             await ctx.service.resume_project(project.id, triggered_by="feishu")
         steered = False
-        if project.execution_status in {"running", "owner_reviewing", "waiting_user"}:
+        # An explicit next-step choice is a new task. Queue it behind the
+        # current report so its turn claim commits before any provider I/O.
+        if not parent_decision_id and project.execution_status in {"running", "owner_reviewing", "waiting_user"}:
             steered = await ctx.orchestrator.steer_root_agent(
                 project.id, text, actor_open_id=actor_open_id, visible_request=visible_request,
                 reply_context=reply_context, **thread_binding,
@@ -2432,7 +2434,9 @@ async def handle_card_action(
             f"用户选择：{selected}"
         )
         if not record_only:
-            RootSessionStore(ctx.service.session, default_provider=ctx.service.settings.project_lead_provider).ensure(project.id)
+            RootSessionStore(
+                ctx.service.session, default_provider=ctx.service.settings.project_lead_provider,
+            ).ensure(project.id)
         updated = ctx.service.claim_owner_choice(
             decision.id, selected, action.open_id, ctx.choice_channel,
             message_id=action.message_id, execution_request=None if record_only else request,

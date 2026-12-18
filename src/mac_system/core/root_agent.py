@@ -570,7 +570,9 @@ def schedule_root_turn(
         if project_id in _PROJECT_RESETTING:
             raise ProjectResetError("项目正在重置，请完成后重新发送。")
         scheduled_epoch = _PROJECT_RESET_EPOCH.get(project_id, 0)
-    _persist_queued_request(bind, project_id, trigger, request_origin, scheduled_at)
+    # Explicit choices already have a durable, decision-scoped queue entry.
+    if not parent_decision_id:
+        _persist_queued_request(bind, project_id, trigger, request_origin, scheduled_at)
 
     async def execute_inner() -> None:
         bridge = None
@@ -1621,7 +1623,13 @@ class RootAgentEngine:
                         project_id, expected_thread_id
                     ):
                         raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
+                    if (parent_decision_id and request_origin in {"human", "human_aligned"}
+                            and (reply_context or {}).get("subject_ref") == parent_decision_id):
+                        choice = self.service.get_project_decision(parent_decision_id)
+                        if not choice or choice.project_id != project_id or choice.execution_status != "user_queued":
+                            return
                     if interrupted:
+                        self.service.consume_user_choice(project_id, parent_decision_id)
                         begun = self.store.begin_turn(
                             project_id, user_request=previous_request, request_origin="system_recovery",
                             parent_decision_id=previous_parent,

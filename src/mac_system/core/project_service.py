@@ -1189,8 +1189,8 @@ class ProjectService:
             user_choice_actor=actor, choice_channel=channel, commit=False,
         )
         if execution_request:
-            # Commit the user's input with the winning click, before a steer,
-            # an in-memory scheduling call or a receipt can be interrupted.
+            # Commit the user's input with the winning click, before scheduling
+            # the next turn or sending its receipt.
             project = self.require_project(decision.project_id)
             root = self.session.exec(select(RootAgentSession).where(
                 RootAgentSession.project_id == project.id,
@@ -1205,7 +1205,7 @@ class ProjectService:
         return decision
 
     def consume_user_choice(self, project_id: str, decision_id: str | None) -> None:
-        """A turn start or accepted steer consumes its input in the history commit."""
+        """Consume the choice with the history commit, before starting its turn."""
         if decision_id:
             self.session.execute(update(ProjectDecision).where(
                 ProjectDecision.id == decision_id, ProjectDecision.project_id == project_id,
@@ -1387,8 +1387,6 @@ class ProjectService:
         reply_to = self._history_reply_context(reply_context)
         if reply_to:
             instruction["reply_to"] = reply_to
-        if reply_to.get("subject_type") == "project_decision":
-            self.consume_user_choice(row.project_id, reply_to.get("subject_ref"))
         instructions.append(instruction)
         row.user_instructions = instructions
         row.updated_at = timestamp

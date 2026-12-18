@@ -785,7 +785,7 @@ def test_provider_metrics_separates_task_completion_execution_and_unknown_cost(s
 
 
 @pytest.mark.parametrize("phase", [
-    "idle", "running", "recorded_steer", "started", "stopped", "reset", "rebound", "unbound",
+    "idle", "running", "started", "stopped", "reset", "rebound", "unbound",
 ])
 def test_queued_user_choice_crash_recovery(session, phase):
     store = RootSessionStore(session)
@@ -794,7 +794,7 @@ def test_queued_user_choice_crash_recovery(session, phase):
     root = store.ensure(project.id)
     if phase != "unbound":
         store.set_native_thread(project.id, "thread")
-    if phase in {"running", "recorded_steer"}:
+    if phase == "running":
         store.begin_turn(project.id, user_request="原任务")
         store.set_turn(project.id, turn_id="turn", status="running")
     decision = service.create_project_decision(
@@ -807,11 +807,7 @@ def test_queued_user_choice_crash_recovery(session, phase):
     choice = service.claim_owner_choice(decision.id, "校准", "user", "feishu", execution_request=request)
     assert choice.execution_status == "user_queued"
     assert not service.claim_owner_choice(decision.id, "校准", "user", "wechat", execution_request=request)
-    if phase == "recorded_steer":
-        store.append_history_instruction(project.id, "我选择：校准", reply_context={
-            "subject_type": "project_decision", "subject_ref": decision.id,
-        })
-    elif phase == "started":
+    if phase == "started":
         store.begin_turn(project.id, user_request="我选择：校准", parent_decision_id=decision.id)
     elif phase == "stopped":
         service.cancel_queued_user_choices(project.id)
@@ -825,7 +821,7 @@ def test_queued_user_choice_crash_recovery(session, phase):
             recover_interrupted_native_turns(reopened)
             root = RootSessionStore(reopened).ensure("proj-1")
             assert (root.last_user_request or "").count(request) == int(phase in {"idle", "running", "unbound"})
-            assert root.restart_recovery_pending == (phase in {"idle", "running", "recorded_steer", "started"})
+            assert root.restart_recovery_pending == (phase in {"idle", "running", "started"})
             if phase == "unbound":
                 assert reopened.get(Project, "proj-1").context["queued_user_request_ts"]
             if phase == "running":
