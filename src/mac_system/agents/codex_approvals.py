@@ -33,6 +33,43 @@ def _mcp_tool_approval(params: dict[str, Any]) -> bool:
     )
 
 
+def _one_time_computer_action(params: dict[str, Any]) -> bool:
+    if not _mcp_tool_approval(params):
+        return False
+    meta = params["_meta"]
+    # A trusted JS call can still ask for data, a sensitive confirmation,
+    # or an unrelated action. Never infer a grant for those from the parent.
+    return (
+        meta.get("connector_id") == "computer-use" and meta.get("riskLevel") == "low"
+        and meta.get("codex_request_type", "approval_request") == "approval_request"
+        and all(meta.get(key, False) is False for key in (
+            "codex_requires_user_input", "codex_sensitive_action", "codex_strict_auto_review",
+        ))
+        and set(params["requestedSchema"]) <= {"type", "properties", "required"}
+    )
+
+
+def _manual_mcp_request(params: dict[str, Any]):
+    # Never forward field values, verification challenges or sign-in URLs to chat.
+    label = "链接授权" if params.get("mode") == "url" else "表单或身份验证"
+    choices = {"拒绝本次": "decline", "取消本次请求": "cancel"}
+    question = {
+        "question_id": "approval_decision", "decision_key": "approval_decision",
+        "kind": "blocking", "question": f"MCP 服务请求{label}，请在原服务中处理。",
+        "reason": f"服务：{redact_text(str(params.get('serverName') or '未报告'))}。MAC 不代填数据或打开授权链接。",
+        "options": [{"key": name, "label": name, "description": name} for name in choices],
+        "allow_free_text": False, "sensitivity": "internal",
+    }
+
+    def respond(selected):
+        action = choices.get(selected.get("approval_decision"))
+        if not action:
+            raise ValueError("MCP input requires an explicit decline or cancellation")
+        return {"action": action, "content": None, "_meta": None}
+
+    return [question], respond
+
+
 def _turn_choice(responses):
     return "允许本轮" if responses["允许本轮"]["permissions"] else "拒绝"
 
@@ -65,13 +102,15 @@ def codex_request(
     def describe(provider, changes):
         if not item_id or not callback:
             raise RuntimeError("Native approval request is incomplete")
+        if method == MCP_ELICITATION and not _mcp_tool_approval(params):
+            return _manual_mcp_request(params)
         return _native_approval_spec(method, {**params, "provider": provider}, file_changes=changes)
 
     def authorization(service, project_id):
         if method != MCP_ELICITATION:
             return service.get_native_approval_authorization(project_id, method, params)
         if (mcp_origin is None or not mcp_origin()
-                or params.get("provider", "Codex") != "Codex" or not _mcp_tool_approval(params)):
+                or params.get("provider", "Codex") != "Codex" or not _one_time_computer_action(params)):
             return None
         if not service.is_current_operation(
             project_id, "codex", params.get("threadId"), params.get("turnId"),

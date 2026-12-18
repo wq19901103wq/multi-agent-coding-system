@@ -102,7 +102,7 @@ ADAPTERS["example_cli"] = CodingAgent(
 - 支持运行中追加时，校验当前轮次后提交。协议不支持或明确未提交时，像 DSH 一样抛出 `ProjectLeadRuntimeError`，由宿主将消息排到下一轮。不要返回虚假的成功回执。
 - 支持当前轮完工提醒时实现 `notify_completion(thread_id, turn_id, text)`。只向匹配的活动轮次发送内部状态。没有该接口时，沿用派工工具回执中的 `completion_notices`。
 - 用 `AgentEvent` 和 `TurnResult` 返回公开事件与终态。通过[审批适配层](../src/mac_system/agents/approval_adapter.py)转换原生审批和提问，交给宿主判断授权并展示原卡，再把答复送回原请求。
-- Codex 的 MCP 工具审批复用同一次性授权和回执流程。仅当前主助手会话、当前轮次的 `mcp_tool_call` 空表单可按 `native_once` 返回 `{"action":"accept","content":{},"_meta":null}`。不把请求列出的持久化选项带入答复。验收覆盖重复请求、授权撤回、回执投递失败和断流，见 `tests/test_native_approval.py` 和 `tests/test_root_runtime.py`。 自动放行还需 Codex 的原生工具开始事件确认调用属于内置插件（`@openai-bundled`），且调用 ID、服务、会话和轮次匹配，提交时调用仍有效。来源无法核实时，工具审批留给用户。
+- Codex 的 MCP 工具审批复用同一次性授权和回执流程。仅当前主助手会话、当前轮次的 `mcp_tool_call` 空表单可按 `native_once` 返回 `{"action":"accept","content":{},"_meta":null}`。不把请求列出的持久化选项带入答复。验收覆盖重复请求、授权撤回、回执投递失败和断流，见 `tests/test_native_approval.py` 和 `tests/test_root_runtime.py`。自动放行仅适用于本机内置电脑操作插件发出的低风险请求。Codex 原生调用、主助手会话和轮次须匹配，提交时仍须有效。其他工具审批由用户处理。表单和链接请求仅可手动拒绝或取消，MAC 不采集数据或打开链接。
 - 需要持久工具、累计用量或原生子任务事件时，在同一条登记中传入 `capabilities=LeadCapabilities(...)`，对应字段为 `persistent_tools`、`cumulative_usage`、`native_children`。
 
 ## 独立的 Project Owner 权限

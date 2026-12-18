@@ -1358,11 +1358,11 @@ class CodexAppServerThread(ProjectLeadRuntime):
             approval.task.cancel()
 
     def _mcp_origin(self, params: JsonObject) -> Callable[[], bool] | None:
-        # A remote server controls form metadata. The app-server's prior
-        # item/started event independently identifies the executing plugin.
+        # Codex 0.177.3 forwards ordinary server elicitations too. Only the
+        # bundled local computer-use bridge is trusted to issue nested actions.
         meta = params.get("_meta")
         call_id = meta.get("callId") if isinstance(meta, dict) else None
-        if not isinstance(call_id, str):
+        if not isinstance(call_id, str) or params.get("environmentId") != "local":
             return None
         call = self._bundled_calls.get(call_id)
         if call != (params.get("turnId"), params.get("serverName")):
@@ -1600,8 +1600,9 @@ class CodexAppServerThread(ProjectLeadRuntime):
             if not isinstance(key, str) or not key:
                 return
             self._bundled_calls.pop(key, None)
-            if (method == "item/started" and str(item.get("pluginId")).endswith("@openai-bundled")
-                    and all(isinstance(v, str) and v for v in (server, turn))):
+            if (method == "item/started" and isinstance(turn, str) and turn
+                    and server == "cua_repl" and item.get("tool") == "js"
+                    and item.get("pluginId") == "unified-computer-use@openai-bundled"):
                 self._bundled_calls[key] = (turn, server)
         elif method == "turn/completed":
             self._turn_event_generation += 1

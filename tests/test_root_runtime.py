@@ -3087,9 +3087,10 @@ async def test_native_approval_transport_tracks_live_root_request(
     if method == "mcpServer/elicitation/request":
         request["params"].pop("itemId")
         request["params"].update({
-            "serverName": "browser", "mode": "form", "message": "Allow once?",
+            "serverName": "cua_repl", "environmentId": "local", "mode": "form", "message": "Allow once?",
             "requestedSchema": {"type": "object", "properties": {}},
-            "_meta": {"callId": "native-call", "codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state"},
+            "_meta": {"callId": "native-call", "codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state",
+                      "riskLevel": "low", "connector_id": "computer-use"},
         })
         accept = {"action": "accept", "content": {}, "_meta": None}
         decline = {"action": "decline", "content": None, "_meta": None}
@@ -3106,8 +3107,8 @@ async def test_native_approval_transport_tracks_live_root_request(
                 if method == "mcpServer/elicitation/request":
                     self._feed({"method": "item/started", "params": {
                         "threadId": thread_id, "turnId": "turn-1",
-                        "item": {"type": "mcpToolCall", "id": "native-call", "server": "browser",
-                                 "pluginId": "browser@openai-bundled", "tool": "js"},
+                        "item": {"type": "mcpToolCall", "id": "native-call", "server": "cua_repl",
+                                 "pluginId": "unified-computer-use@openai-bundled", "tool": "js"},
                     }})
                 self._feed(request)
                 if outcome != "subagent":
