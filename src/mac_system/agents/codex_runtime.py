@@ -46,6 +46,7 @@ class _LiveApprovalRequest:
     message: JsonObject
     task: asyncio.Task[None] | None = None
     write_started: bool = False
+    mcp_origin: Callable[[], bool] | None = None
 
 
 logger = logging.getLogger(__name__)
@@ -513,6 +514,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
         # when both become ready in the same loop iteration.
         self._inbound: asyncio.Queue[JsonObject] = asyncio.Queue()
         self._live_approval_requests: dict[int | str, _LiveApprovalRequest] = {}
+        self._bundled_calls: dict[str, tuple[str, str]] = {}
         self._seen_approval_requests: dict[int | str, str] = {}
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
@@ -674,6 +676,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
     async def _close(self) -> None:
         self._discard_approval_requests()
         self._seen_approval_requests.clear()
+        self._bundled_calls.clear()
         if self._native_proxy_recovery_task is not None:
             self._native_proxy_recovery_task.cancel()
         process = self._process
@@ -1354,6 +1357,18 @@ class CodexAppServerThread(ProjectLeadRuntime):
         if approval is not None and approval.task is not None and not approval.write_started:
             approval.task.cancel()
 
+    def _mcp_origin(self, params: JsonObject) -> Callable[[], bool] | None:
+        # A remote server controls form metadata. The app-server's prior
+        # item/started event independently identifies the executing plugin.
+        meta = params.get("_meta")
+        call_id = meta.get("callId") if isinstance(meta, dict) else None
+        if not isinstance(call_id, str):
+            return None
+        call = self._bundled_calls.get(call_id)
+        if call != (params.get("turnId"), params.get("serverName")):
+            return None
+        return lambda: self._bundled_calls.get(call_id) is call
+
     async def _answer_live_approval(self, approval: _LiveApprovalRequest) -> None:
         request_id = approval.message["id"]
         params = approval.message["params"]
@@ -1406,7 +1421,8 @@ class CodexAppServerThread(ProjectLeadRuntime):
             if not is_pending():
                 return
             result = await handler.on_approval(
-                codex_request(approval.message["method"], params), NativeApprovalReply(is_pending, send)
+                codex_request(approval.message["method"], params, mcp_origin=approval.mcp_origin),
+                NativeApprovalReply(is_pending, send),
             )
             if result is not None:
                 await write({"result": result})
@@ -1567,6 +1583,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
         if self.thread_id and event_thread_id and event_thread_id != self.thread_id:
             return
         if method == "turn/started":
+            self._bundled_calls.clear()
             self._turn_event_generation += 1
             self.active_turn_id = _event_turn_id(method, params)
             self._turn_terminal_event.clear()
@@ -1575,11 +1592,23 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 request_id: turn_id for request_id, turn_id in self._seen_approval_requests.items()
                 if turn_id == self.active_turn_id
             }
+        elif method in ("item/started", "item/completed") and self.thread_id == event_thread_id:
+            item = params.get("item") or {}
+            if not isinstance(item, dict) or item.get("type") != "mcpToolCall":
+                return
+            key, server, turn = item.get("id"), item.get("server"), params.get("turnId")
+            if not isinstance(key, str) or not key:
+                return
+            self._bundled_calls.pop(key, None)
+            if (method == "item/started" and str(item.get("pluginId")).endswith("@openai-bundled")
+                    and all(isinstance(v, str) and v for v in (server, turn))):
+                self._bundled_calls[key] = (turn, server)
         elif method == "turn/completed":
             self._turn_event_generation += 1
             completed_turn_id = _event_turn_id(method, params)
             if not self.active_turn_id or completed_turn_id == self.active_turn_id:
                 self.active_turn_id = None
+                self._bundled_calls.clear()
                 if self._mcp is not None:
                     self._mcp.cancel_pending()
                 self._turn_terminal_event.set()
@@ -1729,7 +1758,10 @@ class CodexAppServerThread(ProjectLeadRuntime):
                             ):
                                 continue
                             self._seen_approval_requests[request_id] = params["turnId"]
-                            self._live_approval_requests[request_id] = _LiveApprovalRequest(message)
+                            approval = _LiveApprovalRequest(message)
+                            if message["method"] == MCP_ELICITATION:
+                                approval.mcp_origin = self._mcp_origin(params)
+                            self._live_approval_requests[request_id] = approval
                     else:
                         self._observe_notification(message)
                     await self._inbound.put(message)

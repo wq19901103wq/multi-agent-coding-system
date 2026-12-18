@@ -610,6 +610,28 @@ async def test_legacy_decision_delivery_never_releases_a_turn(root_context, monk
 
 
 @pytest.mark.asyncio
+async def test_context_hint_stays_on_original_when_schema_requires_repost(root_context):
+    _, engine = root_context
+    req = httpx.Request("PATCH", "https://example.invalid")
+    conflict = httpx.HTTPStatusError(
+        "schema", request=req, response=httpx.Response(400, json={"code": 200830}, request=req),
+    )
+    bridge = SimpleNamespace(
+        _send_interactive=AsyncMock(return_value="replacement"),
+        update_card=AsyncMock(side_effect=conflict),
+    )
+    await deliver_card(
+        engine.service, bridge, project_id="proj-root", dedupe_key="review-with-hint",
+        recipient_id="chat", recipient_type="chat_id", intent_type="report",
+        card=root.build_content_card("结果", "保留正文"), update_message_id="original",
+        update_hint="当前会话约 61K tokens",
+    )
+    assert "61K" in str(bridge.update_card.await_args.args[1])
+    replacement = str(bridge._send_interactive.await_args.args[1])
+    assert "保留正文" in replacement and "61K" not in replacement
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["hint", "retry", "failed_review", "new_request"])
 async def test_owner_conclusion_stays_on_report_after_context_hint(root_context, case):
     session, engine = root_context
@@ -631,7 +653,7 @@ async def test_owner_conclusion_stays_on_report_after_context_hint(root_context,
         outcome="decide", decision="保留本轮成果", continue_execution=False,
         input_payload={"report_card": {
             "message_id": "report", "projection_key": "report:turn",
-            "title": "本轮结果", "content": "原汇报正文",
+            "title": "本轮结果", "content": "原汇报正文", "context_hint": "当前会话约 61K tokens",
         }},
     )
     session.add(review)
@@ -639,6 +661,7 @@ async def test_owner_conclusion_stays_on_report_after_context_hint(root_context,
     if case != "hint":
         await engine._deliver_owner_review_status(service, bridge, project, review)
         bridge.update_card.assert_awaited_once()
+        assert "61K" in str(bridge.update_card.await_args.args[1])
     await deliver_card(
         service, bridge, project_id=project.id, dedupe_key="hint",
         recipient_id="chat", recipient_type="chat_id", intent_type="progress",
@@ -662,6 +685,7 @@ async def test_owner_conclusion_stays_on_report_after_context_hint(root_context,
     assert service.get_card_projection("report:turn").provider_message_id == "report"
     card = bridge._send_interactive.await_args.args[1]
     assert card["header"]["title"]["content"] == "本轮结果"
+    assert "61K" not in str(card)
     first, *rest = card["body"]["elements"]
     assert first["content"] == "原汇报正文"
     assert ("审阅超时" if case == "failed_review" else "保留本轮成果") in str(rest)

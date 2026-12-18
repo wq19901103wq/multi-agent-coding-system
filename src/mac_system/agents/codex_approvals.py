@@ -37,7 +37,9 @@ def _turn_choice(responses):
     return "允许本轮" if responses["允许本轮"]["permissions"] else "拒绝"
 
 
-def codex_request(method: str, params: dict[str, Any]) -> UserInputRequest | ApprovalRequest:
+def codex_request(
+    method: str, params: dict[str, Any], *, mcp_origin: Callable[[], bool] | None = None,
+) -> UserInputRequest | ApprovalRequest:
     item_id = str(params.get("itemId") or "").strip()
     if method == "item/tool/requestUserInput":
         return UserInputRequest(item_id, params.get("questions") or [],
@@ -68,7 +70,8 @@ def codex_request(method: str, params: dict[str, Any]) -> UserInputRequest | App
     def authorization(service, project_id):
         if method != MCP_ELICITATION:
             return service.get_native_approval_authorization(project_id, method, params)
-        if params.get("provider", "Codex") != "Codex" or not _mcp_tool_approval(params):
+        if (mcp_origin is None or not mcp_origin()
+                or params.get("provider", "Codex") != "Codex" or not _mcp_tool_approval(params)):
             return None
         if not service.is_current_operation(
             project_id, "codex", params.get("threadId"), params.get("turnId"),

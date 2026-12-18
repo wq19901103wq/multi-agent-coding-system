@@ -6341,6 +6341,7 @@ class RootAgentEngine:
                 projection_service,
                 bridge,
                 dedupe_key=_owner_card_key(review, conclusion),
+                update_hint=report_card.get("context_hint"),
                 owner_review_id=review.id if review.status in {"completed", "failed"} else None,
                 recipient_id=project.feishu_chat_id,
                 recipient_type="chat_id",
@@ -7189,10 +7190,12 @@ class RootAgentEngine:
         notices = []
         for page, chunk in enumerate(chunks, start=1):
             key = f"{prefix}:{page}" if color == "blue" else prefix
+            hint = None
             if page == len(chunks) and hint_day:
-                footer = [*footer, f"当前会话约 {tokens // 1000}K tokens，可能影响速度。新任务可用 /new 开新会话，项目目录不变。"]
+                hint = f"当前会话约 {tokens // 1000}K tokens，可能影响速度。新任务可用 /new 开新会话，项目目录不变。"
             payload = {
-                "card": build_content_card(title, chunk, page=page, total=len(chunks), color=color, footer=footer),
+                "card": build_content_card(title, chunk, page=page, total=len(chunks), color=color,
+                                           footer=[*footer, hint] if hint else footer),
                 "projection_key": key,
                 "subject_type": "root_turn",
                 "subject_id": result.turn_id,
@@ -7208,6 +7211,7 @@ class RootAgentEngine:
                     "content": content,
                     "last_page": chunk,
                     "footer": footer,
+                    "context_hint": hint,
                     "total": len(chunks),
                     "color": color,
                     "user_request": user_request,

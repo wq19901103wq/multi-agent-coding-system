@@ -14,6 +14,7 @@ import mac_system.core.root_agent as root_agent_module
 from mac_system.agents.approval_adapter import operation_approval
 from mac_system.agents.claude_runtime import ClaudeCodeThread, PermissionResultAllow
 from mac_system.agents.codex_approvals import MCP_ELICITATION, codex_request
+from mac_system.agents.codex_runtime import CodexAppServerThread
 from mac_system.agents.dsh_runtime import DshACPThread
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.root_runtime import NativeApprovalHandler, NativeApprovalReply
@@ -46,7 +47,7 @@ def mcp_params():
         "mode": "form", "message": "Allow app access?",
         "requestedSchema": {"type": "object", "properties": {}},
         "_meta": {
-            "codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state",
+            "callId": "call-1", "codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state",
             "tool_params": {"app": "example"}, "persist": ["session", "always"], "riskLevel": "low",
         },
     }
@@ -331,7 +332,7 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
         params.update(availableDecisions=decisions)
     result = await asyncio.wait_for(
         engine._request_native_approval(
-            project_id, codex_request(method, params),
+            project_id, codex_request(method, params, mcp_origin=lambda: True),
             reply=NativeApprovalReply(lambda: True, send),
         ),
         timeout=1,
@@ -509,7 +510,7 @@ async def test_automatic_native_approval_falls_back_to_native_card(
     monkeypatch.setattr(engine.service, "is_project_owner_enabled", lambda _: False)
     monkeypatch.setattr(root_agent_module, "queue_wechat_reminder", remind)
     request = asyncio.create_task(engine._request_native_approval(
-        project_id, codex_request(method, params),
+        project_id, codex_request(method, params, mcp_origin=lambda: True),
         reply=NativeApprovalReply(lambda: True, send),
     ))
     try:
@@ -732,16 +733,28 @@ def test_native_once_excludes_other_scopes(root_context, authorized_native_appro
         ) is None
 
 
-def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized_native_approval):
+def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized_native_approval, tmp_path):
     session, engine = root_context
     pid = authorized_native_approval
     engine.store.set_native_thread(pid, "thread-1")
     engine.store.set_turn(pid, turn_id="turn-1", status="running")
     enable_once(session, pid)
     params = mcp_params()
-    params["serverName"] = "another-server"
-    params["_meta"]["tool_name"] = "inspect"
-    request = codex_request(MCP_ELICITATION, params)
+    runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
+    runtime.thread_id = "thread-1"
+    item = {"type": "mcpToolCall", "server": "cua_repl", "tool": "js", "id": "call-1",
+            "pluginId": "unified-computer-use@openai-bundled"}
+    event = {"threadId": "thread-1", "turnId": "turn-1", "item": item}
+    params["_meta"]["pluginId"] = item["pluginId"]  # server-supplied metadata is insufficient
+    assert codex_request(MCP_ELICITATION, params).authorization(engine.service, pid) is None
+    for change in ({"threadId": "child"}, {"turnId": "prior"},
+                   {"item": {**item, "pluginId": "untrusted@another-market"}},
+                   {"item": {**item, "server": "untrusted"}}, {"item": {**item, "id": "other"}}):
+        runtime._observe_notification({"method": "item/started", "params": {**event, **change}})
+        assert runtime._mcp_origin(params) is None
+    runtime._observe_notification({"method": "item/started", "params": event})
+    origin = runtime._mcp_origin(params)
+    request = codex_request(MCP_ELICITATION, params, mcp_origin=origin)
     assert request.authorization(engine.service, pid)["scope"] == "native_once"
     once = {"action": "accept", "content": {}, "_meta": None}
     session_choice = {**once, "_meta": {"persist": "session"}}
@@ -754,5 +767,9 @@ def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized
         {"_meta": {**params["_meta"], "tool_name": ""}},
         {"requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}},
     ):
-        other = codex_request(MCP_ELICITATION, {**params, **change})
+        other = codex_request(MCP_ELICITATION, {**params, **change}, mcp_origin=origin)
         assert other.authorization(engine.service, pid) is None
+    runtime._observe_notification({"method": "item/completed", "params": event})
+    assert request.authorization(engine.service, pid) is None
+    runtime._observe_notification({"method": "item/started", "params": event})
+    assert request.authorization(engine.service, pid) is None

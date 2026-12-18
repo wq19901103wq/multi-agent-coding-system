@@ -3089,7 +3089,7 @@ async def test_native_approval_transport_tracks_live_root_request(
         request["params"].update({
             "serverName": "browser", "mode": "form", "message": "Allow once?",
             "requestedSchema": {"type": "object", "properties": {}},
-            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state"},
+            "_meta": {"callId": "native-call", "codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state"},
         })
         accept = {"action": "accept", "content": {}, "_meta": None}
         decline = {"action": "decline", "content": None, "_meta": None}
@@ -3103,6 +3103,12 @@ async def test_native_approval_transport_tracks_live_root_request(
                     "id": message["id"],
                     "result": {"turn": {"id": "turn-1"}},
                 })
+                if method == "mcpServer/elicitation/request":
+                    self._feed({"method": "item/started", "params": {
+                        "threadId": thread_id, "turnId": "turn-1",
+                        "item": {"type": "mcpToolCall", "id": "native-call", "server": "browser",
+                                 "pluginId": "browser@openai-bundled", "tool": "js"},
+                    }})
                 self._feed(request)
                 if outcome != "subagent":
                     self._feed(request)
@@ -3187,6 +3193,11 @@ async def test_native_approval_transport_tracks_live_root_request(
     async def on_approval(req, reply):
         root_calls.append((req.request_key, req.turn_id))
         assert reply.is_pending()
+        if method == "mcpServer/elicitation/request":
+            from unittest.mock import Mock
+            service = Mock()
+            service.get_operation_approval_authorization.return_value = {"scope": "native_once"}
+            assert req.authorization(service, "project") == {"scope": "native_once"}
         try:
             if outcome in {"sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain"}:
                 def submit(write):

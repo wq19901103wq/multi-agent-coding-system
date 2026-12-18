@@ -81,6 +81,7 @@ async def deliver_card(
     resolved_by: str | None = None,
     resulting_state: str | None = None,
     owner_review_id: str | None = None,
+    update_hint: str | None = None,
 ) -> str | None:
     """Deliver one card once per stable intent key.
 
@@ -101,6 +102,7 @@ async def deliver_card(
         payload={
             "card": card,
             **({"owner_review_id": owner_review_id} if owner_review_id else {}),
+            **({"update_hint": update_hint} if update_message_id and update_hint else {}),
             "update_message_id": update_message_id,
             "projection_key": projection_key,
             "subject_type": subject_type,
@@ -192,7 +194,14 @@ async def deliver_card(
         for attempt in range(2):
             try:
                 if update_message_id:
-                    await bridge.update_card(update_message_id, card)
+                    # The original page already showed this note. Keep it on
+                    # PATCH only, including on retries that fall back to POST.
+                    patch = card
+                    if hint := claimed.payload.get("update_hint"):
+                        body = card["body"]
+                        note = {"tag": "markdown", "content": hint, "text_size": "notation"}
+                        patch = {**card, "body": {**body, "elements": [*body["elements"], note]}}
+                    await bridge.update_card(update_message_id, patch)
                     message_id = update_message_id
                 else:
                     if not can_post():
@@ -521,6 +530,7 @@ def _reconcile_staged_root_report(
                 "title": report["title"],
                 "content": report["last_page"],
                 "footer": report.get("footer", []),
+                "context_hint": report.get("context_hint"),
                 **({"plain_report": True} if payload.get("plain_report") else {}),
                 "page": report["total"],
                 "total": report["total"],
