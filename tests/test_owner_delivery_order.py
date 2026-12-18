@@ -48,16 +48,23 @@ def test_unfinished_task_requires_current_assignment_and_no_user_decision():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interruption", ["restart", "pause", "disabled", "new_input", "switch"])
+@pytest.mark.parametrize("interruption", [
+    "restart", "before_card", "pause", "disabled", "new_input", "switch", "writer", "claude",
+])
 async def test_unfinished_task_resumes_only_original_input_once(root_context, monkeypatch, interruption):
     session, engine = root_context
     service = engine.service
     project = service.require_project("proj-root")
+    if interruption in {"restart", "before_card"}:
+        project.feishu_chat_id = "chat"
+    if interruption == "claude":
+        engine.store.ensure(project.id, provider="claude_code")
     engine.store.set_native_thread(project.id, "thread")
     request = "整理主表和附表，仅本地交付"
     job = service.ensure_project_owner_review_job(
         project.id, request_item_id="report:tables", native_turn_id="tables",
         title="表格", content="已完成主表，附表尚未整理", user_request=request,
+        report_card={"projection_key": "tables", "message_id": "original-report"},
     )
     round_id = job.input_payload["history_round_id"]
     ref = f"{round_id}:instruction:1"
@@ -71,11 +78,18 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     monkeypatch.setattr(root.ProjectOwner, "review_report", reviewer)
     schedule = Mock()
     monkeypatch.setattr(root, "schedule_root_turn", schedule)
-    await engine._review_delivered_report(
+    report = engine._review_delivered_report(
         project, turn_id="tables", title="表格", content="已完成主表，附表尚未整理",
         user_request=request, history_round_id=round_id, review_id=job.id,
     )
-    schedule.assert_called_once()
+    if interruption == "before_card":
+        monkeypatch.setattr(engine, "_sync_report_owner_review_card", AsyncMock(side_effect=asyncio.CancelledError))
+        with pytest.raises(asyncio.CancelledError):
+            await report
+        schedule.assert_not_called()
+    else:
+        await report
+        schedule.assert_called_once()
     assert not session.exec(select(ProjectDecision)).all()
     assert job.continue_execution and job.status == "completed"
     assert service.list_recoverable_project_owner_reviews() == [job]
@@ -89,27 +103,53 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
         engine.store.set_native_thread(project.id, "different")
     elif interruption == "new_input":
         service.begin_project_history_round(project.id, user_request="先停一下")
-    else:
+    elif interruption in {"restart", "before_card"}:
+        if interruption == "restart":
+            await engine._deliver_owner_review_status(service, None, project, job)
+        schedule_job = Mock()
+        monkeypatch.setattr(root, "_schedule_owner_job", schedule_job)
         with Session(session.get_bind()) as new_session:
             recovered = ProjectService(new_session)
             recovered.cancel_pending_owner_turns()
             new_session.commit()
             [pending] = recovered.list_recoverable_project_owner_reviews()
             root.schedule_project_owner_review(session.get_bind(), engine.runtime, engine.settings, pending.id)
-        assert schedule.call_count == 2
-    run = AsyncMock(return_value=(
-        SimpleNamespace(thread_id="thread"),
-        root.TurnResult("thread", "continued", "completed", None, ()),
-    ))
-    monkeypatch.setattr(engine, "_run_with_failover", run)
+        def check_card(*args, **kwargs):
+            notice = session.exec(select(NotificationOutbox).where(
+                NotificationOutbox.dedupe_key == root._owner_card_key(job),
+            )).one()
+            assert notice.payload["update_message_id"] == "original-report"
+            assert "已安排续做" in str(notice.payload["card"])
+        schedule.side_effect = check_card
+        await schedule_job.call_args.args[1]()
+        assert schedule.call_count == (2 if interruption == "restart" else 1)
+    runtime = SimpleNamespace(thread_id=None, create_thread=AsyncMock(), close=AsyncMock())
+    async def resume(thread_id):
+        if interruption == "writer":
+            raise root.ProjectLeadRuntimeError("already has an active writer")
+        runtime.thread_id = thread_id
+    runtime.resume_thread = AsyncMock(side_effect=resume)
+    run = runtime.run_turn = AsyncMock(return_value=root.TurnResult("thread", "continued", "completed", None, ()))
+    monkeypatch.setattr(engine.lead_runtime_registry, "create", Mock(return_value=runtime))
+    settings = AsyncMock()
+    monkeypatch.setattr(engine, "_apply_turn_settings", settings)
     for args, kwargs in schedule.call_args_list:
         assert kwargs["request_origin"] == "task_continuation"
-        await engine.run(*args[3:], **kwargs)
+        if interruption == "writer":
+            with pytest.raises(root.ProjectLeadRuntimeError, match="active writer"):
+                await engine.run(*args[3:], **kwargs)
+            runtime.resume_thread.assert_awaited_once_with("thread")
+            assert engine.store.ensure(project.id).native_thread_id == "thread"
+        else:
+            await engine.run(*args[3:], **kwargs)
+    settings.assert_not_awaited()
+    runtime.create_thread.assert_not_awaited()
     reviewer.assert_awaited_once()
     assert not service.list_recoverable_project_owner_reviews()
-    if interruption == "restart":
+    if interruption in {"restart", "before_card", "claude"}:
         run.assert_awaited_once()
-        trigger = run.await_args.args[1]
+        runtime.resume_thread.assert_awaited_once_with("thread")
+        trigger = run.await_args.args[0]
         assert request in trigger and "额外生成图表" not in trigger and "用户已" not in trigger
         latest = service.get_project_history_rounds(project.id, newest_first=True, limit=1)[0]
         assert latest.request_origin == "task_continuation"

@@ -666,6 +666,11 @@ def _owner_card_key(review, conclusion=None):
     return f"project-owner-source-status:{review.id}:{review.status}:{review.outcome}:{conclusion or ''}"
 
 
+def _task_binding(project: Project, root: RootAgentSession) -> list:
+    return [project.bot_account_id, project.feishu_chat_id, project.workspace_path,
+            root.provider, root.native_thread_id]
+
+
 def _schedule_unfinished_task(bind, runtime, settings, review: ProjectOwnerReview) -> None:
     # The review identifies the claim. Never submit its recommendation as user input.
     schedule_root_turn(
@@ -703,10 +708,10 @@ def schedule_project_owner_review(
 
     with Session(bind) as lookup:
         review = lookup.get(ProjectOwnerReview, review_id)
-        if review and review.status == "completed" and (review.input_payload or {}).get("pending_task"):
-            _schedule_unfinished_task(bind, runtime, settings, review)
+        if review is None:
             return
-        if review is None or review.status not in {"pending", "running"}:
+        recovering = review.status == "completed" and review.continue_execution
+        if not recovering and review.status not in {"pending", "running"}:
             return
         project_id = review.project_id
     with _ROOT_THREADS_GUARD:
@@ -719,11 +724,26 @@ def schedule_project_owner_review(
         try:
             with Session(bind) as session:
                 service = ProjectService(session)
-                review = service.mark_project_owner_review_running(review_id)
+                review = (session.get(ProjectOwnerReview, review_id) if recovering
+                          else service.mark_project_owner_review_running(review_id))
                 if review is None:
                     return
                 payload = dict(review.input_payload or {})
                 project = service.get_project(review.project_id)
+                if recovering:
+                    # A restart can land between committing the review and
+                    # queuing its card. Existing intents belong to the outbox.
+                    pending = payload.get("pending_task")
+                    if not pending or not project or not review.continue_execution:
+                        return
+                    if (pending["binding"] == _task_binding(project, RootSessionStore(session).settings_view(project))
+                            and service.is_project_owner_review_current(review_id)
+                            and not session.exec(select(NotificationOutbox.id).where(
+                                NotificationOutbox.dedupe_key == _owner_card_key(review),
+                            )).first()):
+                        await RootAgentEngine._deliver_owner_review_status(service, None, project, review)
+                    _schedule_unfinished_task(bind, runtime, settings, review)
+                    return
                 if project is None:
                     service.fail_project_owner_review(
                         review.id, "Project no longer exists"
@@ -1533,7 +1553,7 @@ class RootAgentEngine:
             await asyncio.shield(asyncio.gather(task, return_exceptions=True))
             self.session.expire_all()
 
-    def _claim_unfinished_task(self, project: Project, review_id: str) -> tuple[str, dict] | None:
+    def _claim_unfinished_task(self, project: Project, review_id: str) -> tuple[str, dict, str, str] | None:
         """Consume the handoff in the same transaction as begin_turn, under the project lock."""
         review = self.session.get(ProjectOwnerReview, review_id, populate_existing=True)
         pending = (review.input_payload or {}).get("pending_task") if review else None
@@ -1559,8 +1579,7 @@ class RootAgentEngine:
                 or project.status != "active" or context.get("auto_recovery_paused")
                 or root.restart_recovery_pending or root.active_history_round_id
                 or latest != review.input_payload.get("history_round_id")
-                or pending["binding"] != [project.bot_account_id, project.feishu_chat_id,
-                                          project.workspace_path, root.native_thread_id]
+                or not root.native_thread_id or pending["binding"] != _task_binding(project, root)
                 or self.service.get_pending_question_interaction(project.id)
                 or self.session.exec(select(ProjectDecision.id).where(
                     ProjectDecision.project_id == project.id, ProjectDecision.execution_status == "user_queued",
@@ -1579,6 +1598,7 @@ class RootAgentEngine:
             "不重复执行，不扩展到未选择的建议，不增加授权。已完成、暂停、受阻或需要新决定时停止并说明。"
             "\n用户原指令（新到旧）\n" + _render_owner_human_context(original),
             {"kind": "continuation", "subject_type": "human_instruction", "subject_ref": ref},
+            root.native_thread_id, root.provider,
         )
 
     async def _run(
@@ -1613,6 +1633,7 @@ class RootAgentEngine:
         lock = await get_default_lock_manager().acquire(project_id)
         async with lock:
             resume_on_backup = False
+            task_pin = {}
             if scheduled_at is not None and request_origin in {"human", "human_aligned"}:
                 await self._wait_for_report_review(project_id, scheduled_at, trigger)
             if request_origin == "system_recovery" and not recovery_thread_id and scheduled_at:
@@ -1633,7 +1654,8 @@ class RootAgentEngine:
                     continue
                 # Closing a cached runtime may await a stop. Never do that
                 # under _ROOT_THREADS_GUARD. Recheck before beginning work.
-                if recovery_thread_id is None and not expected_thread_id and not continuation_id:
+                if (request_origin != "task_continuation" and recovery_thread_id is None
+                        and not expected_thread_id and not continuation_id):
                     async with await _SETTINGS_LOCKS.acquire(project_id):
                         self.session.expire_all()
                         if project_id in _PROJECT_RESETTING or (project.context or {}).get("runtime_reset_required"):
@@ -1670,7 +1692,8 @@ class RootAgentEngine:
                         task = self._claim_unfinished_task(project, (reply_context or {}).get("subject_ref", ""))
                         if task is None:
                             return
-                        trigger, reply_context = task
+                        trigger, reply_context, task_thread, task_provider = task
+                        task_pin = {"expected_thread_id": task_thread, "expected_provider": task_provider}
                         current_user_request = "续做原任务未完成的部分"
                     elif continuation_id:
                         row = self.store.ensure(project_id)
@@ -1810,7 +1833,8 @@ class RootAgentEngine:
                     name=f"mac-progress-{project_id}",
                 )
                 root, result = await self._run_with_failover(
-                    project, trigger, progress_state, expected_thread_id=expected_thread_id,
+                    project, trigger, progress_state,
+                    **(task_pin or {"expected_thread_id": expected_thread_id}),
                     **({"recovery_thread_id": recovery_thread_id} if recovery_thread_id else {}),
                     **({"resume_on_backup": True} if resume_on_backup else {}),
                 )
@@ -2548,6 +2572,7 @@ class RootAgentEngine:
 
     async def _run_with_failover(
         self, project, trigger, progress_state, *, expected_thread_id: str | None = None,
+        expected_provider: str = ASYNC_CARD_PROVIDER,
         recovery_thread_id: str | None = None, resume_on_backup: bool = False,
     ):
         """One host-visible takeover per turn after native recovery is exhausted.
@@ -2586,6 +2611,8 @@ class RootAgentEngine:
                     if not handoff_round_is_active():
                         return interrupted_handoff()
             provider = self.store.ensure(project.id).provider
+            if expected_thread_id and provider != expected_provider:
+                raise ProjectThreadChangedError("原助手已切换，未向其他助手发送请求。")
             provider_name = self.lead_runtime_registry.display_name(provider)
             if progress_state.root_provider_name != provider_name:
                 timing = self._turn_timings[project.id]
@@ -2613,10 +2640,8 @@ class RootAgentEngine:
                 raise
             if recovery_thread_id and root.thread_id != recovery_thread_id:
                 raise ProjectThreadChangedError("重启前的会话已切换，未启动续跑。")
-            if expected_thread_id and (
-                provider != ASYNC_CARD_PROVIDER or root.thread_id != expected_thread_id
-            ):
-                raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
+            if expected_thread_id and root.thread_id != expected_thread_id:
+                raise ProjectThreadChangedError("原会话已切换，未向其他会话发送请求。")
             timing = self._turn_timings[project.id]
             timing.provider = provider
             timing.thread_ready = monotonic()
@@ -3365,6 +3390,8 @@ class RootAgentEngine:
         execution_provider = (project.context or {}).get("execution_provider")
         configured_provider = execution_provider or self.settings.project_lead_provider.strip() or self.store.default_provider
         durable = self.store.ensure(project.id, provider=configured_provider)
+        if expected_thread_id and durable.native_thread_id != expected_thread_id:
+            raise ProjectThreadChangedError("原会话已切换，未启动续接。")
         provider = durable.provider
         if execution_provider and provider != execution_provider:
             raise ProjectLeadRuntimeError(
@@ -3468,6 +3495,8 @@ class RootAgentEngine:
                     else:
                         raise
             if root.thread_id is None:
+                if expected_thread_id:
+                    raise ProjectThreadChangedError("未能恢复原会话，未创建新会话。")
                 reset_pending = bool(
                     (project.context or {}).get("root_thread_reset_pending")
                 )
@@ -6089,14 +6118,15 @@ class RootAgentEngine:
             )
         choice = None
         ref = _unfinished_task_ref(result, authority_round)
+        root = self.store.settings_view(project) if ref else None
         if (ref and review_id and policy_actor_is_owner and project.status == "active"
                 and authority_round.native_thread_id and authority_round.id == history_round_id
+                and authority_round.native_thread_id == root.native_thread_id
                 and not (project.context or {}).get("auto_recovery_paused")):
             review.continue_execution = True
             review.input_payload = {**review.input_payload, "pending_task": {
                 "source_ref": ref,
-                "binding": [project.bot_account_id, project.feishu_chat_id,
-                            project.workspace_path, authority_round.native_thread_id],
+                "binding": _task_binding(project, root),
             }}
         elif outcome in {"advise", "require_user"} and needs_delivery:
             choice = self._stage_owner_choice(project, review, result, human_context, title, content)
