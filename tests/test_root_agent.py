@@ -9820,3 +9820,45 @@ def test_recovery_never_replays_failure_behind_newer_terminal_result(root_contex
         engine.store.set_turn("proj-root", turn_id=None, status="idle", error="old")
         projects = list_disconnected_candidates(session, auto_recovery_config({}))
         assert not projects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [True, False])
+async def test_choice_wins_restart_then_crashes_at_turn_commit(root_context, monkeypatch, interrupted):
+    session, engine = root_context
+    project_id = "proj-root"
+    engine.store.set_native_thread(project_id, "thread-1")
+    if interrupted:
+        engine.store.begin_turn(project_id, user_request="原请求")
+        engine.store.set_turn(project_id, turn_id="old", status="running")
+        recover_interrupted_native_turns(session)
+        assert engine.store.get_restart_recovery(project_id)[1] == "原请求"
+    choice = engine.service.create_project_decision(
+        project_id, request_item_id="report:click", native_turn_id="previous", question="是否校准？",
+        options=[{"label": "采纳", "action": "execute"}], decision="执行离线校准", rationale="", impact="",
+        reversible=True, confidence="high", answer_payload={}, context_refs=[], actor_model="owner",
+        status="requires_user", decision_type="advice",
+    )
+    trigger = "事项：执行离线校准\n用户选择：采纳"
+    engine.service.claim_owner_choice(choice.id, "采纳", "user", "feishu", execution_request=trigger)
+    begin = engine.store.begin_turn
+
+    def crash_at_commit(*args, **kwargs):
+        begin(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(engine.store, "begin_turn", crash_at_commit)
+    with pytest.raises(asyncio.CancelledError):
+        await engine.run(project_id, trigger, actor_open_id="user", visible_request="我选择：采纳",
+                         request_origin="human", parent_decision_id=choice.id,
+                         reply_context={"subject_type": "project_decision", "subject_ref": choice.id})
+    with Session(session.get_bind()) as reopened:
+        for _ in range(2):
+            recover_interrupted_native_turns(reopened)
+            store = RootSessionStore(reopened)
+            thread, request, _, _ = store.get_restart_recovery(project_id)
+            assert thread == "thread-1" and request.count(trigger) == 1
+            assert ("原请求" in request) == interrupted
+            assert reopened.get(ProjectDecision, choice.id).execution_status == "submitted"
+            history = reopened.get(ProjectHistoryRound, store.ensure(project_id).active_history_round_id)
+            assert [i["text"] for i in history.user_instructions].count("我选择：采纳") == 1

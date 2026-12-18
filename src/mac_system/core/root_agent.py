@@ -1615,10 +1615,8 @@ class RootAgentEngine:
                             history = latest_project_human_context(
                                 self.service, project_id, parent_decision_id=previous_parent,
                             )
-                            trigger = (
-                                build_restart_recovery_trigger(previous_request, history)
-                                + "\n\n用户最新消息（优先于上面的恢复请求）：\n" + trigger
-                            )
+                            supplement = "\n\n用户最新消息（优先于上面的恢复请求）：\n" + trigger
+                            trigger = build_restart_recovery_trigger(previous_request, history) + supplement
                     if expected_thread_id and not self.store.matches_async_card_thread(
                         project_id, expected_thread_id
                     ):
@@ -1633,10 +1631,9 @@ class RootAgentEngine:
                         begun = self.store.begin_turn(
                             project_id, user_request=previous_request, request_origin="system_recovery",
                             parent_decision_id=previous_parent,
-                        )
-                        self.store.append_history_instruction(
-                            project_id, current_user_request, actor_open_id=actor_open_id,
-                            origin=request_origin, reply_context=reply_context,
+                            recovery_request=previous_request + supplement,
+                            additional_instruction=dict(text=current_user_request, actor_open_id=actor_open_id,
+                                                        origin=request_origin, reply_context=reply_context),
                         )
                     else:
                         begun = self.store.begin_turn(
@@ -1646,6 +1643,8 @@ class RootAgentEngine:
                             request_origin=request_origin,
                             parent_decision_id=parent_decision_id,
                             reply_context=reply_context,
+                            recovery_request=(trigger if parent_decision_id and request_origin in
+                                              {"human", "human_aligned"} else None),
                         )
                     break
             # The startup job was claimed by its durable handoff id. Only a

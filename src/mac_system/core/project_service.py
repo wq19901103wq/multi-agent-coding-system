@@ -1370,6 +1370,7 @@ class ProjectService:
         origin: str = "human_steer",
         reply_context: dict[str, Any] | None = None,
         received_at: datetime | None = None,
+        commit: bool = True,
     ) -> ProjectHistoryRound | None:
         row = self.session.get(ProjectHistoryRound, round_id)
         request = redact_text(str(text or "").strip())
@@ -1391,7 +1392,8 @@ class ProjectService:
         row.user_instructions = instructions
         row.updated_at = timestamp
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return row
 
     @staticmethod

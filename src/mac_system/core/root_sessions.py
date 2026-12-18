@@ -336,6 +336,8 @@ class RootSessionStore:
         request_origin: str = "human",
         parent_decision_id: str | None = None,
         reply_context: dict[str, Any] | None = None,
+        recovery_request: str | None = None,
+        additional_instruction: dict[str, Any] | None = None,
     ) -> RootAgentSession:
         """Persist the request needed for safe restart recovery, then run."""
 
@@ -383,10 +385,14 @@ class RootSessionStore:
                     AgentSession.result["resume"]["thread"].as_string() == row.native_thread_id,
                 )):
                     agent.result = {**agent.result, "resume": {**agent.result["resume"], "round": active_history.id}}
+        if additional_instruction:
+            history_service.append_project_history_instruction(
+                active_history.id, **additional_instruction, commit=False,
+            )
         if (
             row.last_user_request and request_origin != "owner_audit"
         ) or not row.last_user_request:
-            row.last_user_request = user_request.strip() or row.last_user_request
+            row.last_user_request = (recovery_request or user_request).strip() or row.last_user_request
         if request_origin in {"human", "human_aligned"}:
             history_service.consume_user_choice(project_id, parent_decision_id)
         row.last_request_origin = request_origin
