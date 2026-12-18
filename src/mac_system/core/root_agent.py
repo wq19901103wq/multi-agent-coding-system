@@ -2049,6 +2049,7 @@ class RootAgentEngine:
                 self.session.expire_all()
                 row = self.store.ensure(project_id)
                 pending_owner = self.service.cancel_pending_owner_turns(project_id)
+                pending_owner += self.service.cancel_queued_user_choices(project_id)
                 self.session.commit()
                 turn_id = row.active_turn_id
                 round_id = row.active_history_round_id

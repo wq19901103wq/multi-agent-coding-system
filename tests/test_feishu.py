@@ -3391,6 +3391,7 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
     stored = ctx.service.get_project_decision(decision.id)
     assert stored.status == "resolved_by_user"
     assert stored.user_override == "暂不采纳"
+    assert "queued_user_input" not in stored.answer_payload
     assert len(ctx.orchestrator.scheduled) == before
 
 
@@ -3426,7 +3427,10 @@ async def test_owner_choice_execution_survives_receipt_failure_and_retry(ctx, mo
         patch.setattr(ctx.bridge, "_send_interactive", offline)
         await handle_card_action(ctx, action)
     assert observed == [1]
-    assert ctx.service.get_project_decision(decision.id).user_override == "运行验证"
+    clicked = ctx.service.get_project_decision(decision.id)
+    assert clicked.user_override == "运行验证"
+    assert clicked.execution_status == "user_queued"
+    assert clicked.answer_payload["queued_user_input"]["text"] == ctx.orchestrator.scheduled[0][1]
     receipt = ctx.service.session.exec(select(NotificationOutbox).where(
         NotificationOutbox.dedupe_key == f"project-owner-choice-receipt:{decision.id}",
     )).one()

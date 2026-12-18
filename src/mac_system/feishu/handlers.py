@@ -732,42 +732,31 @@ async def _deliver_to_root(
         await _send_card(ctx, actor_open_id or ctx.chat_id or "",
                          "项目尚未恢复", "正在重置或上次清理未确认完成；请 /reset 成功后再发送任务。", color="orange")
         return None
-    if project.execution_status == "waiting_user":
-        pending_interaction = ctx.service.get_pending_question_interaction(project.id)
-        if pending_interaction is not None:
-            await _notify_message_queued_behind_question(
-                ctx,
-                project,
-                pending_interaction,
-                actor_open_id=actor_open_id,
-            )
+    pending_interaction = (ctx.service.get_pending_question_interaction(project.id)
+                           if project.execution_status == "waiting_user" else None)
     try:
         thread_binding = (
             {"expected_thread_id": expected_thread_id} if expected_thread_id else {}
         )
         if project.status == "paused":
             await ctx.service.resume_project(project.id, triggered_by="feishu")
+        steered = False
         if project.execution_status in {"running", "owner_reviewing", "waiting_user"}:
-            if await ctx.orchestrator.steer_root_agent(
-                project.id,
-                text,
-                actor_open_id=actor_open_id,
-                visible_request=visible_request,
-                reply_context=reply_context,
-                **thread_binding,
-            ):
-                return "steered"
-        ctx.orchestrator.schedule_root_agent(
-            project.id,
-            text,
-            actor_open_id=actor_open_id,
-            visible_request=visible_request,
-            request_origin=request_origin,
-            parent_decision_id=parent_decision_id,
-            reply_context=reply_context,
-            **thread_binding,
-        )
-        return "queued"
+            steered = await ctx.orchestrator.steer_root_agent(
+                project.id, text, actor_open_id=actor_open_id, visible_request=visible_request,
+                reply_context=reply_context, **thread_binding,
+            )
+        if not steered:
+            ctx.orchestrator.schedule_root_agent(
+                project.id, text, actor_open_id=actor_open_id, visible_request=visible_request,
+                request_origin=request_origin, parent_decision_id=parent_decision_id,
+                reply_context=reply_context, **thread_binding,
+            )
+        if pending_interaction is not None:
+            await _notify_message_queued_behind_question(
+                ctx, project, pending_interaction, actor_open_id=actor_open_id,
+            )
+        return "steered" if steered else "queued"
     except ProjectThreadChangedError as exc:
         await _send_card(ctx, actor_open_id or ctx.chat_id or "",
                          "答复未发送", str(exc), color="orange")
@@ -2428,32 +2417,33 @@ async def handle_card_action(
                 color="orange",
             )
             return None
+        # Legacy cards omitted action on executable options.
+        record_only = selected_option.get("action", "execute") != "execute"
+        request = (
+            "[用户已在 AI Project Owner 的选择卡中作出明确选择。"
+            "把它视为新的用户指令，继续当前项目；不要再次询问同一事项。]\n"
+            + (
+                f"原请求：{decision.answer_payload.get('source_request')}\n"
+                if decision.decision_type == "alignment"
+                and decision.answer_payload.get("source_request")
+                else ""
+            )
+            + f"事项：{decision.decision}\n"
+            f"用户选择：{selected}"
+        )
+        if not record_only:
+            RootSessionStore(ctx.service.session, default_provider=ctx.service.settings.project_lead_provider).ensure(project.id)
         updated = ctx.service.claim_owner_choice(
             decision.id, selected, action.open_id, ctx.choice_channel,
-            message_id=action.message_id,
+            message_id=action.message_id, execution_request=None if record_only else request,
         )
         if updated is None:
             return None
-        # The claim is unique across Feishu and WeChat. Route the committed
-        # choice through the normal durable human queue before any receipt I/O.
-        # Legacy cards omitted action on executable options.
-        record_only = selected_option.get("action", "execute") != "execute"
         if not record_only:
             await _deliver_to_root(
                 ctx,
                 project,
-                (
-                    "[用户已在 AI Project Owner 的选择卡中作出明确选择。"
-                    "把它视为新的用户指令，继续当前项目；不要再次询问同一事项。]\n"
-                    + (
-                        f"原请求：{decision.answer_payload.get('source_request')}\n"
-                        if decision.decision_type == "alignment"
-                        and decision.answer_payload.get("source_request")
-                        else ""
-                    )
-                    + f"事项：{decision.decision}\n"
-                    f"用户选择：{selected}"
-                ),
+                request,
                 actor_open_id=action.open_id,
                 visible_request=(
                     str(decision.answer_payload.get("source_request"))

@@ -627,6 +627,7 @@ class ProjectService:
     async def pause_project(self, project_id: str, triggered_by: str = "user") -> Project:
         project = self.require_project(project_id)
         self.cancel_pending_owner_turns(project_id)
+        self.cancel_queued_user_choices(project_id)
         project.status = "paused"
         project.updated_at = _now()
         await self.log_event(project_id, "INFO", "Project paused", {"by": triggered_by})
@@ -1170,7 +1171,7 @@ class ProjectService:
 
     def claim_owner_choice(
         self, decision_id: str, selected: str, actor: str, channel: str,
-        *, message_id: str | None = None,
+        *, message_id: str | None = None, execution_request: str | None = None,
     ):
         """A button and a WeChat number may race. Record exactly one choice."""
         claim = update(ProjectDecision).where(
@@ -1183,10 +1184,42 @@ class ProjectService:
         if not claimed.rowcount:
             self.session.rollback()
             return None
-        return self.update_project_decision(
+        decision = self.update_project_decision(
             decision_id, status="resolved_by_user", user_override=selected,
-            user_choice_actor=actor, choice_channel=channel,
+            user_choice_actor=actor, choice_channel=channel, commit=False,
         )
+        if execution_request:
+            # Commit the user's input with the winning click, before a steer,
+            # an in-memory scheduling call or a receipt can be interrupted.
+            project = self.require_project(decision.project_id)
+            root = self.session.exec(select(RootAgentSession).where(
+                RootAgentSession.project_id == project.id,
+            )).one()
+            decision.execution_status = "user_queued"
+            decision.answer_payload = {**decision.answer_payload, "queued_user_input": {
+                "text": execution_request,
+                "binding": [project.bot_account_id, project.feishu_chat_id, project.workspace_path,
+                            root.native_thread_id],
+            }}
+        self.session.commit()
+        return decision
+
+    def consume_user_choice(self, project_id: str, decision_id: str | None) -> None:
+        """A turn start or accepted steer consumes its input in the history commit."""
+        if decision_id:
+            self.session.execute(update(ProjectDecision).where(
+                ProjectDecision.id == decision_id, ProjectDecision.project_id == project_id,
+                ProjectDecision.status == "resolved_by_user", ProjectDecision.execution_status == "user_queued",
+            ).values(execution_status="submitted", answer_payload=func.json_remove(
+                ProjectDecision.answer_payload, "$.queued_user_input",
+            )).execution_options(synchronize_session=False))
+
+    def cancel_queued_user_choices(self, project_id: str) -> int:
+        return self.session.execute(update(ProjectDecision).where(
+            ProjectDecision.project_id == project_id, ProjectDecision.execution_status == "user_queued",
+        ).values(execution_status="cancelled", answer_payload=func.json_remove(
+            ProjectDecision.answer_payload, "$.queued_user_input",
+        )).execution_options(synchronize_session=False)).rowcount
 
     def update_project_decision(
         self,
@@ -1354,6 +1387,8 @@ class ProjectService:
         reply_to = self._history_reply_context(reply_context)
         if reply_to:
             instruction["reply_to"] = reply_to
+        if reply_to.get("subject_type") == "project_decision":
+            self.consume_user_choice(row.project_id, reply_to.get("subject_ref"))
         instructions.append(instruction)
         row.user_instructions = instructions
         row.updated_at = timestamp

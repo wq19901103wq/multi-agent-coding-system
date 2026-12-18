@@ -387,6 +387,8 @@ class RootSessionStore:
             row.last_user_request and request_origin != "owner_audit"
         ) or not row.last_user_request:
             row.last_user_request = user_request.strip() or row.last_user_request
+        if request_origin in {"human", "human_aligned"}:
+            history_service.consume_user_choice(project_id, parent_decision_id)
         row.last_request_origin = request_origin
         row.last_parent_decision_id = parent_decision_id
         row.restart_recovery_pending = False
@@ -956,6 +958,39 @@ def recover_interrupted_native_turns(session: Session) -> list[str]:
         decision.updated_at = _now()
         session.add(decision)
         changed_projects.add(decision.project_id)
+
+    # A click may have committed just before the process died. Transfer it
+    # once to the existing restart request, never to an Owner dispatch.
+    for choice in session.exec(select(ProjectDecision).where(
+        ProjectDecision.status == "resolved_by_user", ProjectDecision.execution_status == "user_queued",
+    ).order_by(ProjectDecision.overridden_at, ProjectDecision.id)):
+        root = root_by_project.get(choice.project_id)
+        project = session.get(Project, choice.project_id)
+        queued = (choice.answer_payload or {}).get("queued_user_input") or {}
+        context = (project.context or {}) if project else {}
+        choice.answer_payload = {k: v for k, v in choice.answer_payload.items() if k != "queued_user_input"}
+        choice.execution_status = "cancelled"
+        changed_projects.add(choice.project_id)
+        if (not root or not project or project.status != "active" or not queued.get("text")
+                or not choice.overridden_at or not choice.user_override
+                or context.get("runtime_reset_required") or context.get("auto_recovery_paused")
+                or context.get("auto_recovery_cancelled_at", "") >= choice.overridden_at.isoformat()
+                or queued.get("binding") != [project.bot_account_id, project.feishu_chat_id,
+                                             project.workspace_path, root.native_thread_id]):
+            continue
+        request = queued["text"]
+        if root.restart_recovery_pending or context.get("queued_user_request_ts"):
+            prior = root.last_user_request or ""
+            if prior and prior != request:
+                request = prior + "\n\n用户已提交的补充选择（请先核对是否已处理）：\n" + request
+        root.last_user_request = request
+        root.last_request_origin = "human"
+        root.last_parent_decision_id = choice.id
+        if _restart_target(root):
+            root.restart_recovery_pending = True
+        else:
+            project.context = {**context, "queued_user_request_ts": choice.overridden_at.isoformat()}
+        choice.execution_status = "submitted"
 
     if changed_projects:
         session.commit()

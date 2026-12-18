@@ -782,3 +782,52 @@ def test_provider_metrics_separates_task_completion_execution_and_unknown_cost(s
     assert metric["execution_completed_count"] == 2
     assert metric["average_cost_usd"] == 0
     assert metric["cost_sample_count"] == 1
+
+
+@pytest.mark.parametrize("phase", [
+    "idle", "running", "recorded_steer", "started", "stopped", "reset", "rebound", "unbound",
+])
+def test_queued_user_choice_crash_recovery(session, phase):
+    store = RootSessionStore(session)
+    service = ProjectService(session)
+    project = session.get(Project, "proj-1")
+    root = store.ensure(project.id)
+    if phase != "unbound":
+        store.set_native_thread(project.id, "thread")
+    if phase in {"running", "recorded_steer"}:
+        store.begin_turn(project.id, user_request="原任务")
+        store.set_turn(project.id, turn_id="turn", status="running")
+    decision = service.create_project_decision(
+        project.id, request_item_id="report:answer", native_turn_id="previous", question="是否校准？",
+        options=[{"label": "校准", "action": "execute"}], decision="校准建议", rationale="", impact="",
+        reversible=True, confidence="high", answer_payload={}, context_refs=[], actor_model="owner",
+        status="requires_user", decision_type="advice",
+    )
+    request = "用户选择：校准"
+    choice = service.claim_owner_choice(decision.id, "校准", "user", "feishu", execution_request=request)
+    assert choice.execution_status == "user_queued"
+    assert not service.claim_owner_choice(decision.id, "校准", "user", "wechat", execution_request=request)
+    if phase == "recorded_steer":
+        store.append_history_instruction(project.id, "我选择：校准", reply_context={
+            "subject_type": "project_decision", "subject_ref": decision.id,
+        })
+    elif phase == "started":
+        store.begin_turn(project.id, user_request="我选择：校准", parent_decision_id=decision.id)
+    elif phase == "stopped":
+        service.cancel_queued_user_choices(project.id)
+    elif phase == "reset":
+        project.context = {"runtime_reset_required": True}
+    elif phase == "rebound":
+        project.feishu_chat_id = "another"
+    session.commit()
+    with Session(session.get_bind()) as reopened:
+        for _ in range(2):
+            recover_interrupted_native_turns(reopened)
+            root = RootSessionStore(reopened).ensure("proj-1")
+            assert (root.last_user_request or "").count(request) == int(phase in {"idle", "running", "unbound"})
+            assert root.restart_recovery_pending == (phase in {"idle", "running", "recorded_steer", "started"})
+            if phase == "unbound":
+                assert reopened.get(Project, "proj-1").context["queued_user_request_ts"]
+            if phase == "running":
+                assert "原任务" in root.last_user_request
+            assert "queued_user_input" not in reopened.get(ProjectDecision, decision.id).answer_payload
