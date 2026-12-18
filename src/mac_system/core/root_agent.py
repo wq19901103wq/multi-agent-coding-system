@@ -1579,9 +1579,8 @@ class RootAgentEngine:
         latest = self.session.exec(select(ProjectHistoryRound.id).where(
             ProjectHistoryRound.project_id == project.id,
         ).order_by(ProjectHistoryRound.sequence.desc()).limit(1)).first()
-        context = project.context or {}
         if (not current or not self.service.is_project_owner_enabled(project.id)
-                or project.status != "active" or context.get("auto_recovery_paused")
+                or not self.service.owner_task_active(project, review.created_at)
                 or root.restart_recovery_pending or root.active_history_round_id
                 or latest != review.input_payload.get("history_round_id")
                 or not root.native_thread_id or pending["binding"] != self.service.task_binding(project, root)
@@ -6131,11 +6130,11 @@ class RootAgentEngine:
         choice = None
         ref = _unfinished_task_ref(result, authority_round)
         root = self.store.settings_view(project) if ref else None
-        if (ref and review_id and policy_actor_is_owner and project.status == "active"
+        if (ref and review_id and policy_actor_is_owner
                 and project.feishu_chat_id and (review.input_payload.get("report_card") or {}).get("projection_key")
                 and authority_round.native_thread_id and authority_round.id == history_round_id
                 and authority_round.native_thread_id == root.native_thread_id
-                and not (project.context or {}).get("auto_recovery_paused")):
+                and self.service.owner_task_active(project, min(review.created_at, authority_round.started_at))):
             review.continue_execution = True
             review.input_payload = {**review.input_payload, "pending_task": {
                 "source_ref": ref,

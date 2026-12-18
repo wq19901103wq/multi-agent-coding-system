@@ -1988,6 +1988,13 @@ class ProjectService:
         return [project.bot_account_id, project.feishu_chat_id, project.workspace_path,
                 root.provider, root.native_thread_id]
 
+    @staticmethod
+    def owner_task_active(project: Project, since: datetime) -> bool:
+        context = project.context or {}
+        cancelled = max(context.get("owner_cancelled_at") or "", context.get("auto_recovery_cancelled_at") or "")
+        return (project.status == "active" and not context.get("auto_recovery_paused")
+                and cancelled < since.isoformat())
+
     def owner_turn_is_current(self, project, review, notice) -> bool:
         self.session.refresh(project)
         context = project.context or {}
@@ -2015,7 +2022,7 @@ class ProjectService:
             RootAgentSession.project_id == project.id,
         ).execution_options(populate_existing=True)).first()
         if (not task or not root or task["binding"] != self.task_binding(project, root)
-                or context.get("auto_recovery_cancelled_at", "") >= review.created_at.isoformat()):
+                or not self.owner_task_active(project, review.created_at)):
             return False
         for row in self.session.exec(newer.order_by(ProjectHistoryRound.sequence)):
             instructions = row.user_instructions
@@ -2034,6 +2041,11 @@ class ProjectService:
         pending = update(ProjectDecision)
         cancelled = 0
         if project_id is not None:
+            # An explicit pause or stop outlives /resume, even if the Owner
+            # is still evaluating a report and has not queued anything yet.
+            self.session.execute(update(Project).where(Project.id == project_id).values(
+                context=func.json_set(Project.context, "$.owner_cancelled_at", _now().isoformat()),
+            ))
             pending = pending.where(ProjectDecision.project_id == project_id)
             cancelled = self.session.execute(update(ProjectOwnerReview).where(
                 ProjectOwnerReview.project_id == project_id, ProjectOwnerReview.continue_execution.is_(True),

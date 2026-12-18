@@ -53,6 +53,7 @@ def test_unfinished_task_requires_current_assignment_and_no_user_decision():
     "restart", "before_card", "enqueue_failure", "after_claim", "pause", "disabled",
     "new_input", "switch", "writer", "claude", "failed_delivery", "steer_after_claim",
     "switch_after_claim", "pause_after_claim", "new_input_after_claim",
+    "pause_during_review", "pause_resume_after_claim", "new_task_after_resume",
 ])
 async def test_unfinished_task_resumes_only_original_input_once(root_context, monkeypatch, interruption):
     session, engine = root_context
@@ -62,6 +63,9 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     if interruption == "claude":
         engine.store.ensure(project.id, provider="claude_code")
     engine.store.set_native_thread(project.id, "thread")
+    if interruption == "new_task_after_resume":
+        await service.pause_project(project.id)
+        await service.resume_project(project.id)
     request = "整理主表和附表，仅本地交付"
     job = service.ensure_project_owner_review_job(
         project.id, request_item_id="report:tables", native_turn_id="tables",
@@ -80,10 +84,26 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     monkeypatch.setattr(root.ProjectOwner, "review_report", reviewer)
     schedule = Mock()
     monkeypatch.setattr(root, "schedule_root_turn", schedule)
+    if interruption == "pause_during_review":
+        async def late_result(**kwargs):
+            with Session(session.get_bind()) as other:
+                commands = ProjectService(other)
+                await commands.pause_project(project.id)
+                await commands.resume_project(project.id)
+            return reviewer.return_value
+        reviewer.side_effect = late_result
     report = engine._review_delivered_report(
         project, turn_id="tables", title="表格", content="已完成主表，附表尚未整理",
         user_request=request, history_round_id=round_id, review_id=job.id,
     )
+    if interruption == "pause_during_review":
+        await report
+        reviewer.assert_awaited_once()
+        schedule.assert_not_called()
+        assert job.status == "completed" and not job.continue_execution
+        assert not service.list_recoverable_project_owner_reviews()
+        assert session.exec(select(ProjectDecision)).one().status == "requires_user"
+        return
     if interruption == "before_card":
         monkeypatch.setattr(engine, "_sync_report_owner_review_card", AsyncMock(side_effect=asyncio.CancelledError))
         with pytest.raises(asyncio.CancelledError):
@@ -196,8 +216,10 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
             service.append_project_history_instruction(latest.id, "先停下")
         elif interruption == "switch_after_claim":
             engine.store.set_native_thread(project.id, "replacement")
-        elif interruption == "pause_after_claim":
+        elif interruption in {"pause_after_claim", "pause_resume_after_claim"}:
             await service.pause_project(project.id)
+            if interruption == "pause_resume_after_claim":
+                await service.resume_project(project.id)
         elif interruption == "new_input_after_claim":
             service.begin_project_history_round(project.id, user_request="先做别的")
     else:
@@ -211,7 +233,8 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
             assert item.status == "failed"
         bridge = SimpleNamespace(update_card=AsyncMock())
         if interruption in {"pause", "disabled", "switch", "new_input", "steer_after_claim",
-                            "switch_after_claim", "pause_after_claim", "new_input_after_claim"}:
+                            "switch_after_claim", "pause_after_claim", "pause_resume_after_claim",
+                            "new_input_after_claim"}:
             assert await retry_notification(ProjectService(drain), bridge, item) is None
             bridge.update_card.assert_not_awaited()
         else:
