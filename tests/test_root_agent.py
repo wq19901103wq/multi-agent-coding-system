@@ -3851,7 +3851,8 @@ def test_context_hint_only_on_last_page_once_per_day(root_context, monkeypatch, 
         day = root_agent_module.datetime.now().date().isoformat()
         engine.service.enqueue_notification(
             dedupe_key=f"context-hint-{project.id}-{day}", project_id=project.id,
-            recipient_id="oc-chat", intent_type="progress", payload={"subject_type": "context_hint"},
+            recipient_id="oc-chat", recipient_type="chat_id", intent_type="progress",
+            payload={"subject_type": "context_hint"},
         )
     monkeypatch.setattr(root_agent_module, "split_markdown_sections", lambda _: ["first", "last"])
     for turn in ("a", "b"):
