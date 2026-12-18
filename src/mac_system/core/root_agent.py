@@ -37,6 +37,7 @@ from mac_system.agents.root_runtime import (
     ProjectLeadRuntime,
     ProjectLeadRuntimeContext,
     ProjectLeadRuntimeError,
+    TurnSuperseded,
     ProjectLeadRuntimeRegistry,
     ToolContext,
     TurnResult,
@@ -293,10 +294,6 @@ _RESET_WAIT_SECONDS = 30.0
 # Interruption and cleanup share a deadline shorter than shutdown's native
 # handoff wait, so provider close cannot get stuck behind an explicit stop.
 _STOP_PROVIDER_SECONDS = 15.0
-
-
-class _TaskSuperseded(Exception):
-    """A user action won before the automatic request reached its provider."""
 
 
 class ProjectResetError(ProjectLeadRuntimeError):
@@ -2720,7 +2717,7 @@ class RootAgentEngine:
                 self.session.refresh(durable)
                 if (durable.active_history_round_id != round_id
                         or not self.service.claimed_task_active(project, durable)):
-                    raise _TaskSuperseded()
+                    raise TurnSuperseded()
 
             root.handoff_available = handoff_available
             try:
@@ -2732,7 +2729,7 @@ class RootAgentEngine:
                     check_assignment()
                     root.before_turn_start = check_assignment
                 result = await root.run_turn(text)
-            except _TaskSuperseded:
+            except TurnSuperseded:
                 await self._release_root(project.id, root)
                 return interrupted_handoff()
             except ProjectLeadRuntimeError as exc:

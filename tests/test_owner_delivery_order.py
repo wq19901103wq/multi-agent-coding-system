@@ -288,6 +288,55 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pause", [False, True])
+async def test_claude_automatic_input_checks_inside_sdk_write_lock(root_context, tmp_path, pause):
+    from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+    from mac_system.agents.claude_runtime import ClaudeCodeThread
+
+    session, engine = root_context
+    project = engine.service.require_project("proj-root")
+    since = datetime.utcnow()
+    runtime = ClaudeCodeThread(claude_bin="claude", cwd=tmp_path, tools=[])
+    runtime.thread_id = "thread"
+    client = runtime._client = ClaudeSDKClient()
+    client._query = object()
+    transport = client._transport = SubprocessCLITransport("", ClaudeAgentOptions())
+    stdin = transport._stdin_stream = SimpleNamespace(send=AsyncMock())
+    transport._ready = True
+    entered = asyncio.Event()
+    write = transport.write
+    async def waiting(data):
+        entered.set()
+        await write(data)
+    transport.write = waiting
+    def authorize():
+        assert transport._write_lock.locked()
+        session.refresh(project)
+        if not engine.service.owner_task_active(project, since):
+            raise root.TurnSuperseded()
+    runtime.before_turn_start = authorize
+    async with transport._write_lock:
+        turn = asyncio.create_task(runtime._start_input("原任务"))
+        await asyncio.wait_for(entered.wait(), 3)
+        assert runtime.before_turn_start is authorize
+        if pause:
+            with Session(session.get_bind()) as other:
+                service = ProjectService(other)
+                await service.pause_project(project.id)
+                await service.resume_project(project.id)
+    if pause:
+        with pytest.raises(root.TurnSuperseded):
+            await asyncio.wait_for(turn, 3)
+        stdin.send.assert_not_awaited()
+        assert not runtime._pending_inputs
+    else:
+        await asyncio.wait_for(turn, 3)
+        stdin.send.assert_awaited_once()
+    assert runtime.before_turn_start is None and transport._stdin_stream is stdin
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["pause", "message"])
 async def test_automatic_request_cancelled_at_native_write_lock(root_context, monkeypatch, tmp_path, change):
     session, engine = root_context

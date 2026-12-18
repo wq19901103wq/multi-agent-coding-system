@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import psutil
 from claude_agent_sdk import (
-    AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient,
+    AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, CLIConnectionError,
     PermissionResultAllow, PermissionResultDeny, ResultMessage, SystemMessage,
     TextBlock, ToolResultBlock, ToolUseBlock, UserMessage,
     create_sdk_mcp_server, tool as sdk_tool,
@@ -25,7 +25,7 @@ from claude_agent_sdk import (
 
 from mac_system.agents.approval_adapter import UserInputRequest, operation_approval
 from mac_system.agents.root_runtime import (
-    ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext, TurnResult,
+    ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext, TurnResult, TurnSuperseded,
     _isolated_project_process_env, finish_cleanup,
 )
 
@@ -52,6 +52,21 @@ def claude_runtime_env(settings) -> dict[str, str]:
         if value:
             env[key] = value
     return env
+
+
+class _PromptStream:
+    """SDK 0.2.168 takes its write lock before calling the stdin stream."""
+
+    def __init__(self, stream, check):
+        self.stream, self.check, self.sender = stream, check, asyncio.current_task()
+
+    async def send(self, data):
+        if asyncio.current_task() is self.sender:
+            self.check()
+        await self.stream.send(data)
+
+    async def aclose(self):
+        await self.stream.aclose()
 
 
 class ClaudeCodeThread(ProjectLeadRuntime):
@@ -189,6 +204,27 @@ class ClaudeCodeThread(ProjectLeadRuntime):
         finally:
             await self._inbound.put(ProjectLeadRuntimeError("Claude Code connection closed"))
 
+    async def _start_input(self, text):
+        if not self.before_turn_start:
+            return await self._send_input(text)
+        # Keep SDK serialization, control messages and lock ownership intact.
+        # Only this client's initial query uses the temporary stream wrapper.
+        transport = getattr(self._client, "_transport", None)
+        stream = getattr(transport, "_stdin_stream", None)
+        if stream is None:
+            raise ProjectLeadRuntimeError("Claude SDK input stream unavailable for automatic continuation")
+        wrapped = _PromptStream(stream, self.check_turn_start)
+        transport._stdin_stream = wrapped
+        try:
+            await self._send_input(text)
+        except CLIConnectionError as exc:
+            if isinstance(exc.__cause__, TurnSuperseded):
+                raise exc.__cause__
+            raise
+        finally:
+            if transport._stdin_stream is wrapped:
+                transport._stdin_stream = stream
+
     async def _send_input(self, text, *, human=True):
         message_id = str(uuid4())
         self._pending_inputs.add(message_id)
@@ -252,8 +288,7 @@ class ClaudeCodeThread(ProjectLeadRuntime):
             try:
                 await self.report_turn(events)
                 async with self._input_lock:
-                    self.check_turn_start()
-                    await self._send_input(text)
+                    await self._start_input(text)
                 while True:
                     # A native result ends the prompt. Give the CLI a short
                     # chance to report idle or reveal further work.

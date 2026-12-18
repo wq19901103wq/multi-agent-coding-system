@@ -149,6 +149,10 @@ def _isolated_project_process_env(source: Mapping[str, str]) -> dict[str, str]:
     return result
 
 
+class TurnSuperseded(Exception):
+    """The user superseded a pending input before the provider received it."""
+
+
 class ProjectLeadRuntimeError(RuntimeError):
     """Base error exposed by every Project Lead runtime implementation."""
 
