@@ -4903,55 +4903,11 @@ class RootAgentEngine:
                 prune_redundant_native_event_snapshots(
                     profile_session, project_id=project_id
                 )
-            self._maybe_warn_context_size(project_id, timing)
         except Exception:
             logger.warning(
                 "Failed to persist Root turn timing for %s",
                 project_id,
                 exc_info=True,
-            )
-
-    def _maybe_warn_context_size(self, project_id: str, timing: Any) -> None:
-        """Nudge once per day when the thread context grows past the threshold.
-
-        Large contexts make every later turn slower; the hint points at the
-        built-in `/new` escape hatch without changing execution behavior.
-        """
-
-        try:
-            tokens = timing.context_input_tokens
-            threshold = self.settings.context_size_warning_tokens
-            if not isinstance(tokens, int) or threshold <= 0 or tokens < threshold:
-                return
-            project = self.service.get_project(project_id)
-            if project is None or not project.feishu_chat_id:
-                return
-            day = datetime.now().strftime("%Y-%m-%d")
-            key = f"context-hint-{project_id}-{day}"
-            self.service.enqueue_notification(
-                dedupe_key=key,
-                project_id=project_id,
-                recipient_id=project.feishu_chat_id,
-                recipient_type="chat_id",
-                intent_type="progress",
-                payload={
-                    "card": build_content_card(
-                        "提示：当前会话上下文已偏大",
-                        f"本对话约 **{tokens // 1000}K** tokens，继续累积每轮会明显变慢。"
-                        "简单任务建议发 `/new` 开新会话（项目目录不变；"
-                        "需要延续的先让我把交接要点写进 README）。",
-                        color="orange",
-                    ),
-                    "projection_key": key,
-                    "subject_type": "context_hint",
-                    "subject_id": key,
-                    "lifecycle_status": "published",
-                },
-            )
-            self.service.session.commit()
-        except Exception:
-            logger.warning(
-                "Failed to enqueue context size hint for %s", project_id, exc_info=True
             )
 
     def _latest_token_totals(
@@ -7214,9 +7170,27 @@ class RootAgentEngine:
         chunks = split_markdown_sections(content) if color == "blue" else [content]
         footer = ([f"执行：{state.root_provider_name} · {state.root_model or '模型未报告'}"]
                   if state else [])
+        # Keep the daily hint on the last report page so it cannot freeze
+        # the report while Owner is reviewing it. Retries reuse this payload.
+        timing = self._turn_timings.get(project.id)
+        tokens = timing.context_input_tokens if timing else None
+        threshold = self.settings.context_size_warning_tokens
+        hint_day = None
+        if isinstance(tokens, int) and 0 < threshold <= tokens:
+            day = datetime.now().date().isoformat()
+            previous = self.session.exec(select(NotificationOutbox.id).where(
+                NotificationOutbox.project_id == project.id,
+                func.date(NotificationOutbox.created_at, "localtime") == day,
+                (NotificationOutbox.dedupe_key == f"context-hint-{project.id}-{day}")
+                | (NotificationOutbox.payload["context_hint_day"].as_string() == day),
+            ).limit(1)).first()
+            if not previous:
+                hint_day = day
         notices = []
         for page, chunk in enumerate(chunks, start=1):
             key = f"{prefix}:{page}" if color == "blue" else prefix
+            if page == len(chunks) and hint_day:
+                footer = [*footer, f"当前会话约 {tokens // 1000}K tokens，可能影响速度。新任务可用 /new 开新会话，项目目录不变。"]
             payload = {
                 "card": build_content_card(title, chunk, page=page, total=len(chunks), color=color, footer=footer),
                 "projection_key": key,
@@ -7227,6 +7201,8 @@ class RootAgentEngine:
                 "root_result_page": page,
             }
             if page == len(chunks):
+                if hint_day:
+                    payload["context_hint_day"] = hint_day
                 payload["root_report"] = {
                     "title": title,
                     "content": content,

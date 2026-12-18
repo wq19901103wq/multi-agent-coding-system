@@ -486,6 +486,7 @@ def build_progress_card(
     title: str,
     current: str,
     *,
+    summary_prefix: str = "",
     steps: list[str] | None = None,
     activities: list[str] | None = None,
     hidden_steps: list[str] | None = None,
@@ -573,7 +574,8 @@ def build_progress_card(
             )
     _append_secondary_sections(elements, footer=footer, details=details)
     summary = re.sub(r"[`*_#>\[\]]", "", f"{title}\n{current}")
-    summary = re.sub(r"\s+", " ", summary).strip()[:500]
+    # The prefix is plain text. Preserve model IDs even when they contain underscores.
+    summary = re.sub(r"\s+", " ", f"{summary_prefix} {summary}").strip()[:500]
     return {
         "schema": "2.0",
         "config": {

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from mac_system.agents.codex_approvals import codex_request
+from mac_system.agents.codex_approvals import MCP_ELICITATION, codex_request
 from mac_system.agents.process_lifecycle import stop_process_tree
 from mac_system.agents.proxy_recovery import recover_dead_proxy_nodes
 from mac_system.agents.root_runtime import (
@@ -34,6 +34,7 @@ from mac_system.agents.root_runtime import (
 )
 
 _NATIVE_APPROVAL_METHODS = frozenset({
+    MCP_ELICITATION,
     "item/commandExecution/requestApproval",
     "item/fileChange/requestApproval",
     "item/permissions/requestApproval",

@@ -3072,10 +3072,10 @@ async def test_codex_root_can_disable_execution_environment_without_hiding_host_
     "sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain",
     "resolved", "disconnected", "subagent",
 ])
+@pytest.mark.parametrize("method", ["item/commandExecution/requestApproval", "mcpServer/elicitation/request"])
 async def test_native_approval_transport_tracks_live_root_request(
-    monkeypatch, tmp_path, outcome
+    monkeypatch, tmp_path, outcome, method
 ):
-    method = "item/commandExecution/requestApproval"
     thread_id = "child-thread" if outcome == "subagent" else "thread-1"
     request = {
         "jsonrpc": "2.0",
@@ -3083,6 +3083,16 @@ async def test_native_approval_transport_tracks_live_root_request(
         "method": method,
         "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "command-1"},
     }
+    accept, decline = {"decision": "accept"}, {"decision": "decline"}
+    if method == "mcpServer/elicitation/request":
+        request["params"].pop("itemId")
+        request["params"].update({
+            "serverName": "browser", "mode": "form", "message": "Allow once?",
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state"},
+        })
+        accept = {"action": "accept", "content": {}, "_meta": None}
+        decline = {"action": "decline", "content": None, "_meta": None}
 
     class ApprovalProcess(_FakeProcess):
         async def receive(self, message):
@@ -3172,7 +3182,7 @@ async def test_native_approval_transport_tracks_live_root_request(
 
     async def on_request(req):
         ordinary_calls.append((req.request_key, req.turn_id))
-        return {"decision": "decline"}
+        return decline
 
     async def on_approval(req, reply):
         root_calls.append((req.request_key, req.turn_id))
@@ -3192,11 +3202,11 @@ async def test_native_approval_transport_tracks_live_root_request(
 
                 if outcome in {"deferred_write_error", "incomplete_drain"}:
                     with pytest.raises(OSError, match="pipe closed|write buffer"):
-                        await reply.send({"decision": "accept"}, submit, confirm)
+                        await reply.send(accept, submit, confirm)
                     assert not reply.is_pending()
                     process.complete_turn()
                 else:
-                    assert await reply.send({"decision": "accept"}, submit, confirm)
+                    assert await reply.send(accept, submit, confirm)
             else:
                 if outcome == "resolved":
                     process.resolve_request()
@@ -3228,15 +3238,19 @@ async def test_native_approval_transport_tracks_live_root_request(
         await runtime.close()
 
     responses = [message.get("result") for message in process.messages if message.get("id") == 901]
-    if outcome == "subagent":
-        assert ordinary_calls == [(f"native-approval:{method}:command-1", "turn-1")]
-        assert root_calls == []
-        assert responses == [{"decision": "decline"}]
+    [(key, turn_id)] = ordinary_calls + root_calls
+    assert turn_id == "turn-1"
+    if method == "mcpServer/elicitation/request":
+        assert key.startswith(f"native-approval:{method}:mcp-elicitation:")
     else:
-        assert root_calls == [(f"native-approval:{method}:command-1", "turn-1")]
+        assert key == f"native-approval:{method}:command-1"
+    if outcome == "subagent":
+        assert root_calls == []
+        assert responses == [decline]
+    else:
         assert ordinary_calls == []
         assert handler_exited.is_set()
-        assert responses == ([{"decision": "accept"}] if outcome in {"sent", "terminal_during_drain"} else [])
+        assert responses == ([accept] if outcome in {"sent", "terminal_during_drain"} else [])
     assert submitted == (
         [True] if outcome in {"sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain"} else []
     )

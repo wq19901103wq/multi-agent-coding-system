@@ -131,6 +131,34 @@ def test_progress_card_shows_current_executor_model_and_root_fallback():
     assert "当前执行：Codex · gpt-codex" in rendered
 
 
+def test_progress_summary_keeps_lead_first_during_parallel_work():
+    state = progress_state()
+    state.root_model = "gpt-6.3-astra"
+    state.executor = "Codex"
+    state.model = "gpt-6-luna"
+    for index in range(11):
+        state.agent_executions[str(index)] = _AgentExecution(
+            display="Codex", kind="external", model=state.model, activity="核对数据" * 30,
+        )
+    card = _render_progress_card("[项目] 项目进展", state)
+    summary = card["config"]["summary"]["content"]
+    assert summary.startswith("主助手：Codex · gpt-6.3-astra 项目 项目进展")
+    assert len(summary) == 500
+    assert "Codex · gpt-6-luna" in card["body"]["elements"][0]["content"]
+
+
+def test_progress_summary_never_borrows_worker_model_and_tracks_lead_updates():
+    state = progress_state()
+    state.root_provider_name = "Claude Code"
+    state.executor = "Codex"
+    state.model = "gpt-6-luna"
+    card = _render_progress_card("项目进展", state)
+    assert card["config"]["summary"]["content"].startswith("主助手：Claude Code · 模型未报告")
+    state.root_model = "vendor/model_v2"
+    card = _render_progress_card("项目进展", state)
+    assert card["config"]["summary"]["content"].startswith("主助手：Claude Code · vendor/model_v2")
+
+
 def test_progress_card_shows_step_and_collaborator_models_without_fallbacks():
     state = progress_state()
     state.root_provider_name = "Codex"

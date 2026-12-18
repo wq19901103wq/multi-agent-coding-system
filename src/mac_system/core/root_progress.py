@@ -765,6 +765,7 @@ def _render_progress_card(
     return build_progress_card(
         title,
         view.current,
+        summary_prefix=f"主助手：{state.root_provider_name} · {state.root_model or '模型未报告'}",
         steps=view.steps,
         activities=view.activities,
         hidden_steps=view.hidden_steps,

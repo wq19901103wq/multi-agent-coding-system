@@ -102,6 +102,7 @@ ADAPTERS["example_cli"] = CodingAgent(
 - 支持运行中追加时，校验当前轮次后提交。协议不支持或明确未提交时，像 DSH 一样抛出 `ProjectLeadRuntimeError`，由宿主将消息排到下一轮。不要返回虚假的成功回执。
 - 支持当前轮完工提醒时实现 `notify_completion(thread_id, turn_id, text)`。只向匹配的活动轮次发送内部状态。没有该接口时，沿用派工工具回执中的 `completion_notices`。
 - 用 `AgentEvent` 和 `TurnResult` 返回公开事件与终态。通过[审批适配层](../src/mac_system/agents/approval_adapter.py)转换原生审批和提问，交给宿主判断授权并展示原卡，再把答复送回原请求。
+- Codex 的 MCP 工具审批复用同一次性授权和回执流程。仅当前主助手会话、当前轮次的 `mcp_tool_call` 空表单可按 `native_once` 返回 `{"action":"accept","content":{},"_meta":null}`。不把请求列出的持久化选项带入答复。验收覆盖重复请求、授权撤回、回执投递失败和断流，见 `tests/test_native_approval.py` 和 `tests/test_root_runtime.py`。
 - 需要持久工具、累计用量或原生子任务事件时，在同一条登记中传入 `capabilities=LeadCapabilities(...)`，对应字段为 `persistent_tools`、`cumulative_usage`、`native_children`。
 
 ## 独立的 Project Owner 权限

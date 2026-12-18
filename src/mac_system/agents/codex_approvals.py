@@ -13,6 +13,26 @@ from mac_system.agents.approval_adapter import (
 from mac_system.utils.redaction import redact_secrets, redact_text
 
 
+MCP_ELICITATION = "mcpServer/elicitation/request"
+
+
+def _mcp_tool_approval(params: dict[str, Any]) -> bool:
+    metadata = params.get("_meta")
+    schema = params.get("requestedSchema")
+    return (
+        params.get("mode") == "form"
+        and isinstance(metadata, dict)
+        and metadata.get("codex_approval_kind") == "mcp_tool_call"
+        and isinstance(schema, dict)
+        and schema.get("type") == "object"
+        and schema.get("properties") == {}
+        and schema.get("required") in (None, [])
+        and all(isinstance(v, str) and v.strip() for v in (
+            params.get("serverName"), metadata.get("tool_name"), params.get("message"),
+        ))
+    )
+
+
 def _turn_choice(responses):
     return "允许本轮" if responses["允许本轮"]["permissions"] else "拒绝"
 
@@ -25,10 +45,12 @@ def codex_request(method: str, params: dict[str, Any]) -> UserInputRequest | App
 
     scope = None
     automatic = one_time_choice
-    if method == "mcpServer/elicitation/request":
+    if method == MCP_ELICITATION:
         # MCP elicitations have no item ID. An answer belongs to one live RPC.
         item_id = callback = f"mcp-elicitation:{uuid4().hex}"
-        automatic = None
+
+        def automatic(responses):
+            return next((k for k, v in responses.items() if matches_grant(v)), None)
     else:
         callback = str(params.get("approvalId") or item_id).strip()
         if method == "item/fileChange/requestApproval":
@@ -43,7 +65,21 @@ def codex_request(method: str, params: dict[str, Any]) -> UserInputRequest | App
             raise RuntimeError("Native approval request is incomplete")
         return _native_approval_spec(method, {**params, "provider": provider}, file_changes=changes)
 
+    def authorization(service, project_id):
+        if method != MCP_ELICITATION:
+            return service.get_native_approval_authorization(project_id, method, params)
+        if params.get("provider", "Codex") != "Codex" or not _mcp_tool_approval(params):
+            return None
+        if not service.is_current_operation(
+            project_id, "codex", params.get("threadId"), params.get("turnId"),
+        ):
+            return None
+        return service.get_operation_approval_authorization(project_id)
+
     def matches_grant(response):
+        if method == MCP_ELICITATION:
+            # The request may offer session/always. Never persist either choice.
+            return response == {"action": "accept", "content": {}, "_meta": None}
         if method == "item/permissions/requestApproval":
             return response == {"permissions": params["permissions"], "scope": "turn"}
         return response == {"decision": "accept"}
@@ -51,9 +87,7 @@ def codex_request(method: str, params: dict[str, Any]) -> UserInputRequest | App
     # The host adds a unique suffix for each live approval.
     key = f"native-approval:{method}:{callback}" if item_id and callback else ""
     return ApprovalRequest(key, params.get("turnId"), describe, _native_approval_resolution,
-                           automatic, scope,
-                           authorization=lambda service, project_id: service.get_native_approval_authorization(
-                               project_id, method, params),
+                           automatic, scope, authorization=authorization,
                            matches_grant=matches_grant,
                            owner_eligible=params.get("kind") != "humanCommand")
 
@@ -67,30 +101,18 @@ def _native_approval_spec(
     """Map Codex v2 approval requests to one mobile choice and response.
 
     The method names and response shapes match Codex app-server 0.144.1.
-    MAC does not classify commands or invent an approval protocol; the
-    isolated Project Owner or the human chooses from Codex's native decisions.
+    A matching local grant or the user chooses from Codex's native decisions.
     """
 
     provider_name = str(params.get("provider") or "Codex")
     question_id = "approval_decision"
-    if method == "mcpServer/elicitation/request":
-        metadata = params.get("_meta")
-        schema = params.get("requestedSchema")
-        if (
-            params.get("mode") != "form"
-            or not isinstance(metadata, dict)
-            or metadata.get("codex_approval_kind") != "mcp_tool_call"
-            or not isinstance(schema, dict)
-            or schema.get("type") != "object"
-            or schema.get("properties") != {}
-            or schema.get("required")
-        ):
+    if method == MCP_ELICITATION:
+        if not _mcp_tool_approval(params):
             raise RuntimeError("Unsupported MCP elicitation: expected an empty tool-approval form")
-        server = str(params.get("serverName") or "").strip()
-        tool = str(metadata.get("tool_name") or "").strip()
-        message = str(params.get("message") or "").strip()
-        if not server or not tool or not message:
-            raise RuntimeError("MCP tool approval request is incomplete")
+        metadata = params["_meta"]
+        server = params["serverName"].strip()
+        tool = metadata["tool_name"].strip()
+        message = params["message"].strip()
         details = [f"MCP 服务：{server}", f"工具：{tool}"]
         if metadata.get("tool_description"):
             details.append(str(metadata["tool_description"]))

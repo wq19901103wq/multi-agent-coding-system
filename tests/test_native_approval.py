@@ -13,7 +13,7 @@ from sqlmodel import Session, select
 import mac_system.core.root_agent as root_agent_module
 from mac_system.agents.approval_adapter import operation_approval
 from mac_system.agents.claude_runtime import ClaudeCodeThread, PermissionResultAllow
-from mac_system.agents.codex_approvals import codex_request
+from mac_system.agents.codex_approvals import MCP_ELICITATION, codex_request
 from mac_system.agents.dsh_runtime import DshACPThread
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.root_runtime import NativeApprovalHandler, NativeApprovalReply
@@ -38,6 +38,18 @@ _AUTHORIZED_COMMAND = {
     "cwd": "/repo",
     "environmentId": "local",
 }
+
+
+def mcp_params():
+    return {
+        "threadId": "thread-1", "turnId": "turn-1", "serverName": "cua_repl",
+        "mode": "form", "message": "Allow app access?",
+        "requestedSchema": {"type": "object", "properties": {}},
+        "_meta": {
+            "codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state",
+            "tool_params": {"app": "example"}, "persist": ["session", "always"], "riskLevel": "low",
+        },
+    }
 
 
 @pytest.fixture
@@ -240,7 +252,7 @@ async def test_callback_never_approves_outside_grant_or_live_turn(
     "kind,decisions", [
         ("command", ["accept"]), ("command", ["acceptForSession", "accept"]),
         ("commandExecution", None), ("commandExecution", ["acceptForSession", "accept"]),
-        ("fileChange", None), ("permissions", None),
+        ("fileChange", None), ("permissions", None), ("mcp", None),
     ],
 )
 async def test_automatic_native_approval_persists_answer_and_receipt(
@@ -248,12 +260,16 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
 ):
     session, engine = root_context
     project_id = authorized_native_approval
+    if kind == "mcp":
+        engine.store.set_native_thread(project_id, "thread-1")
     engine.store.set_turn(project_id, turn_id="turn-1", status="running")
     permissions = {"network": {"enabled": True}}
     if kind != "command":
         enable_once(session, project_id)
     expected_response = ({"permissions": permissions, "scope": "turn"}
                          if kind == "permissions" else {"decision": "accept"})
+    if kind == "mcp":
+        expected_response = {"action": "accept", "content": {}, "_meta": None}
 
     deliveries = []
 
@@ -303,6 +319,8 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
     monkeypatch.setattr(root_agent_module.ProjectOwner, "decide", unexpected_owner)
     method = f"item/{'commandExecution' if kind == 'command' else kind}/requestApproval"
     params = {"turnId": "turn-1", "itemId": "test-approval"}
+    if kind == "mcp":
+        method, params = MCP_ELICITATION, mcp_params()
     if kind == "permissions":
         params.update(permissions=permissions, cwd="/repo")
     if kind == "commandExecution":
@@ -352,7 +370,7 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
         "missing_command", "missing_environment", "other_command", "other_directory",
         "other_environment", "additional_permissions", "child_request", "network_request",
         "policy_amendment", "file_change", "permission_grant", "other_provider",
-        "no_command_scope",
+        "no_command_scope", "mcp_commands_only", "mcp_revoked",
     ],
 )
 async def test_automatic_native_approval_falls_back_to_native_card(
@@ -368,7 +386,13 @@ async def test_automatic_native_approval_falls_back_to_native_card(
         "itemId": "native-fallback", **_AUTHORIZED_COMMAND,
         "availableDecisions": ["accept", "cancel"],
     }
-    if case == "legacy_mode":
+    if case in {"mcp_commands_only", "mcp_revoked"}:
+        engine.store.set_native_thread(project_id, "thread-1")
+        engine.store.set_turn(project_id, turn_id="turn-1", status="running")
+        if case == "mcp_revoked":
+            enable_once(session, project_id)
+        method, params = MCP_ELICITATION, mcp_params()
+    elif case == "legacy_mode":
         project.approval_config = {"mode": "auto"}
     elif case == "malformed":
         project.approval_config = {"mode": "auto", "authorization": "human-instruction"}
@@ -430,7 +454,7 @@ async def test_automatic_native_approval_falls_back_to_native_card(
     assert project.approval_config["mode"] == "auto"
 
     async def send(_response, submit, _confirm):
-        if case == "revoked_during_write":
+        if case in {"revoked_during_write", "mcp_revoked"}:
             with Session(session.get_bind()) as other_session:
                 revoked = other_session.get(Project, project_id)
                 revoked.approval_config = {"mode": "normal"}
@@ -706,3 +730,29 @@ def test_native_once_excludes_other_scopes(root_context, authorized_native_appro
         assert engine.service.get_native_approval_authorization(
             project.id, method, {**_AUTHORIZED_COMMAND, **overrides}
         ) is None
+
+
+def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized_native_approval):
+    session, engine = root_context
+    pid = authorized_native_approval
+    engine.store.set_native_thread(pid, "thread-1")
+    engine.store.set_turn(pid, turn_id="turn-1", status="running")
+    enable_once(session, pid)
+    params = mcp_params()
+    params["serverName"] = "another-server"
+    params["_meta"]["tool_name"] = "inspect"
+    request = codex_request(MCP_ELICITATION, params)
+    assert request.authorization(engine.service, pid)["scope"] == "native_once"
+    once = {"action": "accept", "content": {}, "_meta": None}
+    session_choice = {**once, "_meta": {"persist": "session"}}
+    assert request.automatic({"session": session_choice, "once": once}) == "once"
+    assert not request.matches_grant(session_choice)
+    assert not request.matches_grant({**once, "content": {"confirmed": True}})
+    for change in (
+        {"turnId": None}, {"turnId": "old"}, {"threadId": "child"}, {"provider": "other"},
+        {"mode": "url"}, {"serverName": ""}, {"_meta": {}},
+        {"_meta": {**params["_meta"], "tool_name": ""}},
+        {"requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}},
+    ):
+        other = codex_request(MCP_ELICITATION, {**params, **change})
+        assert other.authorization(engine.service, pid) is None

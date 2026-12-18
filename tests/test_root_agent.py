@@ -3837,6 +3837,34 @@ async def test_completed_report_is_published_before_owner_review(
     }
 
 
+@pytest.mark.parametrize("case", ["normal", "disabled", "below", "legacy"])
+def test_context_hint_only_on_last_page_once_per_day(root_context, monkeypatch, case):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    engine.feishu_bridge = object()
+    engine.settings.context_size_warning_tokens = 0 if case == "disabled" else 60_000
+    engine._turn_timings[project.id] = _TurnTiming(
+        scheduled=1, run_started=1, context_input_tokens=59_999 if case == "below" else 60_000,
+    )
+    if case == "legacy":
+        day = root_agent_module.datetime.now().date().isoformat()
+        engine.service.enqueue_notification(
+            dedupe_key=f"context-hint-{project.id}-{day}", project_id=project.id,
+            recipient_id="oc-chat", intent_type="progress", payload={"subject_type": "context_hint"},
+        )
+    monkeypatch.setattr(root_agent_module, "split_markdown_sections", lambda _: ["first", "last"])
+    for turn in ("a", "b"):
+        first, last = engine._stage_turn_report(
+            project, TurnResult("thread", turn, "completed", "first last", ()),
+            user_request="report", request_origin="human", parent_decision_id=None,
+        )
+        session.commit()
+        assert "/new" not in str(first.payload)
+        assert "/new" not in last.payload["root_report"]["content"]
+        assert ("/new" in str(last.payload["card"])) == (case == "normal" and turn == "a")
+
+
 @pytest.mark.parametrize("outcome", ["late", "failed", "cancelled"])
 def test_report_retries_wait_for_earlier_pages(root_context, monkeypatch, outcome):
     session, engine = root_context
@@ -3994,6 +4022,8 @@ async def test_report_card_exposes_owner_review_lifecycle_without_extra_no_actio
 ):
     session, engine = root_context
     engine.store.ensure("proj-root")
+    engine.settings.context_size_warning_tokens = 60_000
+    engine._turn_timings["proj-root"] = _TurnTiming(scheduled=1, run_started=1, context_input_tokens=61_000)
 
     class RecordingBridge:
         def __init__(self):
@@ -4038,6 +4068,12 @@ async def test_report_card_exposes_owner_review_lifecycle_without_extra_no_actio
     review = session.exec(select(ProjectOwnerReview)).one()
     assert review.status == "pending"
     assert review.input_payload["report_card"]["message_id"] == "om-1"
+    engine._persist_turn_timing(project.id, "completed", "turn-owner-visible")
+    assert not session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key.startswith("context-hint-")
+    )).first()
+    assert "61K" in str(bridge.sent[0][2])
+    assert "61K" in str(bridge.updated[0][1])
     assert len(scheduled) == 1
 
     async def no_action(
@@ -4074,6 +4110,8 @@ async def test_report_card_exposes_owner_review_lifecycle_without_extra_no_actio
     assert len(bridge.updated) == 2
     completed_card = bridge.updated[-1][1]
     assert "Project Owner · 已审阅 · 无需新决定 · 5 秒" in str(completed_card)
+    assert "61K" in str(completed_card)
+    assert {message_id for message_id, _ in bridge.updated} == {"om-1"}
     assert "Agent 与用量详情" in str(completed_card)
     projection = engine.service.get_card_projection(
         "root-result:turn-owner-visible:1"
