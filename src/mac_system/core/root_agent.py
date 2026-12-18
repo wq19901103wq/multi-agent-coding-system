@@ -671,10 +671,21 @@ def _task_binding(project: Project, root: RootAgentSession) -> list:
             root.provider, root.native_thread_id]
 
 
-def _schedule_unfinished_task(bind, runtime, settings, review: ProjectOwnerReview) -> None:
+def _task_notice(review: ProjectOwnerReview):
+    return select(NotificationOutbox.id).where(
+        NotificationOutbox.dedupe_key == _owner_card_key(review),
+        NotificationOutbox.project_id == review.project_id,
+    )
+
+
+def _schedule_unfinished_task(session, runtime, settings, review: ProjectOwnerReview) -> None:
+    # The outbox owns delivery retries. Without a durable notice the review
+    # stays recoverable and no work starts.
+    if not session.exec(_task_notice(review)).first():
+        return
     # The review identifies the claim. Never submit its recommendation as user input.
     schedule_root_turn(
-        bind, runtime, settings, review.project_id, "", request_origin="task_continuation",
+        session.get_bind(), runtime, settings, review.project_id, "", request_origin="task_continuation",
         reply_context={"kind": "report", "subject_type": "project_owner_review", "subject_ref": review.id},
     )
 
@@ -738,11 +749,9 @@ def schedule_project_owner_review(
                         return
                     if (pending["binding"] == _task_binding(project, RootSessionStore(session).settings_view(project))
                             and service.is_project_owner_review_current(review_id)
-                            and not session.exec(select(NotificationOutbox.id).where(
-                                NotificationOutbox.dedupe_key == _owner_card_key(review),
-                            )).first()):
+                            and not session.exec(_task_notice(review)).first()):
                         await RootAgentEngine._deliver_owner_review_status(service, None, project, review)
-                    _schedule_unfinished_task(bind, runtime, settings, review)
+                    _schedule_unfinished_task(session, runtime, settings, review)
                     return
                 if project is None:
                     service.fail_project_owner_review(
@@ -1562,6 +1571,7 @@ class RootAgentEngine:
         claimed = self.session.execute(update(ProjectOwnerReview).where(
             ProjectOwnerReview.id == review_id, ProjectOwnerReview.status == "completed",
             ProjectOwnerReview.continue_execution.is_(True),
+            _task_notice(review).exists(),
             ProjectOwnerReview.input_payload["pending_task"]["source_ref"].as_string() == pending["source_ref"],
         ).values(input_payload=func.json_remove(
             ProjectOwnerReview.input_payload, "$.pending_task",
@@ -2584,6 +2594,11 @@ class RootAgentEngine:
         if not pinned_thread_id and (self.store.ensure(project.id).provider_handoff or {}).get("status") != "pending":
             await self._maybe_restore_quota_failover(project)
         durable = self.store.ensure(project.id)
+        if recovery_thread_id and durable.last_request_origin == "task_continuation":
+            # Startup dispatches all interrupted turns as system_recovery.
+            # A claimed assignment remains pinned, including on a second restart.
+            expected_thread_id = recovery_thread_id
+            expected_provider = durable.provider
         round_id = durable.active_history_round_id
         handoff = durable.provider_handoff or {}
         # Restart can land between persisting the target and starting its turn.
@@ -6120,6 +6135,7 @@ class RootAgentEngine:
         ref = _unfinished_task_ref(result, authority_round)
         root = self.store.settings_view(project) if ref else None
         if (ref and review_id and policy_actor_is_owner and project.status == "active"
+                and project.feishu_chat_id and (review.input_payload.get("report_card") or {}).get("projection_key")
                 and authority_round.native_thread_id and authority_round.id == history_round_id
                 and authority_round.native_thread_id == root.native_thread_id
                 and not (project.context or {}).get("auto_recovery_paused")):
@@ -6133,7 +6149,7 @@ class RootAgentEngine:
         self.session.commit()
         await self._sync_report_owner_review_card(project, review, parent_decision=parent_decision)
         if review.continue_execution:
-            _schedule_unfinished_task(self.bind, self.runtime, self.settings, review)
+            _schedule_unfinished_task(self.session, self.runtime, self.settings, review)
         else:
             await self._send_owner_choice(choice)
 
@@ -6149,7 +6165,7 @@ class RootAgentEngine:
     ) -> None:
         """Project durable Owner state back onto the source report card."""
 
-        if self.feishu_bridge is None or not project.feishu_chat_id:
+        if not project.feishu_chat_id or (self.feishu_bridge is None and not review.continue_execution):
             return
         await self._deliver_owner_review_status(
             service or self.service, self.feishu_bridge, project, review,

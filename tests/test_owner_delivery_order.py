@@ -13,6 +13,7 @@ from mac_system.api import main
 from mac_system.core import root_agent as root
 from mac_system.core.notification_service import deliver_card, retry_notification
 from mac_system.core.project_service import ProjectService
+from mac_system.core.root_sessions import recover_interrupted_native_turns
 from mac_system.feishu.bridge import FeishuBridge
 from mac_system.models import NotificationOutbox, Project, ProjectDecision, ProjectOwnerReview
 from tests.test_root_agent import root_context as root_context
@@ -49,14 +50,14 @@ def test_unfinished_task_requires_current_assignment_and_no_user_decision():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interruption", [
-    "restart", "before_card", "pause", "disabled", "new_input", "switch", "writer", "claude",
+    "restart", "before_card", "enqueue_failure", "after_claim", "pause", "disabled",
+    "new_input", "switch", "writer", "claude",
 ])
 async def test_unfinished_task_resumes_only_original_input_once(root_context, monkeypatch, interruption):
     session, engine = root_context
     service = engine.service
     project = service.require_project("proj-root")
-    if interruption in {"restart", "before_card"}:
-        project.feishu_chat_id = "chat"
+    project.feishu_chat_id = "chat"
     if interruption == "claude":
         engine.store.ensure(project.id, provider="claude_code")
     engine.store.set_native_thread(project.id, "thread")
@@ -87,6 +88,12 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
         with pytest.raises(asyncio.CancelledError):
             await report
         schedule.assert_not_called()
+    elif interruption == "enqueue_failure":
+        with monkeypatch.context() as outage:
+            outage.setattr(service, "enqueue_notification", Mock(side_effect=OSError("outbox unavailable")))
+            await report
+        schedule.assert_not_called()
+        assert engine._claim_unfinished_task(project, job.id) is None
     else:
         await report
         schedule.assert_called_once()
@@ -103,9 +110,7 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
         engine.store.set_native_thread(project.id, "different")
     elif interruption == "new_input":
         service.begin_project_history_round(project.id, user_request="先停一下")
-    elif interruption in {"restart", "before_card"}:
-        if interruption == "restart":
-            await engine._deliver_owner_review_status(service, None, project, job)
+    elif interruption in {"restart", "before_card", "enqueue_failure"}:
         schedule_job = Mock()
         monkeypatch.setattr(root, "_schedule_owner_job", schedule_job)
         with Session(session.get_bind()) as new_session:
@@ -121,11 +126,17 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
             assert notice.payload["update_message_id"] == "original-report"
             assert "已安排续做" in str(notice.payload["card"])
         schedule.side_effect = check_card
+        if interruption == "enqueue_failure":
+            with monkeypatch.context() as outage:
+                outage.setattr(ProjectService, "enqueue_notification", Mock(side_effect=OSError("still down")))
+                await schedule_job.call_args.args[1]()
+            schedule.assert_not_called()
+            assert service.list_recoverable_project_owner_reviews() == [job]
         await schedule_job.call_args.args[1]()
         assert schedule.call_count == (2 if interruption == "restart" else 1)
     runtime = SimpleNamespace(thread_id=None, create_thread=AsyncMock(), close=AsyncMock())
     async def resume(thread_id):
-        if interruption == "writer":
+        if interruption in {"writer", "after_claim"}:
             raise root.ProjectLeadRuntimeError("already has an active writer")
         runtime.thread_id = thread_id
     runtime.resume_thread = AsyncMock(side_effect=resume)
@@ -135,9 +146,28 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     monkeypatch.setattr(engine, "_apply_turn_settings", settings)
     for args, kwargs in schedule.call_args_list:
         assert kwargs["request_origin"] == "task_continuation"
-        if interruption == "writer":
+        if interruption in {"writer", "after_claim"}:
+            transfer = AsyncMock(return_value=False)
+            monkeypatch.setattr(engine, "_switch_interrupted", transfer)
+            if interruption == "after_claim":
+                begin = engine.store.begin_turn
+                def crash(*pos, **kw):
+                    begin(*pos, **kw)
+                    raise asyncio.CancelledError
+                with monkeypatch.context() as restart:
+                    restart.setattr(engine.store, "begin_turn", crash)
+                    for _ in range(2):
+                        with pytest.raises(asyncio.CancelledError):
+                            await engine.run(*args[3:], **kwargs)
+                        assert recover_interrupted_native_turns(session) == [project.id]
+                        thread, saved, origin, _ = engine.store.get_restart_recovery(project.id)
+                        assert (thread, origin) == ("thread", "task_continuation")
+                        assert request in saved and "额外生成图表" not in saved
+                        args = (*args[:3], project.id, saved)
+                        kwargs = dict(request_origin="system_recovery", recovery_thread_id=thread)
             with pytest.raises(root.ProjectLeadRuntimeError, match="active writer"):
                 await engine.run(*args[3:], **kwargs)
+            transfer.assert_not_awaited()
             runtime.resume_thread.assert_awaited_once_with("thread")
             assert engine.store.ensure(project.id).native_thread_id == "thread"
         else:
@@ -146,7 +176,7 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     runtime.create_thread.assert_not_awaited()
     reviewer.assert_awaited_once()
     assert not service.list_recoverable_project_owner_reviews()
-    if interruption in {"restart", "before_card", "claude"}:
+    if interruption in {"restart", "before_card", "enqueue_failure", "claude"}:
         run.assert_awaited_once()
         runtime.resume_thread.assert_awaited_once_with("thread")
         trigger = run.await_args.args[0]

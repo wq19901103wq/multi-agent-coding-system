@@ -395,7 +395,10 @@ class RootSessionStore:
             row.last_user_request = (recovery_request or user_request).strip() or row.last_user_request
         if request_origin in {"human", "human_aligned"}:
             history_service.consume_user_choice(project_id, parent_decision_id)
-        row.last_request_origin = request_origin
+        # Restart is a transport event. Preserve the original assignment's
+        # thread restriction through successive interruptions.
+        if request_origin != "system_recovery" or row.last_request_origin != "task_continuation":
+            row.last_request_origin = request_origin
         row.last_parent_decision_id = parent_decision_id
         row.restart_recovery_pending = False
         project_row = self.session.get(Project, project_id)
