@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from pathlib import Path
+from time import time
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -44,7 +45,7 @@ _NATIVE_APPROVAL_METHODS = frozenset({
 })
 
 
-def _verified_computer_bridge(pid: int) -> psutil.Process | None:
+def _verified_computer_bridge(pid: int, ready_at: float) -> psutil.Process | None:
     """Bind the launched local plugin to this release's reviewed registration."""
     try:
         config = Path(os.environ["MAC_CUA_CONFIG"])
@@ -59,12 +60,18 @@ def _verified_computer_bridge(pid: int) -> psutil.Process | None:
         if hashlib.sha256(binary.read_bytes()).hexdigest() != binary_hash:
             return None
         modified = max(path.stat().st_mtime for path in (config, plugin, binary))
-        for child in psutil.Process(pid).children():
-            if (child.exe() == str(binary) and child.create_time() >= modified
-                    and child.cmdline() == [str(binary), *spec["args"]]):
-                env = child.environ()
-                if all(env.get(k) == v for k, v in spec["env"].items()):
-                    return child
+        # The separate node_repl server runs the same executable without
+        # the registered CUA arguments. Never pick the first of two bridges.
+        candidates = [child for child in psutil.Process(pid).children()
+                      if child.cmdline()[1:] == spec["args"]]
+        if len(candidates) != 1:
+            return None
+        child = candidates[0]
+        if child.exe() != str(binary) or not modified <= child.create_time() <= ready_at:
+            return None
+        env = child.environ()
+        if all(env.get(k) == v for k, v in spec["env"].items()):
+            return child
     except (KeyError, OSError, ValueError, TypeError, psutil.Error):
         pass
     return None
@@ -544,6 +551,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
         self._inbound: asyncio.Queue[JsonObject] = asyncio.Queue()
         self._live_approval_requests: dict[int | str, _LiveApprovalRequest] = {}
         self._bundled_calls: dict[str, tuple[str, str]] = {}
+        self._cua_startup: tuple[str, float] | None = None
         self._seen_approval_requests: dict[int | str, str] = {}
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
@@ -706,6 +714,7 @@ class CodexAppServerThread(ProjectLeadRuntime):
         self._discard_approval_requests()
         self._seen_approval_requests.clear()
         self._bundled_calls.clear()
+        self._cua_startup = None
         if self._native_proxy_recovery_task is not None:
             self._native_proxy_recovery_task.cancel()
         process = self._process
@@ -1394,9 +1403,11 @@ class CodexAppServerThread(ProjectLeadRuntime):
         if not isinstance(call_id, str) or params.get("environmentId") != "local":
             return None
         call = self._bundled_calls.get(call_id)
-        if call != (params.get("turnId"), params.get("serverName")):
+        startup = self._cua_startup
+        if (not startup or startup[0] != params.get("threadId") or not startup[1]
+                or call != (params.get("turnId"), params.get("serverName"))):
             return None
-        return lambda: self._bundled_calls.get(call_id) is call
+        return lambda: self._cua_startup is startup and self._bundled_calls.get(call_id) is call
 
     async def _answer_live_approval(self, approval: _LiveApprovalRequest) -> None:
         request_id = approval.message["id"]
@@ -1451,7 +1462,9 @@ class CodexAppServerThread(ProjectLeadRuntime):
                 return
             origin = approval.mcp_origin
             if origin is not None:
-                bridge = await asyncio.to_thread(_verified_computer_bridge, process.pid)
+                startup = self._cua_startup
+                bridge = (await asyncio.to_thread(_verified_computer_bridge, process.pid, startup[1])
+                          if startup and origin() else None)
                 if not is_pending():
                     return
                 if bridge is None:
@@ -1619,6 +1632,20 @@ class CodexAppServerThread(ProjectLeadRuntime):
         params = message.get("params")
         params = params if isinstance(params, dict) else {}
         event_thread_id = str(params.get("threadId") or "")
+        if method == "mcpServer/startupStatus/updated" and params.get("name") == "cua_repl":
+            # Codex scopes server keys by environment. A reconnect can leave
+            # the old stdio child alive; its replies have no connection ID.
+            # Trust only the first local startup until this app-server closes.
+            state = params.get("status")
+            local = bool(event_thread_id) and params.get("environmentId") == "local"
+            if local and state == "starting" and self._cua_startup is None:
+                self._cua_startup = (event_thread_id, 0.0)
+            elif local and state == "ready" and self._cua_startup and self._cua_startup[0] == event_thread_id:
+                if not self._cua_startup[1]:
+                    self._cua_startup = (event_thread_id, time())
+            else:
+                self._cua_startup = ("", 0.0)
+            return
         if self.thread_id and event_thread_id and event_thread_id != self.thread_id:
             return
         if method == "turn/started":

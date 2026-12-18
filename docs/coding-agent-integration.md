@@ -103,7 +103,7 @@ ADAPTERS["example_cli"] = CodingAgent(
 - 支持当前轮完工提醒时实现 `notify_completion(thread_id, turn_id, text)`。只向匹配的活动轮次发送内部状态。没有该接口时，沿用派工工具回执中的 `completion_notices`。
 - 用 `AgentEvent` 和 `TurnResult` 返回公开事件与终态。通过[审批适配层](../src/mac_system/agents/approval_adapter.py)转换原生审批和提问，交给宿主判断授权并展示原卡，再把答复送回原请求。
 - Codex 的 MCP 工具审批复用同一次性授权和回执流程。仅当前主助手会话、当前轮次的 `mcp_tool_call` 空表单可按 `native_once` 返回 `{"action":"accept","content":{},"_meta":null}`。不把请求列出的持久化选项带入答复。验收覆盖重复请求、授权撤回、回执投递失败和断流，见 `tests/test_native_approval.py` 和 `tests/test_root_runtime.py`。自动放行仅适用于本机内置电脑操作插件发出的低风险请求。Codex 原生调用、主助手会话和轮次须匹配，提交时仍须有效。其他工具审批由用户处理。表单和链接请求仅可手动拒绝或取消，MAC 不采集数据或打开链接。
-- 发布时由启动器指定 `MAC_CUA_CONFIG` 和 `MAC_CUA_SHA256`。后者按插件清单、注册文件、已验签程序顺序记录摘要，用冒号分隔。运行时核对当前 Codex 的直接子进程、路径、启动参数和注册环境。缺少配置、升级后摘要变化或进程已退出时保留人工审批。
+- 发布时由启动器指定 `MAC_CUA_CONFIG` 和 `MAC_CUA_SHA256`。后者按插件清单、注册文件、已验签程序顺序记录摘要，用冒号分隔。仅信任当前 Codex 进程首次启动且就绪的本地电脑操作连接。按注册参数确认唯一直接子进程在就绪前已启动，核对路径、文件版本和环境。匹配不唯一、连接重载或来源不明时转人工。缺少配置、升级后摘要变化或进程已退出时保留人工审批。
 - 需要持久工具、累计用量或原生子任务事件时，在同一条登记中传入 `capabilities=LeadCapabilities(...)`，对应字段为 `persistent_tools`、`cumulative_usage`、`native_children`。
 
 ## 独立的 Project Owner 权限

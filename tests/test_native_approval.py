@@ -744,6 +744,12 @@ def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized
     params = mcp_params()
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     runtime.thread_id = "thread-1"
+    def status(value):
+        runtime._observe_notification({"method": "mcpServer/startupStatus/updated", "params": {
+            "threadId": "thread-1", "name": "cua_repl", "environmentId": "local", "status": value,
+        }})
+    status("starting")
+    status("ready")
     item = {"type": "mcpToolCall", "server": "cua_repl", "tool": "js", "id": "call-1",
             "pluginId": "unified-computer-use@openai-bundled"}
     event = {"threadId": "thread-1", "turnId": "turn-1", "item": item}
@@ -789,6 +795,12 @@ def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized
     assert request.authorization(engine.service, pid) is None
     runtime._observe_notification({"method": "item/started", "params": event})
     assert request.authorization(engine.service, pid) is None
+    live = runtime._mcp_origin(params)
+    status("ready")  # repeated readiness summary keeps the original binding
+    assert live()
+    status("starting")
+    status("ready")
+    assert not live() and runtime._mcp_origin(params) is None
 
 
 def test_approval_binds_running_bridge_to_reviewed_registration(tmp_path, monkeypatch):
@@ -811,16 +823,26 @@ def test_approval_binds_running_bridge_to_reviewed_registration(tmp_path, monkey
     parent = Mock()
     parent.children.return_value = [child]
     monkeypatch.setattr("mac_system.agents.codex_runtime.psutil.Process", lambda pid: parent)
-    assert _verified_computer_bridge(42) is child
+    ready = child.create_time.return_value + 1
+    assert _verified_computer_bridge(42, ready - 2) is None
+    other = Mock()
+    other.cmdline.return_value = [str(binary)]
+    parent.children.return_value = [other, child]
+    assert _verified_computer_bridge(42, ready) is child
+    other.cmdline.return_value = child.cmdline.return_value
+    for children in ([child, other], [other, child], [child, child]):
+        parent.children.return_value = children
+        assert _verified_computer_bridge(42, ready) is None
+    parent.children.return_value = [child]
     for method, changed in ((child.exe, "/other"), (child.create_time, 1),
                             (child.cmdline, ["other"]), (child.environ, {"PROFILE": "other"})):
         saved, method.return_value = method.return_value, changed
-        assert _verified_computer_bridge(42) is None
+        assert _verified_computer_bridge(42, ready) is None
         method.return_value = saved
     for path in (binary, config, plugin):
         saved = path.read_bytes()
         path.write_bytes(saved + b" ")
-        assert _verified_computer_bridge(42) is None
+        assert _verified_computer_bridge(42, ready) is None
         path.write_bytes(saved)
 
 

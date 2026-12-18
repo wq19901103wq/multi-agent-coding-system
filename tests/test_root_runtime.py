@@ -3105,6 +3105,10 @@ async def test_native_approval_transport_tracks_live_root_request(
                     "result": {"turn": {"id": "turn-1"}},
                 })
                 if method == "mcpServer/elicitation/request":
+                    for state in ("starting", "ready"):
+                        self._feed({"method": "mcpServer/startupStatus/updated", "params": {
+                            "threadId": thread_id, "name": "cua_repl", "environmentId": "local", "status": state,
+                        }})
                     self._feed({"method": "item/started", "params": {
                         "threadId": thread_id, "turnId": "turn-1",
                         "item": {"type": "mcpToolCall", "id": "native-call", "server": "cua_repl",
@@ -3181,7 +3185,7 @@ async def test_native_approval_transport_tracks_live_root_request(
     from unittest.mock import Mock
     bridge = Mock()
     bridge.is_running.return_value = True
-    monkeypatch.setattr("mac_system.agents.codex_runtime._verified_computer_bridge", lambda pid: bridge)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._verified_computer_bridge", lambda pid, ready: bridge)
     process.stdin = ApprovalStdin(process)
     root_calls = []
     ordinary_calls = []
