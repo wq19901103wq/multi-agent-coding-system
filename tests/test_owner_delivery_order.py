@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -15,6 +16,106 @@ from mac_system.core.project_service import ProjectService
 from mac_system.feishu.bridge import FeishuBridge
 from mac_system.models import NotificationOutbox, Project, ProjectDecision, ProjectOwnerReview
 from tests.test_root_agent import root_context as root_context
+
+
+def test_unfinished_task_requires_current_assignment_and_no_user_decision():
+    history = SimpleNamespace(
+        id="round", request_origin="human", report_status="completed",
+        user_instructions=[{"text": "完成报告", "origin": "human"},
+                           {"text": "也补齐附表", "origin": "human_steer"}],
+    )
+    ref = "round:instruction:2"
+    option = {"label": "补齐附表", "description": "仅补缺项", "action": "execute"}
+    result = root.ProjectOwner._validated_result(
+        dict(outcome="advise", decision="补齐附表", rationale="报告已写完，附表还缺一页",
+             impact="补齐后收尾", confidence="high", authority_refs=[ref],
+             unfinished_instruction_ref=ref, user_options=[option]),
+        [], context_refs=(), model="test", current_human_source_refs=(ref,),
+    )
+    assert root._unfinished_task_ref(result, history) == ref
+    for change in (
+        dict(unfinished_instruction_ref=""), dict(authority_refs=("old-policy",)),
+        dict(unfinished_instruction_ref="round:instruction:1", authority_refs=("round:instruction:1",)),
+        dict(confidence="medium"), dict(outcome="require_user"),
+        dict(user_options=({**option, "action": "record_only"},)),
+        dict(user_options=(option, {**option, "label": "改方案"})),
+    ):
+        assert not root._unfinished_task_ref(replace(result, **change), history)
+    history.report_status = "failed"
+    assert not root._unfinished_task_ref(result, history)
+    history.report_status, history.request_origin = "completed", "project_owner"
+    assert not root._unfinished_task_ref(result, history)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["restart", "pause", "disabled", "new_input", "switch"])
+async def test_unfinished_task_resumes_only_original_input_once(root_context, monkeypatch, interruption):
+    session, engine = root_context
+    service = engine.service
+    project = service.require_project("proj-root")
+    engine.store.set_native_thread(project.id, "thread")
+    request = "整理主表和附表，仅本地交付"
+    job = service.ensure_project_owner_review_job(
+        project.id, request_item_id="report:tables", native_turn_id="tables",
+        title="表格", content="已完成主表，附表尚未整理", user_request=request,
+    )
+    round_id = job.input_payload["history_round_id"]
+    ref = f"{round_id}:instruction:1"
+    service.mark_project_owner_review_running(job.id)
+    reviewer = AsyncMock(return_value=root.ProjectOwnerResult(
+        outcome="advise", decision="补齐附表", rationale="主表已完成", impact="便于交付",
+        confidence="high", reversible=False, answers={}, context_refs=(),
+        authority_refs=(ref,), unfinished_instruction_ref=ref,
+        user_options=({"label": "补齐附表", "description": "建议额外生成图表", "action": "execute"},),
+    ))
+    monkeypatch.setattr(root.ProjectOwner, "review_report", reviewer)
+    schedule = Mock()
+    monkeypatch.setattr(root, "schedule_root_turn", schedule)
+    await engine._review_delivered_report(
+        project, turn_id="tables", title="表格", content="已完成主表，附表尚未整理",
+        user_request=request, history_round_id=round_id, review_id=job.id,
+    )
+    schedule.assert_called_once()
+    assert not session.exec(select(ProjectDecision)).all()
+    assert job.continue_execution and job.status == "completed"
+    assert service.list_recoverable_project_owner_reviews() == [job]
+    if interruption == "pause":
+        await service.pause_project(project.id)
+        await service.resume_project(project.id)
+    elif interruption == "disabled":
+        service.set_project_owner_enabled(project.id, False)
+        service.set_project_owner_enabled(project.id, True)
+    elif interruption == "switch":
+        engine.store.set_native_thread(project.id, "different")
+    elif interruption == "new_input":
+        service.begin_project_history_round(project.id, user_request="先停一下")
+    else:
+        with Session(session.get_bind()) as new_session:
+            recovered = ProjectService(new_session)
+            recovered.cancel_pending_owner_turns()
+            new_session.commit()
+            [pending] = recovered.list_recoverable_project_owner_reviews()
+            root.schedule_project_owner_review(session.get_bind(), engine.runtime, engine.settings, pending.id)
+        assert schedule.call_count == 2
+    run = AsyncMock(return_value=(
+        SimpleNamespace(thread_id="thread"),
+        root.TurnResult("thread", "continued", "completed", None, ()),
+    ))
+    monkeypatch.setattr(engine, "_run_with_failover", run)
+    for args, kwargs in schedule.call_args_list:
+        assert kwargs["request_origin"] == "task_continuation"
+        await engine.run(*args[3:], **kwargs)
+    reviewer.assert_awaited_once()
+    assert not service.list_recoverable_project_owner_reviews()
+    if interruption == "restart":
+        run.assert_awaited_once()
+        trigger = run.await_args.args[1]
+        assert request in trigger and "额外生成图表" not in trigger and "用户已" not in trigger
+        latest = service.get_project_history_rounds(project.id, newest_first=True, limit=1)[0]
+        assert latest.request_origin == "task_continuation"
+        assert latest.user_instructions[0]["reply_to"]["subject_ref"] == ref
+    else:
+        run.assert_not_awaited()
 
 
 @pytest.mark.asyncio

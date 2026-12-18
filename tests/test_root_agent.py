@@ -5408,7 +5408,10 @@ async def test_report_owner_advice_appends_latest_actionable_choice_card(
         for node in card["body"]["elements"]
         if node.get("tag") == "button"
     ]
-    assert [button["text"]["content"] for button in buttons] == ["明早核对", "暂不核对"]
+    assert [button["text"]["content"] for button in buttons] == ["执行 · 明早核对", "仅记录 · 暂不核对"]
+    assert [button["behaviors"][0]["value"]["option_key"] for button in buttons] == [
+        "明早核对", "暂不核对",
+    ]
     decisions = session.exec(select(ProjectDecision)).all()
     decision = next(row for row in decisions if row.id != parent.id)
     assert decision.decision_type == "advice"

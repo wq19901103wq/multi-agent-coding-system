@@ -280,9 +280,12 @@ async def test_next_owner_review_reads_saved_choice_context(
         assert "human_context" not in context
         assert "rationale" not in context
         assert "impact" not in context
-        assert captured["payload"]["authority"]["project_user_choices"][0]["context"] == context
+        assert captured["payload"]["authority"]["project_user_choices"] == []
+        assert captured["payload"]["authority"]["project_user_choice_count"] == 1
         assert captured["history_choices"][0]["context"] == context
         context = captured["choice_detail"]["choice_context"]
+    else:
+        assert captured["payload"]["authority"]["project_user_choices"][0]["context"] == context
     assert context["source_report"]["content"] == "手机阅读还不够清楚"
     assert context["human_context"][0]["text"] == "先让我选择下一步"
     assert [option["label"] for option in case["options"]] == ["改善手机布局", "增加动画"]
@@ -658,8 +661,9 @@ async def test_owner_empty_structured_output_gets_feedback_and_retries(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["advise", "require_user"])
 async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
-    owner_context, monkeypatch, tmp_path
+    owner_context, monkeypatch, tmp_path, outcome
 ):
     service, project, _workspace = owner_context
     prompts = []
@@ -674,7 +678,7 @@ async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
         async def run_turn(self, prompt, *, output_schema=None):
             prompts.append(prompt)
             payload = {
-                "outcome": "require_user",
+                "outcome": outcome,
                 "decision": "下一步核对真实用户体验",
                 "rationale": "当前结果只覆盖了内部验证。",
                 "impact": "用户可以选择是否继续核对。",
@@ -719,7 +723,8 @@ async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
         user_request="完成这一轮并给出下一步建议。",
     )
 
-    assert result.outcome == "require_user"
+    assert result.outcome == outcome
+    assert not result.continue_execution
     assert [option["label"] for option in result.user_options] == ["继续核对"]
     assert len(prompts) == 2
     assert "上次输出未通过确定性边界校验" in prompts[1]
@@ -1731,8 +1736,9 @@ def test_project_owner_validation_rejects_unknown_followup_reference():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_waiting", [False, True])
+@pytest.mark.parametrize("pilot_enabled", [False, True])
 async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
-    owner_context, monkeypatch, tmp_path, has_waiting
+    owner_context, monkeypatch, tmp_path, has_waiting, pilot_enabled
 ):
     service, project, _workspace = owner_context
     commitments = {}
@@ -1749,7 +1755,7 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
             impact="完成当前目标",
             reversible=True,
             confidence="high",
-            answer_payload={},
+            answer_payload={"wait_for": "等正式版本发布"} if status == "waiting" else {},
             context_refs=[],
             actor_model="owner-model",
             decision_type="governance",
@@ -1761,8 +1767,8 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
     class FollowupOwnerThread:
         active_model = "owner-model"
 
-        def __init__(self, **_kwargs):
-            pass
+        def __init__(self, **kwargs):
+            self.tools = {tool.name: tool for tool in kwargs["tools"]}
 
         async def create_thread(self):
             return "thread-owner-followup"
@@ -1771,6 +1777,9 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
             prompts.append(prompt)
             assert "followup_ref" not in output_schema["properties"]
             assert "continue_execution" not in output_schema["properties"]
+            if pilot_enabled and has_waiting:
+                detail = self.tools["read_owner_evidence"].handler({"source_ref": waiting_ref})
+                assert detail["followup"]["rationale"] == "沿用已授权的工作"
             # Existing commitments are evidence only, even for an old provider.
             followup_ref = waiting_ref
             return TurnResult(
@@ -1788,7 +1797,10 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
 
     monkeypatch.setattr(owner_adapters, "CodexAppServerThread", FollowupOwnerThread)
     result = await ProjectOwner(
-        service, Settings(PROJECTS_DIR=tmp_path / "projects")
+        service, Settings(
+            PROJECTS_DIR=tmp_path / "projects",
+            PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id if pilot_enabled else "",
+        )
     ).review_report(
         project,
         title="本轮结果",
@@ -1801,6 +1813,12 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
     assert [item["source_ref"] for item in evidence["open_owner_followups"]] == (
         [waiting_ref] if has_waiting else []
     )
+    if has_waiting:
+        waiting = evidence["open_owner_followups"][0]
+        assert waiting["wait_for"] == "等正式版本发布"
+        assert ("rationale" in waiting) != pilot_enabled
+        if pilot_enabled:
+            assert waiting_ref in result.context_refs
     assert [item["source_ref"] for item in evidence["other_open_commitments"]] == [
         commitments["active"]
     ]
@@ -1913,11 +1931,12 @@ def test_project_owner_validation_preserves_report_that_requires_user():
     assert result.answers == {}
 
 
-def test_project_owner_question_requires_actual_choices():
+@pytest.mark.parametrize("outcome", ["advise", "require_user"])
+def test_project_owner_report_requires_actual_choices(outcome):
     with pytest.raises(OwnerOutputValidationError, match="user_options"):
         ProjectOwner._validated_result(
             _submission(
-                outcome="require_user",
+                outcome=outcome,
                 decision="明早首轮运行后核对浏览器导航和新增职位数",
                 rationale="修复尚未经过允许时段内的真实链路验证。",
                 answers=[],
@@ -2009,6 +2028,21 @@ def test_project_owner_neutral_report_still_gives_non_executing_advice():
 
     assert result.outcome == "advise"
     assert result.continue_execution is False
+    assert [option["action"] for option in result.user_options] == ["record_only"]
+
+
+def test_paused_report_offers_only_the_supplied_record_option():
+    keep = {"label": "保留离线草稿", "description": "维持暂停，不启动标注。", "action": "record_only"}
+    result = ProjectOwner._validated_result(
+        _submission(
+            outcome="advise", decision="保留现有草稿，等待用户指令。", answers=[], user_options=[keep]
+        ),
+        [],
+        context_refs=("visible-report",),
+        model="test-model",
+    )
+    assert result.user_options == (keep,)
+    assert not result.continue_execution
 
 
 def test_owner_prompt_reuses_validation_evidence_and_stops_rechecking():
@@ -2031,6 +2065,8 @@ def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
     instructions = project_owner_module._OWNER_INSTRUCTIONS
     for phrase in (
         "只有建议权", "本轮完整汇报", "本轮汇报中的一项具体事实", "旧 Owner 结论和未选的选项",
+        "先回应最新问题或目标", "中途追问", "独立判断汇报末尾的建议是否有依据",
+        "适用偏好和最近几轮的进展", "没有相关偏好就依据当前目标", "助手已回答的内容不再复述",
         "只有用户明确选中 execute", "record_only 只记录选择", "后续普通查询不能恢复已暂停的工作",
         "不要用 record_only 代替执行选项",
         "至少两处不同真人消息或选择", "不得写入 project_policy_observations",
@@ -2041,6 +2077,11 @@ def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
     assert "continue_execution=true" not in instructions
     fields = project_owner_module._owner_output_schema(report_review=True)["properties"]
     assert fields["outcome"]["enum"] == ["advise", "require_user"]
+    assert "优先推荐下一步" in fields["decision"]["description"]
+    assert "用户偏好" in fields["rationale"]["description"]
+    assert "用户会选择首项" in fields["confidence"]["description"]
+    assert fields["user_options"]["minItems"] == 1
+    assert "user_options 留空" not in instructions
     assert {"continue_execution", "wait_for", "followup_ref", "answers"}.isdisjoint(fields)
 
 
@@ -2529,8 +2570,9 @@ async def test_project_owner_runtime_receives_public_aliases_not_backend_ids(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pilot_enabled", [False, True])
 async def test_project_owner_reviews_current_report_in_isolated_public_context(
-    owner_context, monkeypatch, tmp_path
+    owner_context, monkeypatch, tmp_path, pilot_enabled
 ):
     service, project, workspace = owner_context
     service.session.add(
@@ -2700,6 +2742,14 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
             captured["memory_detail"] = self.tools[
                 "read_user_preferences"
             ].handler({"memory_ref": memory["memory_ref"], "limit": 1})
+            if pilot_enabled:
+                lookup = self.tools["read_owner_evidence"].handler
+                policy = payload["authority"]["project_policies"][0]
+                captured["sources"] = lookup({"source_ref": policy["policy_ref"]})["rule_source_contexts"]
+                assert "error" in lookup({"source_ref": "legacy-policy"})
+                assert not self.tools["read_user_preferences"].handler(
+                    {"memory_ref": "foreign-memory"}
+                )["policies"]
             payload = {
                 "outcome": "decide",
                 "decision": "采用 A 方案",
@@ -2727,7 +2777,10 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
     )
 
     result = await ProjectOwner(
-        service, Settings(PROJECTS_DIR=tmp_path / "projects")
+        service, Settings(
+            PROJECTS_DIR=tmp_path / "projects",
+            PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id if pilot_enabled else "",
+        )
     ).review_report(
         project,
         title="本轮结果",
@@ -2778,6 +2831,17 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
         item for item in preferences if item["content"] == "低风险且可撤销时由 AI 继续"
     )
     assert "historical_contexts" not in autonomy
+    authority = prompt_payload["authority"]
+    if pilot_enabled:
+        assert "rule_source_contexts" not in authority
+        assert "evidence" not in autonomy
+        assert "evidence" not in authority["project_policies"][0]
+        assert captured["memory_detail"]["choices"] == []
+        assert [row["original_text"] for row in captured["sources"]] == ["复用已有结果", "不要重复建设"]
+        assert authority["project_policies"][0]["kind"] == "inferred"
+    else:
+        assert len(authority["rule_source_contexts"]) == 2
+        assert "evidence" in autonomy
     assert captured["memory_detail"]["policies"][0]["historical_contexts"][0]["original_text"] == (
         "低风险且可撤销时由 AI 继续"
     )
@@ -2847,7 +2911,7 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
             request_item_id=f"report:turn-{sequence}",
             native_turn_id=f"turn-{sequence}",
             title=f"第 {sequence} 轮汇报",
-            content=f"汇报结果 {sequence}",
+            content=f"汇报结果 {sequence}" + (" ?sig=old-link" if sequence == 5 else ""),
             user_request=f"用户指令 {sequence}",
             report_card={"color": "blue"},
         )
@@ -2985,9 +3049,11 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
     recent_report = evidence["recent_project_outcomes"][0]["result"]
     history_reports = [row["report"] for row in captured["history_tool"]["rounds"]]
     assert recent_report["title"] == "第 7 轮汇报"
+    assert recent_report["outcome_excerpt"] == "汇报结果 7"
+    assert evidence["recent_project_outcomes"][2]["result"]["outcome_excerpt"] == "汇报结果 5 ?sig=[REDACTED]"
+    assert "old-link" not in captured["prompt"]
     assert history_reports[0]["content"] == "汇报结果 8"
     if pilot_enabled:
-        assert "outcome_excerpt" not in recent_report
         assert "content" not in history_reports[-1]
         assert history_reports[-1]["source_ref"] == oldest_ref
         assert "error" in captured["undisclosed"]
@@ -2996,7 +3062,6 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
         assert captured["oldest_detail"]["report"]["content"] == "汇报结果 1"
     else:
         assert "read_owner_evidence" not in captured["tools"]
-        assert recent_report["outcome_excerpt"] == "汇报结果 7"
         assert history_reports[-1]["content"] == "汇报结果 1"
     assert [
         row["sequence"]

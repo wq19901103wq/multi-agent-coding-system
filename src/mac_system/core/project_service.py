@@ -1860,7 +1860,14 @@ class ProjectService:
         return list(
             self.session.exec(
                 select(ProjectOwnerReview)
-                .where(ProjectOwnerReview.status.in_(["pending", "running"]))
+                .where(or_(
+                    ProjectOwnerReview.status.in_(["pending", "running"]),
+                    and_(
+                        ProjectOwnerReview.status == "completed",
+                        ProjectOwnerReview.continue_execution.is_(True),
+                        ProjectOwnerReview.input_payload["pending_task"]["source_ref"].as_string().is_not(None),
+                    ),
+                ))
                 .order_by(ProjectOwnerReview.created_at)
                 .limit(max(1, min(limit, 500)))
             ).all()
@@ -1993,16 +2000,23 @@ class ProjectService:
         )
 
     def cancel_pending_owner_turns(self, project_id: str | None = None) -> int:
-        """Retire unstarted dispatches left by releases with autonomous Owner turns."""
+        """Startup retires legacy dispatches. An explicit stop also cancels queued remainders."""
         pending = update(ProjectDecision)
+        cancelled = 0
         if project_id is not None:
             pending = pending.where(ProjectDecision.project_id == project_id)
+            cancelled = self.session.execute(update(ProjectOwnerReview).where(
+                ProjectOwnerReview.project_id == project_id, ProjectOwnerReview.continue_execution.is_(True),
+                ProjectOwnerReview.input_payload["pending_task"]["source_ref"].as_string().is_not(None),
+            ).values(input_payload=func.json_remove(
+                ProjectOwnerReview.input_payload, "$.pending_task",
+            )).execution_options(synchronize_session=False)).rowcount
         result = self.session.execute(pending.where(
             ProjectDecision.status == "pending_delivery",
             ProjectDecision.answer_payload["pending_owner_turn"]["review_id"].as_string().is_not(None),
         ).values(status="superseded", execution_status="superseded", updated_at=_now())
           .execution_options(synchronize_session=False))
-        return result.rowcount
+        return result.rowcount + cancelled
 
     def set_project_owner_enabled(
         self, project_id: str, enabled: bool

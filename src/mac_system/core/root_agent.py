@@ -666,6 +666,33 @@ def _owner_card_key(review, conclusion=None):
     return f"project-owner-source-status:{review.id}:{review.status}:{review.outcome}:{conclusion or ''}"
 
 
+def _schedule_unfinished_task(bind, runtime, settings, review: ProjectOwnerReview) -> None:
+    # The review identifies the claim. Never submit its recommendation as user input.
+    schedule_root_turn(
+        bind, runtime, settings, review.project_id, "", request_origin="task_continuation",
+        reply_context={"kind": "report", "subject_type": "project_owner_review", "subject_ref": review.id},
+    )
+
+
+def _unfinished_task_ref(result: ProjectOwnerResult, history: ProjectHistoryRound | None) -> str:
+    """Prefer the last real steer. An automatic turn may only carry its original reference."""
+    ref = result.unfinished_instruction_ref
+    if (not ref or ref not in result.authority_refs or result.confidence != "high"
+            or result.outcome != "advise" or len(result.user_options) != 1
+            or result.user_options[0].get("action") != "execute"
+            or not history or history.report_status not in {"completed", "delivered"}
+            or history.request_origin not in {"human", "human_aligned", "task_continuation"}):
+        return ""
+    human = _owner_human_context(history, None)
+    if human:
+        return ref if human[0]["source_ref"] == ref else ""
+    if history.request_origin == "task_continuation" and history.user_instructions:
+        target = history.user_instructions[0].get("reply_to") or {}
+        if target.get("subject_type") == "human_instruction" and target.get("subject_ref") == ref:
+            return ref
+    return ""
+
+
 def schedule_project_owner_review(
     bind: Any,
     runtime: AgentRuntime,
@@ -676,6 +703,9 @@ def schedule_project_owner_review(
 
     with Session(bind) as lookup:
         review = lookup.get(ProjectOwnerReview, review_id)
+        if review and review.status == "completed" and (review.input_payload or {}).get("pending_task"):
+            _schedule_unfinished_task(bind, runtime, settings, review)
+            return
         if review is None or review.status not in {"pending", "running"}:
             return
         project_id = review.project_id
@@ -1503,6 +1533,54 @@ class RootAgentEngine:
             await asyncio.shield(asyncio.gather(task, return_exceptions=True))
             self.session.expire_all()
 
+    def _claim_unfinished_task(self, project: Project, review_id: str) -> tuple[str, dict] | None:
+        """Consume the handoff in the same transaction as begin_turn, under the project lock."""
+        review = self.session.get(ProjectOwnerReview, review_id, populate_existing=True)
+        pending = (review.input_payload or {}).get("pending_task") if review else None
+        if not pending or review.project_id != project.id:
+            return None
+        claimed = self.session.execute(update(ProjectOwnerReview).where(
+            ProjectOwnerReview.id == review_id, ProjectOwnerReview.status == "completed",
+            ProjectOwnerReview.continue_execution.is_(True),
+            ProjectOwnerReview.input_payload["pending_task"]["source_ref"].as_string() == pending["source_ref"],
+        ).values(input_payload=func.json_remove(
+            ProjectOwnerReview.input_payload, "$.pending_task",
+        )).execution_options(synchronize_session=False))
+        if not claimed.rowcount:
+            self.session.rollback()
+            return None
+        current = self.service.is_project_owner_review_current(review_id)
+        root = self.store.settings_view(project)
+        latest = self.session.exec(select(ProjectHistoryRound.id).where(
+            ProjectHistoryRound.project_id == project.id,
+        ).order_by(ProjectHistoryRound.sequence.desc()).limit(1)).first()
+        context = project.context or {}
+        if (not current or not self.service.is_project_owner_enabled(project.id)
+                or project.status != "active" or context.get("auto_recovery_paused")
+                or root.restart_recovery_pending or root.active_history_round_id
+                or latest != review.input_payload.get("history_round_id")
+                or pending["binding"] != [project.bot_account_id, project.feishu_chat_id,
+                                          project.workspace_path, root.native_thread_id]
+                or self.service.get_pending_question_interaction(project.id)
+                or self.session.exec(select(ProjectDecision.id).where(
+                    ProjectDecision.project_id == project.id, ProjectDecision.execution_status == "user_queued",
+                ).limit(1)).first()):
+            self.session.commit()
+            return None
+        ref = pending["source_ref"]
+        origin = self.session.get(ProjectHistoryRound, ref.partition(":instruction:")[0])
+        original = _owner_human_context(origin, None)
+        if (not original or origin.project_id != project.id or original[0]["source_ref"] != ref
+                or origin.native_thread_id != root.native_thread_id):
+            self.session.commit()
+            return None
+        return (
+            "[MAC 续办原任务] 仅完成下面真人明确交办、仍未交付的部分。先核对本会话已有结果和后续纠正。"
+            "不重复执行，不扩展到未选择的建议，不增加授权。已完成、暂停、受阻或需要新决定时停止并说明。"
+            "\n用户原指令（新到旧）\n" + _render_owner_human_context(original),
+            {"kind": "continuation", "subject_type": "human_instruction", "subject_ref": ref},
+        )
+
     async def _run(
         self,
         project_id: str,
@@ -1588,7 +1666,13 @@ class RootAgentEngine:
                     ):
                         return
                     interrupted = None
-                    if continuation_id:
+                    if request_origin == "task_continuation":
+                        task = self._claim_unfinished_task(project, (reply_context or {}).get("subject_ref", ""))
+                        if task is None:
+                            return
+                        trigger, reply_context = task
+                        current_user_request = "续做原任务未完成的部分"
+                    elif continuation_id:
                         row = self.store.ensure(project_id)
                         if (row.active_history_round_id != continuation_id or row.updated_at != session_at
                                 or not open_continuation(self.service, project, row)
@@ -1643,8 +1727,9 @@ class RootAgentEngine:
                             request_origin=request_origin,
                             parent_decision_id=parent_decision_id,
                             reply_context=reply_context,
-                            recovery_request=(trigger if parent_decision_id and request_origin in
-                                              {"human", "human_aligned"} else None),
+                            recovery_request=(trigger if request_origin == "task_continuation" or (
+                                parent_decision_id and request_origin in {"human", "human_aligned"}
+                            ) else None),
                         )
                     break
             # The startup job was claimed by its durable handoff id. Only a
@@ -5768,7 +5853,7 @@ class RootAgentEngine:
         review_id: str | None = None,
         request_item_id: str | None = None,
     ) -> None:
-        """Review the delivered report. Only a human choice may start another turn."""
+        """Review the delivered report. New work always requires a human choice."""
 
         source_id = request_item_id or f"report:{turn_id}"
         if not self.service.is_project_owner_enabled(project.id):
@@ -6003,11 +6088,24 @@ class RootAgentEngine:
                 result_ref=source_id, commit=False,
             )
         choice = None
-        if outcome in {"advise", "require_user"} and needs_delivery:
+        ref = _unfinished_task_ref(result, authority_round)
+        if (ref and review_id and policy_actor_is_owner and project.status == "active"
+                and authority_round.native_thread_id and authority_round.id == history_round_id
+                and not (project.context or {}).get("auto_recovery_paused")):
+            review.continue_execution = True
+            review.input_payload = {**review.input_payload, "pending_task": {
+                "source_ref": ref,
+                "binding": [project.bot_account_id, project.feishu_chat_id,
+                            project.workspace_path, authority_round.native_thread_id],
+            }}
+        elif outcome in {"advise", "require_user"} and needs_delivery:
             choice = self._stage_owner_choice(project, review, result, human_context, title, content)
         self.session.commit()
         await self._sync_report_owner_review_card(project, review, parent_decision=parent_decision)
-        await self._send_owner_choice(choice)
+        if review.continue_execution:
+            _schedule_unfinished_task(self.bind, self.runtime, self.settings, review)
+        else:
+            await self._send_owner_choice(choice)
 
     async def _sync_report_owner_review_card(
         self,
@@ -6124,6 +6222,8 @@ class RootAgentEngine:
             }.get(str(review.outcome or ""), "审阅完成")
             if wait_for:
                 outcome_text = "等待新情况"
+            elif getattr(review, "continue_execution", False) and review.outcome == "advise":
+                outcome_text = "已安排续做原任务未完成部分"
             visible_status = (
                 f"Project Owner · 已审阅 · {outcome_text}{duration_text}"
             )
