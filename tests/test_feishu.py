@@ -3311,7 +3311,8 @@ async def test_owner_choice_button_updates_card_and_continues_root(ctx):
 
 
 @pytest.mark.asyncio
-async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ctx):
+@pytest.mark.parametrize("kind", ["advice", "assessment"])
+async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ctx, kind):
     project = await ctx.service.create_project(
         "owner-advice",
         "feature",
@@ -3338,7 +3339,7 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
         context_refs=["report:owner-advice"],
         actor_model="owner-test",
         status="requires_user",
-        decision_type="advice",
+        decision_type=kind,
     )
     card = build_project_decision_card(
         decision.id,
@@ -3349,7 +3350,7 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
         impact=decision.impact,
         reversible=False,
         options=options,
-        status="advice",
+        status="advice" if kind == "advice" else "requires_user",
         chat_id="oc-chat",
     )
     message_id = await deliver_card(
@@ -3358,7 +3359,7 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
         dedupe_key=f"decision:{decision.id}",
         recipient_id="oc-chat",
         recipient_type="chat_id",
-        intent_type="advice",
+        intent_type="advice" if kind == "advice" else "decision",
         card=card,
         project_id=project.id,
         projection_key=f"decision:{decision.id}",
@@ -3391,6 +3392,49 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
     assert stored.status == "resolved_by_user"
     assert stored.user_override == "暂不采纳"
     assert len(ctx.orchestrator.scheduled) == before
+
+
+@pytest.mark.asyncio
+async def test_owner_choice_execution_survives_receipt_failure_and_retry(ctx, monkeypatch):
+    import httpx
+    from mac_system.core.notification_service import retry_notification
+    from mac_system.models import NotificationOutbox
+
+    project = await ctx.service.create_project(
+        "site", "feature", "original", creator_open_id="ou-user", feishu_chat_id="oc-chat",
+    )
+    decision = ctx.service.create_project_decision(
+        project.id, request_item_id="report:failed-receipt", native_turn_id="turn",
+        question="是否验证？", options=[{"label": "运行验证", "action": "execute"}],
+        decision="运行验证", rationale="", impact="", reversible=True, confidence="high",
+        answer_payload={"requires_user": True}, context_refs=[], actor_model="owner",
+        status="requires_user", decision_type="advice",
+    )
+    ctx.service.update_project_decision(decision.id, status="requires_user", card_message_id="original")
+    action = ButtonAction(
+        open_id="ou-user", approval_id=decision.id, action="select_owner_option",
+        state="requires_user", decision_id=decision.id, option_key="运行验证",
+        extras={}, chat_id="oc-chat", message_id="original",
+    )
+    observed = []
+
+    async def offline(*args, **kwargs):
+        observed.append(len(ctx.orchestrator.scheduled))
+        raise httpx.ConnectError("offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx.bridge, "_send_interactive", offline)
+        await handle_card_action(ctx, action)
+    assert observed == [1]
+    assert ctx.service.get_project_decision(decision.id).user_override == "运行验证"
+    receipt = ctx.service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key == f"project-owner-choice-receipt:{decision.id}",
+    )).one()
+    assert receipt.status == "failed"
+    assert await retry_notification(ctx.service, ctx.bridge, receipt)
+    assert receipt.status == "sent"
+    await handle_card_action(ctx, action)
+    assert ctx.orchestrator.parent_decision_ids == [decision.id]
 
 
 @pytest.mark.asyncio

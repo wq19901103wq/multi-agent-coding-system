@@ -124,7 +124,7 @@ def recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
 
 
 def restart_dispatch_budget(saved: dict, requested: int, limit: int, parent_deadline: float | None) -> dict:
-    """Charge work before the interruption against the existing service and parent limits."""
+    """Charge previous work against the original request and service limits."""
     now = time()
     remaining = saved["expires"] - now
     if remaining <= 0 or requested > limit:
@@ -132,7 +132,7 @@ def restart_dispatch_budget(saved: dict, requested: int, limit: int, parent_dead
     # A hard exit has no stop timestamp. Charge the gap conservatively, as for old records.
     started = saved.get("started", saved["expires"] - requested)
     spent = saved.get("spent_seconds", 0) + max(0, saved.get("interrupted_at", now) - started)
-    seconds = min(requested, limit - spent)
+    seconds = min(requested, limit) - spent
     if parent_deadline is not None:
         seconds = min(seconds, parent_deadline - monotonic())
     if seconds <= 0:

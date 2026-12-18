@@ -831,7 +831,7 @@ async def _update_project_decision_card(
                 (
                     "Project Owner · 微信已作答"
                     if wechat_answer
-                    else "Project Owner · 已按你的选择继续"
+                    else "Project Owner · 已记录你的选择"
                     if decision.status == "resolved_by_user"
                     else "Project Owner · 等待你的调整"
                     if decision.status == "awaiting_adjustment"
@@ -2434,90 +2434,90 @@ async def handle_card_action(
         )
         if updated is None:
             return None
+        # The claim is unique across Feishu and WeChat. Route the committed
+        # choice through the normal durable human queue before any receipt I/O.
+        # Legacy cards omitted action on executable options.
+        record_only = selected_option.get("action", "execute") != "execute"
+        if not record_only:
+            await _deliver_to_root(
+                ctx,
+                project,
+                (
+                    "[用户已在 AI Project Owner 的选择卡中作出明确选择。"
+                    "把它视为新的用户指令，继续当前项目；不要再次询问同一事项。]\n"
+                    + (
+                        f"原请求：{decision.answer_payload.get('source_request')}\n"
+                        if decision.decision_type == "alignment"
+                        and decision.answer_payload.get("source_request")
+                        else ""
+                    )
+                    + f"事项：{decision.decision}\n"
+                    f"用户选择：{selected}"
+                ),
+                actor_open_id=action.open_id,
+                visible_request=(
+                    str(decision.answer_payload.get("source_request"))
+                    if decision.decision_type == "alignment"
+                    and decision.answer_payload.get("source_request")
+                    else f"我选择：{selected}"
+                ),
+                request_origin=(
+                    "human_aligned"
+                    if decision.decision_type == "alignment"
+                    else "human"
+                ),
+                parent_decision_id=decision.id,
+                reply_context={
+                    "kind": "decision",
+                    "subject_type": "project_decision",
+                    "subject_ref": decision.id,
+                    "summary": (
+                        f"事项：{decision.question}；Owner 方案：{decision.decision}；"
+                        f"用户选择：{selected}"
+                    ),
+                },
+            )
         if ctx.choice_channel == "feishu":
             ctx.service.set_chat_user_context(
                 _chat_id(ctx, action.open_id), action.open_id, project.id
             )
-        record_only = (decision.decision_type == "advice"
-                       and str(selected_option.get("action") or "execute") == "record_only")
-        if bool((decision.answer_payload or {}).get("embedded_report")):
-            # This is still the unresolved event represented by the current
-            # result card, so resolving it in place preserves the timeline and
-            # avoids turning a user choice into another AI-decision card.
-            try:
+        try:
+            if bool((decision.answer_payload or {}).get("embedded_report")):
+                # This is still the unresolved event represented by the current
+                # result card, so resolving it in place preserves the timeline and
+                # avoids turning a user choice into another AI-decision card.
                 await _update_project_decision_card(ctx, project, updated, resolved_by=action.open_id)
-            except Exception:
-                if ctx.choice_channel != "wechat":
-                    raise
-                logger.warning("Feishu report update failed for WeChat choice %s", decision.id, exc_info=True)
-        else:
-            receipt = build_project_decision_card(
-                updated.id,
-                project_name=project.name or project.id,
-                question=updated.question,
-                decision=selected,
-                rationale=updated.rationale,
-                impact=updated.impact,
-                reversible=updated.reversible,
-                status="resolved_by_user",
-                actor_model=updated.actor_model,
-                actor_usage=updated.actor_usage,
-                actor_duration_seconds=updated.actor_duration_seconds,
-                chat_id=project.feishu_chat_id,
-                chat_type=project.feishu_chat_type,
-                via_wechat=ctx.choice_channel == "wechat",
-            )
-            receipt_message_id = await _deliver_choice_receipt(
-                ctx, action, project, receipt, subject_id=decision.id, intent="decision",
-                message_id=decision.card_message_id, selected=selected,
-                resulting_state=project.execution_status if record_only else "running",
-            )
-            if receipt_message_id and receipt_message_id != decision.card_message_id:
-                ctx.service.update_project_decision(
+            else:
+                receipt = build_project_decision_card(
                     updated.id,
+                    project_name=project.name or project.id,
+                    question=updated.question,
+                    decision=selected,
+                    rationale=updated.rationale,
+                    impact=updated.impact,
+                    reversible=updated.reversible,
                     status="resolved_by_user",
-                    card_message_id=receipt_message_id,
+                    actor_model=updated.actor_model,
+                    actor_usage=updated.actor_usage,
+                    actor_duration_seconds=updated.actor_duration_seconds,
+                    chat_id=project.feishu_chat_id,
+                    chat_type=project.feishu_chat_type,
+                    via_wechat=ctx.choice_channel == "wechat",
                 )
-        if record_only:
-            return None
-        await _deliver_to_root(
-            ctx,
-            project,
-            (
-                "[用户已在 AI Project Owner 的选择卡中作出明确选择。"
-                "把它视为新的用户指令，继续当前项目；不要再次询问同一事项。]\n"
-                + (
-                    f"原请求：{decision.answer_payload.get('source_request')}\n"
-                    if decision.decision_type == "alignment"
-                    and decision.answer_payload.get("source_request")
-                    else ""
+                receipt_message_id = await _deliver_choice_receipt(
+                    ctx, action, project, receipt, subject_id=decision.id, intent="decision",
+                    message_id=decision.card_message_id, selected=selected,
+                    resulting_state=project.execution_status if record_only else "running",
                 )
-                + f"事项：{decision.decision}\n"
-                f"用户选择：{selected}"
-            ),
-            actor_open_id=action.open_id,
-            visible_request=(
-                str(decision.answer_payload.get("source_request"))
-                if decision.decision_type == "alignment"
-                and decision.answer_payload.get("source_request")
-                else f"我选择：{selected}"
-            ),
-            request_origin=(
-                "human_aligned"
-                if decision.decision_type == "alignment"
-                else "human"
-            ),
-            parent_decision_id=decision.id,
-            reply_context={
-                "kind": "decision",
-                "subject_type": "project_decision",
-                "subject_ref": decision.id,
-                "summary": (
-                    f"事项：{decision.question}；Owner 方案：{decision.decision}；"
-                    f"用户选择：{selected}"
-                ),
-            },
-        )
+                if receipt_message_id and receipt_message_id != decision.card_message_id:
+                    ctx.service.update_project_decision(
+                        updated.id,
+                        status="resolved_by_user",
+                        card_message_id=receipt_message_id,
+                    )
+        except Exception:
+            # Only the outbox may retry presentation. Never re-submit the choice.
+            logger.warning("Owner choice receipt failed for %s", decision_id, exc_info=True)
         return None
     if action.action == "adjust_project_decision":
         decision_id = action.decision_id or action.approval_id

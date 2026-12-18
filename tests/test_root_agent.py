@@ -8353,12 +8353,12 @@ def test_mcp_restart_dispatch_budget(monkeypatch):
     monkeypatch.setattr(delegation, "monotonic", lambda: 100)
     budget = delegation.restart_dispatch_budget
     prior = {"attempt": 0, "started": 200, "interrupted_at": 1000, "expires": 1200}
-    # The service cap charges 800s of work, excluding 100s of known downtime.
+    # The original request charges 800s of work, excluding 100s of known downtime.
     first = budget(prior, 1000, 1200, None)
-    assert first["expires"] == 1500 and first["attempt"] == 1
+    assert first["expires"] == 1300 and first["attempt"] == 1
     assert budget(prior, 1000, 1200, 137)["expires"] == 1137
     # Old records and crashes have no reliable stop time.
-    assert budget({"expires": 1200}, 1000, 1200, None)["expires"] == 1400
+    assert budget({"expires": 1200}, 1000, 1200, None)["expires"] == 1200
     assert budget({"expires": 1200}, 1000, 1000, None)["expires"] == 1200
     with pytest.raises(ValueError, match="超时"):
         budget({**prior, "expires": 1100}, 1000, 1200, None)
@@ -8368,15 +8368,15 @@ def test_mcp_restart_dispatch_budget(monkeypatch):
         budget(prior, 1000, 1200, 100)
     assert prior["attempt"] == 0 and prior["expires"] == 1200
     # A second planned restart charges only the additional 100s of work.
-    monkeypatch.setattr(delegation, "time", lambda: 1300)
+    monkeypatch.setattr(delegation, "time", lambda: 1250)
     second = budget({**first, "interrupted_at": 1200}, 1000, 1200, None)
-    assert second["attempt"] == 2 and second["expires"] == 1600
+    assert second["attempt"] == 2 and second["expires"] == 1350
     assert "interrupted_at" not in second
     # A crash after that must not reset the total or reuse the previous stop time.
-    monkeypatch.setattr(delegation, "time", lambda: 1400)
-    assert budget(second, 1000, 1200, None)["expires"] == 1600
+    monkeypatch.setattr(delegation, "time", lambda: 1300)
+    assert budget(second, 1000, 1200, None)["expires"] == 1350
     with pytest.raises(ValueError, match="已无续跑时间"):
-        budget(second, 1000, 1000, None)
+        budget({**second, "spent_seconds": 950}, 1000, 1200, None)
 
 
 @pytest.mark.asyncio
@@ -8391,7 +8391,7 @@ async def test_mcp_resume_bound_jobs(root_context, graceful, times_out, monkeypa
     started = asyncio.Event()
     calls = []
     engine.settings.agent_timeout_seconds = 1200
-    timing = "原时限 540 秒 · 恢复时还剩 62 秒 · 续跑时限 540 秒"
+    timing = "原时限 540 秒 · 恢复时还剩 62 秒 · 续跑时限 62 秒"
 
     async def run(name, task_prompt, task_id, mcp_endpoint, **kwargs):
         calls.append((name, task_prompt, task_id))
@@ -8493,9 +8493,9 @@ async def test_mcp_resume_bound_jobs(root_context, graceful, times_out, monkeypa
         assert calls == [*before, ("claude_code", "Perform work", task_id)]
         session.expire_all()
         assert job.result["resume"]["attempt"] == 1 and job.access == "workspace_write"
-        assert job.result["resume"]["limit_seconds"] == 540
+        assert job.result["resume"]["limit_seconds"] == 62
         if times_out:
-            assert job.result["timeout_limit_seconds"] == 540
+            assert job.result["timeout_limit_seconds"] == 62
         assert not (workspace / "new").exists()
     finally:
         await recovery.close()
