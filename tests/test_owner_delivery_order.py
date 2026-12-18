@@ -54,6 +54,7 @@ def test_unfinished_task_requires_current_assignment_and_no_user_decision():
     "new_input", "switch", "writer", "claude", "failed_delivery", "steer_after_claim",
     "switch_after_claim", "pause_after_claim", "new_input_after_claim",
     "pause_during_review", "pause_resume_after_claim", "new_task_after_resume",
+    "pause_in_resume", "pause_before_restart",
 ])
 async def test_unfinished_task_resumes_only_original_input_once(root_context, monkeypatch, interruption):
     session, engine = root_context
@@ -164,6 +165,11 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
         assert schedule.call_count == (2 if interruption == "restart" else 1)
     runtime = SimpleNamespace(thread_id=None, create_thread=AsyncMock(), close=AsyncMock())
     async def resume(thread_id):
+        if interruption == "pause_in_resume":
+            with Session(session.get_bind()) as other:
+                commands = ProjectService(other)
+                await commands.pause_project(project.id)
+                await commands.resume_project(project.id)
         if interruption in {"writer", "after_claim"}:
             raise root.ProjectLeadRuntimeError("already has an active writer")
         runtime.thread_id = thread_id
@@ -174,6 +180,25 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     monkeypatch.setattr(engine, "_apply_turn_settings", settings)
     for args, kwargs in schedule.call_args_list:
         assert kwargs["request_origin"] == "task_continuation"
+        if interruption == "pause_before_restart":
+            begin = engine.store.begin_turn
+            def crash_before_resume(*pos, **kw):
+                begin(*pos, **kw)
+                raise asyncio.CancelledError
+            monkeypatch.setattr(engine.store, "begin_turn", crash_before_resume)
+            with pytest.raises(asyncio.CancelledError):
+                await engine.run(*args[3:], **kwargs)
+            with Session(session.get_bind()) as other:
+                commands = ProjectService(other)
+                await commands.pause_project(project.id)
+                await commands.resume_project(project.id)
+                recover_interrupted_native_turns(other)
+                store = root.RootSessionStore(other)
+                assert store.get_restart_recovery(project.id) is None
+                assert not store.ensure(project.id).active_history_round_id
+                assert not store.ensure(project.id).restart_recovery_pending
+            run.assert_not_awaited()
+            return
         if interruption in {"writer", "after_claim"}:
             transfer = AsyncMock(return_value=False)
             monkeypatch.setattr(engine, "_switch_interrupted", transfer)
@@ -204,7 +229,7 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     runtime.create_thread.assert_not_awaited()
     reviewer.assert_awaited_once()
     assert not service.list_recoverable_project_owner_reviews()
-    if interruption not in {"pause", "disabled", "switch", "new_input", "writer", "after_claim"}:
+    if interruption not in {"pause", "disabled", "switch", "new_input", "writer", "after_claim", "pause_in_resume"}:
         run.assert_awaited_once()
         runtime.resume_thread.assert_awaited_once_with("thread")
         trigger = run.await_args.args[0]
@@ -224,6 +249,8 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
             service.begin_project_history_round(project.id, user_request="先做别的")
     else:
         run.assert_not_awaited()
+        if interruption == "pause_in_resume":
+            runtime.resume_thread.assert_awaited_once_with("thread")
 
     # The drain may run in a different process after the turn has started.
     with Session(session.get_bind()) as drain:
@@ -234,7 +261,7 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
         bridge = SimpleNamespace(update_card=AsyncMock())
         if interruption in {"pause", "disabled", "switch", "new_input", "steer_after_claim",
                             "switch_after_claim", "pause_after_claim", "pause_resume_after_claim",
-                            "new_input_after_claim"}:
+                            "new_input_after_claim", "pause_in_resume"}:
             assert await retry_notification(ProjectService(drain), bridge, item) is None
             bridge.update_card.assert_not_awaited()
         else:
@@ -242,6 +269,34 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
                 assert await retry_notification(ProjectService(drain), bridge, item) == "original-report"
             bridge.update_card.assert_awaited_once()
             assert "已安排续做" in str(bridge.update_card.await_args.args[1])
+
+
+@pytest.mark.asyncio
+async def test_stale_unqueued_remainders_cannot_hide_ordinary_reviews(root_context, monkeypatch):
+    session, engine = root_context
+    project = engine.service.require_project("proj-root")
+    engine.store.set_native_thread(project.id, "changed")
+    for n in range(100):
+        session.add(ProjectOwnerReview(
+            id=f"old-{n}", project_id=project.id, request_item_id=f"report:{n}",
+            outcome="advise", status="completed", continue_execution=True,
+            input_payload={"pending_task": {"source_ref": "old:instruction:1", "binding": ["old"]}},
+        ))
+    session.commit()
+    current = engine.service.ensure_project_owner_review_job(
+        project.id, request_item_id="report:new", native_turn_id="new", title="进度",
+        content="已整理", user_request="整理",
+    )
+    jobs = engine.service.list_recoverable_project_owner_reviews()
+    assert len(jobs) == 101 and jobs[-1].id == current.id
+    scheduled = Mock()
+    monkeypatch.setattr(root, "_schedule_owner_job", scheduled)
+    monkeypatch.setattr(root, "schedule_root_turn", Mock(side_effect=AssertionError))
+    for job in jobs[:-1]:
+        root.schedule_project_owner_review(session.get_bind(), engine.runtime, engine.settings, job.id)
+        await scheduled.call_args.args[1]()
+    assert engine.service.list_recoverable_project_owner_reviews() == [current]
+    assert not session.exec(select(NotificationOutbox)).all()
 
 
 @pytest.mark.asyncio

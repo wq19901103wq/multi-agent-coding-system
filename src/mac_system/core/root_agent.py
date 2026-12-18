@@ -673,6 +673,27 @@ def _task_notice(review: ProjectOwnerReview):
     )
 
 
+def _pending_task_session(service, project, review, pending) -> RootAgentSession | None:
+    """Use the same eligibility check for startup repair and atomic claim."""
+    if not project or not review.continue_execution or not service.is_project_owner_review_current(review.id):
+        return None
+    root = RootSessionStore(service.session).settings_view(project)
+    latest = service.session.exec(select(ProjectHistoryRound.id).where(
+        ProjectHistoryRound.project_id == project.id,
+    ).order_by(ProjectHistoryRound.sequence.desc()).limit(1)).first()
+    if (not service.is_project_owner_enabled(project.id)
+            or not service.owner_task_active(project, review.created_at)
+            or root.restart_recovery_pending or root.active_history_round_id
+            or latest != review.input_payload.get("history_round_id")
+            or not root.native_thread_id or pending["binding"] != service.task_binding(project, root)
+            or service.get_pending_question_interaction(project.id)
+            or service.session.exec(select(ProjectDecision.id).where(
+                ProjectDecision.project_id == project.id, ProjectDecision.execution_status == "user_queued",
+            ).limit(1)).first()):
+        return None
+    return root
+
+
 def _schedule_unfinished_task(session, runtime, settings, review: ProjectOwnerReview) -> None:
     # The outbox owns delivery retries. Without a durable notice the review
     # stays recoverable and no work starts.
@@ -740,11 +761,15 @@ def schedule_project_owner_review(
                     # A restart can land between committing the review and
                     # queuing its card. Existing intents belong to the outbox.
                     pending = payload.get("pending_task")
-                    if not pending or not project or not review.continue_execution:
+                    if not pending:
                         return
-                    if (pending["binding"] == service.task_binding(project, RootSessionStore(session).settings_view(project))
-                            and service.is_project_owner_review_current(review_id)
-                            and not session.exec(_task_notice(review)).first()):
+                    if not _pending_task_session(service, project, review, pending):
+                        session.execute(update(ProjectOwnerReview).where(ProjectOwnerReview.id == review_id).values(
+                            input_payload=func.json_remove(ProjectOwnerReview.input_payload, "$.pending_task"),
+                        ))
+                        session.commit()
+                        return
+                    if not session.exec(_task_notice(review)).first():
                         await RootAgentEngine._deliver_owner_review_status(service, None, project, review)
                     _schedule_unfinished_task(session, runtime, settings, review)
                     return
@@ -1574,20 +1599,8 @@ class RootAgentEngine:
         if not claimed.rowcount:
             self.session.rollback()
             return None
-        current = self.service.is_project_owner_review_current(review_id)
-        root = self.store.settings_view(project)
-        latest = self.session.exec(select(ProjectHistoryRound.id).where(
-            ProjectHistoryRound.project_id == project.id,
-        ).order_by(ProjectHistoryRound.sequence.desc()).limit(1)).first()
-        if (not current or not self.service.is_project_owner_enabled(project.id)
-                or not self.service.owner_task_active(project, review.created_at)
-                or root.restart_recovery_pending or root.active_history_round_id
-                or latest != review.input_payload.get("history_round_id")
-                or not root.native_thread_id or pending["binding"] != self.service.task_binding(project, root)
-                or self.service.get_pending_question_interaction(project.id)
-                or self.session.exec(select(ProjectDecision.id).where(
-                    ProjectDecision.project_id == project.id, ProjectDecision.execution_status == "user_queued",
-                ).limit(1)).first()):
+        root = _pending_task_session(self.service, project, review, pending)
+        if root is None:
             self.session.commit()
             return None
         ref = pending["source_ref"]
@@ -2590,7 +2603,8 @@ class RootAgentEngine:
         if not pinned_thread_id and (self.store.ensure(project.id).provider_handoff or {}).get("status") != "pending":
             await self._maybe_restore_quota_failover(project)
         durable = self.store.ensure(project.id)
-        if recovery_thread_id and durable.last_request_origin == "task_continuation":
+        task_continuation = durable.last_request_origin == "task_continuation"
+        if recovery_thread_id and task_continuation:
             # Startup dispatches all interrupted turns as system_recovery.
             # A claimed assignment remains pinned, including on a second restart.
             expected_thread_id = recovery_thread_id
@@ -2703,6 +2717,11 @@ class RootAgentEngine:
                 # input. Only real dispatch receipts require a recovery note.
                 if recovery and (text or recovery.restore):
                     text += recovery.prompt
+                if task_continuation:
+                    self.session.refresh(project)
+                    self.session.refresh(durable)
+                    if not self.service.claimed_task_active(project, durable):
+                        return interrupted_handoff()
                 result = await root.run_turn(text)
             except ProjectLeadRuntimeError as exc:
                 runtime_error, result = exc, None

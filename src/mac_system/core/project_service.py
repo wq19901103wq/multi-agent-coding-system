@@ -1855,7 +1855,7 @@ class ProjectService:
         return row
 
     def list_recoverable_project_owner_reviews(
-        self, *, limit: int = 100
+        self, *, limit: int | None = None
     ) -> list[ProjectOwnerReview]:
         return list(
             self.session.exec(
@@ -1869,7 +1869,7 @@ class ProjectService:
                     ),
                 ))
                 .order_by(ProjectOwnerReview.created_at)
-                .limit(max(1, min(limit, 500)))
+                .limit(limit)
             ).all()
         )
 
@@ -1994,6 +1994,17 @@ class ProjectService:
         cancelled = max(context.get("owner_cancelled_at") or "", context.get("auto_recovery_cancelled_at") or "")
         return (project.status == "active" and not context.get("auto_recovery_paused")
                 and cancelled < since.isoformat())
+
+    def claimed_task_active(self, project: Project, root: RootAgentSession) -> bool:
+        """Check the same claim after a slow resume or a service restart."""
+        claim = self.session.exec(select(ProjectOwnerReview).where(
+            ProjectOwnerReview.project_id == project.id,
+            ProjectOwnerReview.input_payload["claimed_task"]["source_ref"].as_string().is_not(None),
+        ).order_by(ProjectOwnerReview.created_at.desc()).limit(1)).first()
+        return bool(claim and self.owner_task_active(project, claim.created_at)
+                    and claim.input_payload["claimed_task"]["binding"] == self.task_binding(project, root)
+                    and not (project.context or {}).get("queued_user_request_ts")
+                    and self.is_project_owner_enabled(project.id))
 
     def owner_turn_is_current(self, project, review, notice) -> bool:
         self.session.refresh(project)

@@ -397,7 +397,7 @@ class RootSessionStore:
             history_service.consume_user_choice(project_id, parent_decision_id)
         # Restart is a transport event. Preserve the original assignment's
         # thread restriction through successive interruptions.
-        if request_origin != "system_recovery" or row.last_request_origin != "task_continuation":
+        if additional_instruction or request_origin != "system_recovery" or row.last_request_origin != "task_continuation":
             row.last_request_origin = request_origin
         row.last_parent_decision_id = parent_decision_id
         row.restart_recovery_pending = False
@@ -499,6 +499,8 @@ class RootSessionStore:
             or project.status != "active"
             or (project.context or {}).get("runtime_reset_required")
             or (project.context or {}).get("auto_recovery_paused")
+            or (row.last_request_origin == "task_continuation"
+                and not ProjectService(self.session).claimed_task_active(project, row))
         ):
             return None
         return (
@@ -895,6 +897,11 @@ def recover_interrupted_native_turns(session: Session) -> list[str]:
             # Graceful shutdown already emitted turn/completed(interrupted)
             # and projected idle, but still owes one safe continuation.
             changed_projects.add(row.project_id)
+        if (row.restart_recovery_pending and row.last_request_origin == "task_continuation"
+                and project and not ProjectService(session).claimed_task_active(project, row)):
+            row.restart_recovery_pending = False
+            RootSessionStore(session).finish_active_history_round(row.project_id, status="interrupted", commit=False)
+            session.add(row)
 
     for project in session.exec(select(Project)).all():
         root = root_by_project.get(project.id)
