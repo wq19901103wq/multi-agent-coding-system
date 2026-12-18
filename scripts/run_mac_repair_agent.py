@@ -27,11 +27,12 @@ import service_watchdog as watchdog
 
 ROOT = Path(__file__).resolve().parents[1]
 AMBIGUOUS_PROGRESS = "feishu_progress_unconfirmed_post"
+WECHAT_CONTEXT = "wechat_context_rejected"
 FAULT_NAMES = {
     "continuation_exhausted": "原会话重试耗尽",
     "outbox_terminal_failed": "消息投递终止",
     AMBIGUOUS_PROGRESS: "飞书进度卡缺少回执，送达情况未知",
-    "wechat_context_rejected": "微信会话已失效",
+    WECHAT_CONTEXT: "微信会话已失效",
 }
 PROGRESS_FINDING = {
     "diagnosis": "飞书进度卡发送后缺少回执、可用更新目标和原始去重编号，无法确认是否已送达。",
@@ -121,7 +122,7 @@ def last_reports(state):
 
 def scan(database, now, previous=None):
     start = now - timedelta(hours=24)
-    counts = dict.fromkeys((*RULES, AMBIGUOUS_PROGRESS, "wechat_context_rejected"), 0)
+    counts = dict.fromkeys((*RULES, AMBIGUOUS_PROGRESS, WECHAT_CONTEXT), 0)
     with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro",
                                  uri=True, timeout=1)) as db:
         deadline = monotonic() + 2
@@ -435,8 +436,8 @@ def accepted_fix(db, repo, kind, proposal):
     """, (version, datetime.fromisoformat(proposal["through"]).timestamp(), version)).fetchone() is not None
 
 
-def send_wechat(root, text, *, client_id):
-    """Use the host's configured account, without polling or writing its inbox."""
+def wechat_session(root):
+    """Read only the configured pair's conversation, without consuming its inbox."""
     directory = Path.home() / ".mcp-wechat-server"
     for line in (root / ".env").read_text().splitlines():
         name, sep, value = line.strip().removeprefix("export ").partition("=")
@@ -450,13 +451,23 @@ def send_wechat(root, text, *, client_id):
         raise ValueError("Invalid WeChat account")
     bot, owner = account["botId"], account["userId"]
     # Same identity as wechat_inbox._path. Only the main service reads getupdates.
-    context = load(directory / f"mac-inbox-{fingerprint([bot, owner])}.json").get("context")
+    binding = fingerprint([bot, owner])
+    inbox = load(directory / f"mac-inbox-{binding}.json")
+    context = inbox.get("context")
+    contact = int(inbox.get("context_time") or 0) if context else 0
     if not context:
         context = load(directory / "state.json").get("contextTokens", {}).get(f"{bot}:{owner}")
+    return account, binding, context, contact
+
+
+def send_wechat(root, text, *, client_id, binding=None):
+    account, current, context, _ = wechat_session(root)
+    if binding and binding != current:
+        raise ValueError("WeChat account changed")
     if not context:
         raise ValueError("WeChat conversation unavailable")
     response = watchdog._wechat_post(account, "sendmessage", {
-        "msg": {"from_user_id": "", "to_user_id": owner, "client_id": client_id,
+        "msg": {"from_user_id": "", "to_user_id": account["userId"], "client_id": client_id,
                 "message_type": 2, "message_state": 2, "context_token": context,
                 "item_list": [{"type": 1, "text_item": {"text": text}}]},
         "base_info": {"channel_version": "1.0.0"},
@@ -467,6 +478,7 @@ def send_wechat(root, text, *, client_id):
                  or (isinstance(receipt, str) and receipt.strip()))
     if (not codes and not confirmed) or any(type(v) is not int or v != 0 for v in codes):
         raise ValueError("WeChat send rejected or unconfirmed")
+    return current
 
 
 def wechat_changes(db, record, now):
@@ -495,6 +507,82 @@ def wechat_changes(db, record, now):
     return new
 
 
+def migrate_context_notices(pending, watching):
+    """Retire per-message watches. Only unsent legacy alerts need a replacement."""
+    old = [key for key, kind in watching.items() if kind == WECHAT_CONTEXT]
+    for key in old:
+        del watching[key]
+    queued = []
+    for key, text in list(pending.items()):
+        if not isinstance(text, str) or not text.startswith("【MAC 修复助手 · 发现故障】"):
+            continue
+        lines = text.splitlines()
+        for line in lines[1:]:
+            match = re.fullmatch(r"微信会话已失效 × (\d+)", line)
+            if match:
+                lines.remove(line)
+                prompt = "请给微信机器人发一条消息以恢复会话。"
+                if prompt in lines:
+                    lines.remove(prompt)
+                if len(lines) > 1:
+                    pending[key] = "\n".join(lines)
+                else:
+                    del pending[key]
+                queued.extend([key if key not in pending else None] * int(match[1]))
+                break
+    # The old FIFO removed delivered messages from the front, but kept all watches.
+    return dict(zip(reversed(old), reversed(queued)))
+
+
+def context_notices(db, root, record, new):
+    """Keep one pending notice per outage, across reminders and scanner restarts."""
+    pending = record["pending"]
+    legacy = migrate_context_notices(pending, record["watching"])
+    rejected = [seq for seq, _, kind in new if kind == WECHAT_CONTEXT]
+    notices = [item for item in pending.values() if isinstance(item, dict)]
+    if not (legacy or rejected or notices):
+        return
+    account, binding, _, contact = wechat_session(root)
+    owner = account["userId"]
+    outage = next((item for item in notices if item["binding"] == binding and not item.get("ready")), None)
+    # A reminder suppressed after a known rejection is not another disconnect.
+    failures = list(db.execute("""
+        SELECT updated_at, id FROM notification_outbox
+        WHERE channel='wechat' AND recipient_id=? AND status='terminal_failed'
+          AND (id IN (SELECT value FROM json_each(?))
+               OR (rowid IN (SELECT value FROM json_each(?))
+                   AND last_error IS NOT 'WeChat context rejected. Awaiting a new inbound message'))
+    """, (owner, json.dumps(list(legacy)), json.dumps(rejected))))
+    if not failures and not outage:
+        return binding
+    # A single scan may span both recovery and a second genuine rejection.
+    start = min([stamp for stamp, _ in failures] + ([outage["since"]] if outage else []))
+    timeline = [(stamp, False, target) for stamp, target in failures]
+    timeline.extend((stamp, True, None) for (stamp,) in db.execute("""
+        SELECT updated_at FROM notification_outbox
+        WHERE channel='wechat' AND recipient_id=? AND status='sent'
+          AND trim(provider_message_id)!='' AND updated_at>?
+    """, (owner, start)))
+    if contact:
+        inbound = datetime.fromtimestamp(contact / 1000, timezone.utc).replace(tzinfo=None)
+        timeline.append((inbound.isoformat(" ", timespec="microseconds"), True, None))
+    receipt = record.get("last_sent", {})
+    if receipt.get("binding") == binding:
+        sent = datetime.fromisoformat(receipt["at"]).replace(tzinfo=None)
+        timeline.append((sent.isoformat(" ", timespec="microseconds"), True, None))
+    for stamp, recovered, target in sorted(timeline, key=lambda event: event[:2]):
+        if recovered:
+            if outage and datetime.fromisoformat(stamp) > datetime.fromisoformat(outage["since"]):
+                outage["ready"] = True
+                outage = None
+        elif not outage:
+            key = legacy.get(target)
+            if not key or key in pending:
+                key = "mac-repair-" + fingerprint([WECHAT_CONTEXT, binding, stamp])[:24]
+            pending[key] = outage = {"binding": binding, "since": stamp}
+    return binding
+
+
 def notify_wechat(args, now):
     """One private receipt file. No writes to MAC and no calls into its runtime."""
     state = args.state_dir.resolve()
@@ -519,6 +607,8 @@ def notify_wechat(args, now):
         with closing(sqlite3.connect(f"{args.database.resolve().as_uri()}?mode=ro",
                                      uri=True, timeout=1)) as db:
             new = wechat_changes(db, record, now)
+            binding = context_notices(db, args.wechat, record, new)
+            new = [item for item in new if item[2] != WECHAT_CONTEXT]
             restored = Counter(delivery_updates(db, watching, new))
             verified = record.setdefault("verified", {})
             fixes = []
@@ -531,8 +621,6 @@ def notify_wechat(args, now):
         details = [f"{FAULT_NAMES[kind]} × {count}" for kind, count in counts.items()]
         if counts[AMBIGUOUS_PROGRESS]:
             details.append("已保留原记录，不补发送达情况不明的旧进度卡。")
-        if counts["wechat_context_rejected"]:
-            details.append("请给微信机器人发一条消息以恢复会话。")
         queue("发现故障", details)
         queue("确认恢复", [
             f"{FAULT_NAMES[kind]} × {count}，" +
@@ -543,17 +631,27 @@ def notify_wechat(args, now):
             queue("修复已验收", [FAULT_NAMES[kind], "候选改动与测试匹配，发布版本已通过验收。"])
         save(path, record)
         sent = 0
-        for key in list(pending):
+        for key, notice in list(pending.items()):
             try:
-                send_wechat(args.wechat.resolve(), pending[key], client_id=key)
+                if isinstance(notice, dict):
+                    if not notice.get("ready") or notice["binding"] != binding:
+                        continue
+                    since = datetime.fromisoformat(notice["since"]).replace(tzinfo=timezone.utc)
+                    text = ("【MAC 修复助手 · 确认恢复】\n"
+                            f"{since.astimezone():%m-%d %H:%M} 发现微信会话中断。"
+                            "微信会话已恢复，无需再次发消息。")
+                    delivered_to = send_wechat(args.wechat, text, client_id=key, binding=binding)
+                else:
+                    delivered_to = send_wechat(args.wechat, notice, client_id=key)
             except Exception:
                 # Never persist a provider error, URL or credential. Preserve ordering.
                 return {"status": "pending", "sent": sent, "pending": len(pending)}
             del pending[key]
             sent += 1
-            record["last_sent"] = {"id": key, "at": datetime.now(timezone.utc).isoformat()}
+            record["last_sent"] = {"id": key, "at": datetime.now(timezone.utc).isoformat(),
+                                   "binding": delivered_to}
             save(path, record)
-        return {"status": "ok", "sent": sent, "pending": 0}
+        return {"status": "pending" if pending else "ok", "sent": sent, "pending": len(pending)}
 
 
 def main(argv=None):

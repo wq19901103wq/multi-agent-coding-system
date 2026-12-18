@@ -1560,9 +1560,9 @@ async def _handle_command(
                 (
                     f"**项目**：{project.name or project.id}\n\n"
                     + (
-                        "后续汇报、问题和审批会恢复由 Owner 审阅。"
+                        "Owner 只审阅汇报并给出建议。选择执行或直接下达指令后才开始下一步。"
                         if enabled
-                        else "后续汇报不再触发 Owner；问题和审批将直接交给你。"
+                        else "后续汇报不再触发 Owner 审阅。"
                     )
                     + "\n\n可随时使用 `"
                     + ("/owner off" if enabled else "/owner on")
@@ -1609,7 +1609,7 @@ async def _handle_command(
         owner_enabled = ctx.service.is_project_owner_enabled(project.id)
         lines = [
             f"**项目**：{project.name or project.id}",
-            f"**Owner**：{'已启用' if owner_enabled else '已关闭'}",
+            f"**Owner**：{'已启用（只提建议）' if owner_enabled else '已关闭'}",
             f"**当前执行**：{_EXECUTION_STATUS_LABELS.get(project.execution_status, project.execution_status)}",
         ]
 

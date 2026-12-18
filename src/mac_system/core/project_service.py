@@ -1957,33 +1957,12 @@ class ProjectService:
             ).limit(1)).first()
         )
 
-    def delivered_owner_turns(self, review_id: str | None = None):
-        """Only a receipt for this review's decision can release its continuation."""
-        pending = ProjectDecision.answer_payload["pending_owner_turn"]
-        query = (
-            select(ProjectDecision, ProjectOwnerReview, NotificationOutbox)
-            .select_from(ProjectDecision)
-            .join(ProjectOwnerReview, ProjectOwnerReview.id == pending["review_id"].as_string())
-            .join(NotificationOutbox, NotificationOutbox.dedupe_key == pending["receipt_key"].as_string())
-            .where(
-                ProjectDecision.status == "pending_delivery",
-                ProjectDecision.execution_status == "active",
-                ProjectOwnerReview.project_id == ProjectDecision.project_id,
-                ProjectOwnerReview.status == "completed",
-                ProjectOwnerReview.outcome == "decide",
-                ProjectOwnerReview.continue_execution.is_(True),
-                NotificationOutbox.project_id == ProjectDecision.project_id,
-                NotificationOutbox.status == "sent",
-                NotificationOutbox.provider_message_id.is_not(None),
-            )
-        )
-        if review_id is not None:
-            query = query.where(ProjectOwnerReview.id == review_id)
-        return self.session.exec(query.execution_options(populate_existing=True)).all()
-
-    def cancel_pending_owner_turns(self, project_id: str) -> int:
-        result = self.session.execute(update(ProjectDecision).where(
-            ProjectDecision.project_id == project_id,
+    def cancel_pending_owner_turns(self, project_id: str | None = None) -> int:
+        """Retire unstarted dispatches left by releases with autonomous Owner turns."""
+        pending = update(ProjectDecision)
+        if project_id is not None:
+            pending = pending.where(ProjectDecision.project_id == project_id)
+        result = self.session.execute(pending.where(
             ProjectDecision.status == "pending_delivery",
             ProjectDecision.answer_payload["pending_owner_turn"]["review_id"].as_string().is_not(None),
         ).values(status="superseded", execution_status="superseded", updated_at=_now())

@@ -313,7 +313,7 @@ class RepairTest(unittest.TestCase):
                 INSERT INTO project_history_rounds VALUES
                     ('round','p','thread','2020',NULL,'pending',NULL,NULL);
             """)
-        with patch.object(repair, "send_wechat") as send:
+        with patch.object(repair, "send_wechat", return_value="binding") as send:
             self.assertEqual(self.wechat_scan()["wechat"]["sent"], 0)
             when = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(" ")
             with closing(sqlite3.connect(self.database)) as db, db:
@@ -352,7 +352,8 @@ class RepairTest(unittest.TestCase):
                     ('round','p','original','2020',NULL,'pending',NULL,NULL),
                     ('other','p','different','2020','2030','completed','x','report:x');
             """)
-        with patch.object(repair, "send_wechat") as send, patch.object(repair, "model_call") as model:
+        with patch.object(repair, "send_wechat", return_value="binding") as send, patch.object(
+                repair, "model_call") as model:
             self.assertEqual(self.wechat_scan()["wechat"]["sent"], 1)
             self.assertIn("原会话重试耗尽", send.call_args.args[1])
             with closing(sqlite3.connect(self.database)) as db, db:
@@ -369,7 +370,7 @@ class RepairTest(unittest.TestCase):
     def test_wechat_code_fix_requires_matching_deployed_source_and_acceptance(self):
         self.init_repo()
         self.insert_event("exhausted")
-        with patch.object(repair, "send_wechat") as send, patch.object(
+        with patch.object(repair, "send_wechat", return_value="binding") as send, patch.object(
                 repair, "model_call", return_value=self.response()) as model:
             report = self.wechat_scan("--propose")
             self.assertEqual(report["result"], "candidate")
@@ -423,6 +424,114 @@ class RepairTest(unittest.TestCase):
         with patch.object(watchdog, "_wechat_post", return_value={"ret": 0}) as post:
             self.assertEqual(self.wechat_scan(str(host))["wechat"]["sent"], 1)
             self.assertEqual(post.call_args.args[2]["msg"]["to_user_id"], "owner")
+
+    def setup_wechat_context(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript("""
+                ALTER TABLE notification_outbox ADD COLUMN id;
+                ALTER TABLE notification_outbox ADD COLUMN recipient_id;
+            """)
+        (self.root / ".env").write_text("WECHAT_CREDENTIALS_DIR=.\n")
+        self.account = self.root / "account.json"
+        self.account.write_text('{"botId":"bot","userId":"owner","botToken":"private"}')
+        self.inbox = self.root / f"mac-inbox-{repair.fingerprint(['bot', 'owner'])}.json"
+        self.inbox.write_text('{"context":"old","context_time":1}')
+        self.start = self.now - timedelta(minutes=10)
+        self.receipts = self.state / "wechat.json"
+
+    def context_event(self, name, seconds, outcome="reject", recipient="owner"):
+        stamp = (self.start + timedelta(seconds=seconds)).replace(tzinfo=None).isoformat(" ")
+        error = {"skip": "WeChat context rejected. Awaiting a new inbound message",
+                 "reject": "WeChat send rejected or unconfirmed: {'ret': -2}"}.get(outcome)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO notification_outbox VALUES (?,?,?,?,?,?,?,?,?)", (
+                stamp, "terminal_failed" if error else "sent", error, "wechat",
+                '{"context_rejected":true}' if error else '{}', "reminder",
+                "ack" if outcome == "sent" else None, name, recipient,
+            ))
+
+    def test_wechat_outage_waits_for_its_own_contact_and_retries_one_current_notice(self):
+        self.setup_wechat_context()
+        self.context_event("first", 0)
+        self.context_event("other", 1, "sent", recipient="someone-else")
+        self.context_event("older", -1, "sent")
+        self.context_event("unconfirmed", 2, "unconfirmed")
+        with patch.object(watchdog, "_wechat_post", side_effect=[TimeoutError(), {"ret": 0}]) as post, \
+                patch.object(repair, "model_call") as model:
+            self.assertEqual(self.wechat_scan(str(self.root), expected=1)["wechat"]["pending"], 1)
+            for index in range(21):
+                self.context_event(f"skip{index}", 3 + index, "skip")
+            self.context_event("foreign", 30, recipient="someone-else")
+            report = self.wechat_scan(str(self.root), "--propose", expected=1)
+            self.assertEqual(report["wechat"]["pending"], 1)
+            self.assertEqual(report["counts"]["wechat_context_rejected"], 23)
+            self.assertEqual(json.loads(self.receipts.read_text())["watching"], {})
+            post.assert_not_called()
+            model.assert_not_called()
+            # Same offsets as the 13:38:03 rejection and the 13:46:04.422 inbound.
+            contact = int(self.start.timestamp() * 1000) + 481422
+            self.inbox.write_text(json.dumps({"context": "renewed", "context_time": contact}))
+            self.assertEqual(self.wechat_scan(str(self.root), expected=1)["wechat"]["pending"], 1)
+            self.context_event("different-id", 492, "sent")
+            self.assertEqual(self.wechat_scan(str(self.root))["wechat"]["sent"], 1)
+            self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+            message = post.call_args.args[2]["msg"]
+            self.assertEqual(message["context_token"], "renewed")
+            text = message["item_list"][0]["text_item"]["text"]
+            self.assertIn("微信会话已恢复", text)
+            self.assertNotIn("请给", text)
+            self.assertNotIn("已失效", text)
+            self.context_event("late-skip", 400, "skip")
+            self.assertEqual(self.wechat_scan(str(self.root))["wechat"]["sent"], 0)
+            self.assertEqual(post.call_count, 2)
+        for private in ("private", "renewed", "someone-else", "owner"):
+            self.assertNotIn(private, self.receipts.read_text())
+
+    def test_wechat_outages_split_at_confirmed_delivery_and_keep_the_bound_account(self):
+        self.setup_wechat_context()
+        self.context_event("first", 0)
+        self.context_event("same", 10)
+        self.context_event("ack1", 20, "sent")
+        self.context_event("second", 30)
+        self.context_event("ack2", 40, "sent")
+        with patch.object(watchdog, "_wechat_post", side_effect=[TimeoutError(), {"ret": 0}, {"ret": 0}]) as post:
+            self.assertEqual(self.wechat_scan(str(self.root), expected=1)["wechat"]["pending"], 2)
+            original = self.account.read_text()
+            self.account.write_text(original.replace('"bot"', '"new-bot"'))
+            self.assertEqual(self.wechat_scan(str(self.root), expected=1)["wechat"]["pending"], 2)
+            self.assertEqual(post.call_count, 1)
+            self.account.write_text(original)
+            self.assertEqual(self.wechat_scan(str(self.root))["wechat"]["sent"], 2)
+            ids = [call.args[2]["msg"]["client_id"] for call in post.call_args_list]
+            self.assertEqual(ids[0], ids[1])
+            self.assertNotEqual(ids[1], ids[2])
+            self.assertEqual(self.wechat_scan(str(self.root))["wechat"]["sent"], 0)
+
+    def test_wechat_legacy_queue_keeps_unrelated_alert_and_retires_sent_watches(self):
+        self.setup_wechat_context()
+        self.context_event("already-notified", -30)
+        self.context_event("ack", -20, "sent")
+        self.context_event("rejected", 0)
+        self.context_event("skipped", 60, "skip")
+        self.context_event("recovered", 492, "sent")
+        self.state.mkdir()
+        with closing(sqlite3.connect(self.database)) as db:
+            record = {}
+            repair.wechat_changes(db, record, self.now)
+        header = "【MAC 修复助手 · 发现故障】12-18 13:38"
+        expired = "\n微信会话已失效 × 1\n请给微信机器人发一条消息以恢复会话。"
+        other = header + "\n消息投递终止 × 1"
+        record.update(pending={"keep-id": other + expired, "remove-id": header + expired},
+                      watching=dict.fromkeys(["already-notified", "rejected", "skipped"], repair.WECHAT_CONTEXT))
+        self.receipts.write_text(json.dumps(record))
+        with patch.object(watchdog, "_wechat_post", return_value={"ret": 0}) as post:
+            self.assertEqual(self.wechat_scan(str(self.root))["wechat"]["sent"], 2)
+            first, second = [call.args[2]["msg"] for call in post.call_args_list]
+            self.assertEqual(first["client_id"], "keep-id")
+            self.assertEqual(first["item_list"][0]["text_item"]["text"], other)
+            self.assertIn("会话已恢复", second["item_list"][0]["text_item"]["text"])
+            self.assertEqual(self.wechat_scan(str(self.root))["wechat"]["sent"], 0)
+            self.assertEqual(json.loads(self.receipts.read_text())["watching"], {})
 
     def test_proposal_uses_committed_excerpts_and_leaves_tree_untouched(self):
         self.init_repo()

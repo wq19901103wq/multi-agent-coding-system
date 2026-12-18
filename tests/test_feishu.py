@@ -2601,7 +2601,7 @@ async def test_owner_command_can_disable_and_reenable_current_project(ctx):
 
     await handle_text_message(ctx, message("/owner on"))
     assert ctx.service.is_project_owner_enabled(project.id) is True
-    assert "后续汇报、问题和审批会恢复" in str(ctx.bridge.cards[-1][2])
+    assert "Owner 只审阅汇报并给出建议" in str(ctx.bridge.cards[-1][2])
 
 
 @pytest.mark.asyncio

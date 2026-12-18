@@ -415,36 +415,6 @@ def _render_owner_human_context(context: list[dict[str, Any]]) -> str:
     return "\n".join(rows)
 
 
-def _cited_delegation_context(
-    service: ProjectService,
-    project_id: str,
-    latest: list[dict[str, Any]],
-    authority_refs: tuple[str, ...],
-) -> str:
-    """Keep a cited assignment visible without skipping a newer correction."""
-    refs = {ref for ref in authority_refs if ":instruction:" in ref}
-    anchor = latest[0].get("source_ref") if latest else None
-    if not refs or (latest and (anchor not in refs or len(refs) == 1)):
-        return ""
-
-    # Use only a contiguous, newest-first prefix of local human instructions.
-    # Never import a parent decision's cached text or truncate a restriction.
-    rows: list[str] = []
-    for history in service.get_project_history_rounds(project_id, limit=5, newest_first=True):
-        for item in _owner_human_context(history, None):
-            ref = item["source_ref"]
-            if ref not in refs or (anchor and ref != anchor):
-                return "\n".join(rows)
-            if anchor:
-                anchor = None
-                continue
-            row = _render_owner_human_context([item])
-            if len(rows) == 3 or len("\n".join([*rows, row])) > 1200:
-                return "\n".join(rows)
-            rows.append(row)
-    return "\n".join(rows)
-
-
 def latest_project_human_context(
     service: ProjectService,
     project_id: str,
@@ -590,7 +560,6 @@ def schedule_root_turn(
     reply_context: dict[str, Any] | None = None,
     expected_thread_id: str | None = None,
     recovery_thread_id: str | None = None,
-    owner_review_id: str | None = None,
     continuation_id: str | None = None,
 ) -> None:
     """Submit a root turn to the application loop and return immediately."""
@@ -631,7 +600,6 @@ def schedule_root_turn(
                     expected_thread_id=expected_thread_id,
                     recovery_thread_id=recovery_thread_id,
                     **({"continuation_id": continuation_id} if continuation_id else {}),
-                    **({"owner_review_id": owner_review_id} if owner_review_id else {}),
                 )
         finally:
             if bridge is not None:
@@ -696,16 +664,6 @@ def _owner_card_key(review, conclusion=None):
     return f"project-owner-source-status:{review.id}:{review.status}:{review.outcome}:{conclusion or ''}"
 
 
-def _schedule_delivered_owner_turn(service, runtime, settings, review_id):
-    for decision, review, _ in service.delivered_owner_turns(review_id):
-        schedule_root_turn(
-            service.session.get_bind(), runtime, settings, decision.project_id,
-            decision.answer_payload["pending_owner_turn"]["trigger"],
-            visible_request=f"Owner 决定：{review.decision}", request_origin="project_owner",
-            parent_decision_id=decision.id, owner_review_id=review.id,
-        )
-
-
 def schedule_project_owner_review(
     bind: Any,
     runtime: AgentRuntime,
@@ -716,10 +674,6 @@ def schedule_project_owner_review(
 
     with Session(bind) as lookup:
         review = lookup.get(ProjectOwnerReview, review_id)
-        if review is not None and review.status == "completed":
-            # A retry of the receipt dispatch must never run Owner again.
-            _schedule_delivered_owner_turn(ProjectService(lookup), runtime, settings, review_id)
-            return
         if review is None or review.status not in {"pending", "running"}:
             return
         project_id = review.project_id
@@ -1514,25 +1468,6 @@ class RootAgentEngine:
         async with _project_work(project_id):
             return await self._run(project_id, trigger, **kwargs)
 
-    def _claim_owner_turn(self, project, decision_id, review_id) -> bool:
-        # Run inside the project lock. The claim and the new history round
-        # share the begin_turn commit, including after a lost IPC reply.
-        for decision, review, notice in self.service.delivered_owner_turns(review_id):
-            if decision.id != decision_id or project.id != decision.project_id:
-                continue
-            if not self.service.owner_turn_is_current(project, review, notice):
-                self.service.update_project_decision(
-                    decision.id, status="superseded", execution_status="superseded")
-                return False
-            claimed = self.session.execute(update(ProjectDecision).where(
-                ProjectDecision.id == decision.id, ProjectDecision.status == "pending_delivery",
-                ProjectDecision.answer_payload["pending_owner_turn"]["review_id"].as_string() == review.id,
-            ).values(status="applied", card_message_id=notice.provider_message_id,
-                     answer_payload=func.json_remove(ProjectDecision.answer_payload, "$.pending_owner_turn"),
-                     updated_at=_now()).execution_options(synchronize_session=False))
-            return bool(claimed.rowcount)
-        return False
-
     async def _wait_for_report_review(
         self, project_id: str, scheduled_at: datetime, request: str,
     ) -> None:
@@ -1580,9 +1515,12 @@ class RootAgentEngine:
         reply_context: dict[str, Any] | None = None,
         expected_thread_id: str | None = None,
         recovery_thread_id: str | None = None,
-        owner_review_id: str | None = None,
         continuation_id: str | None = None,
     ) -> TurnResult | None:
+        if request_origin == "project_owner":
+            # A legacy Owner dispatch is not a human instruction. Recovery of
+            # a turn already in flight uses the separate system_recovery path.
+            return
         project = self.service.require_project(project_id)
         if project.bot_account_id != self.service.bot_account_id:
             self.service.bot_account_id = project.bot_account_id
@@ -1679,24 +1617,10 @@ class RootAgentEngine:
                                 build_restart_recovery_trigger(previous_request, history)
                                 + "\n\n用户最新消息（优先于上面的恢复请求）：\n" + trigger
                             )
-                    if expected_thread_id and request_origin == "project_owner" and parent_decision_id:
-                        decision = self.service.get_project_decision(parent_decision_id)
-                        if not decision or decision.project_id != project_id or decision.status != "applied":
-                            return
-                        if (not self.service.is_project_owner_enabled(project_id)
-                                or project.status != "active"
-                                or not self.store.matches_async_card_thread(project_id, expected_thread_id)
-                                or _newer_external_human_round(self.service, project_id, after=decision.created_at)):
-                            self.service.update_project_decision(
-                                decision.id, status="superseded", execution_status="superseded",
-                            )
-                            return
                     if expected_thread_id and not self.store.matches_async_card_thread(
                         project_id, expected_thread_id
                     ):
                         raise ProjectThreadChangedError("原 Codex 会话已切换，这条卡片答复未发送。")
-                    if owner_review_id and not self._claim_owner_turn(project, parent_decision_id, owner_review_id):
-                        return
                     if interrupted:
                         begun = self.store.begin_turn(
                             project_id, user_request=previous_request, request_origin="system_recovery",
@@ -5442,130 +5366,12 @@ class RootAgentEngine:
             subject_type="question_interaction",
             subject_id=interaction_id,
         )
-        if message_id:
-            if (service.is_project_owner_enabled(project_id)
-                    and all(q["options"] for q in questions)
-                    and not any(q.get("isSecret") for q in item["questions"])):
-                account_id, chat_id = project.bot_account_id, project.feishu_chat_id
-                _schedule_owner_job(
-                    interaction_id,
-                    lambda: self._review_async_question(
-                        project_id, interaction_id, account_id, chat_id, event.turn_id,
-                    ),
-                )
-            elif self.settings.wechat_choice_binding and not any(
-                q.get("isSecret") for q in item["questions"]
-            ):
-                queue_wechat_reminder(
-                    service, event_key=f"interaction:{interaction_id}",
-                    project_id=project_id, interaction_id=interaction_id,
-                )
-
-    async def _review_async_question(
-        self, project_id: str, interaction_id: str, account_id: str, chat_id: str,
-        turn_id: str | None,
-    ) -> None:
-        # The event session is short lived. Use the owning account's loop and
-        # a separate session and bridge, as for post-report Owner reviews.
-        from mac_system.feishu.accounts import create_feishu_bridge
-
-        async with _project_work(project_id):
-            bridge = create_feishu_bridge(self.settings, account_id)
-            if bridge is None:
-                return
-            try:
-                with Session(self.bind) as session:
-                    engine = RootAgentEngine(
-                        session, self.runtime, self.settings,
-                        bot_account_id=account_id, feishu_bridge=bridge,
-                    )
-                    await engine._answer_async_question(project_id, interaction_id, chat_id, turn_id)
-            finally:
-                await bridge.close()
-
-    async def _answer_async_question(
-        self, project_id: str, interaction_id: str, chat_id: str, turn_id: str | None,
-    ) -> None:
-        project = self.service.require_project(project_id)
-        interaction = self.service.get_question_interaction(interaction_id)
-        if (not interaction or interaction.project_id != project_id
-                or interaction.stage != ASYNC_USER_INPUT_STAGE or not interaction.request_item_id):
-            return
-        thread_id = interaction.batch_key
-        item_id = interaction.request_item_id
-        root = self.store.ensure(project_id)
-        round_id = root.active_history_round_id
-        history = self.session.get(ProjectHistoryRound, round_id) if round_id else None
-        instructions = list(history.user_instructions or []) if history else []
-
-        def still_current(*, answered: bool = False) -> bool:
-            self.session.expire_all()
-            return (
-                interaction.status == ("answered" if answered else "pending")
-                and (not answered or interaction.resolution_source == "project_owner")
-                and not interaction.selected_options
-                and project.status == "active" and project.feishu_chat_id == chat_id
-                and project.bot_account_id == self.service.bot_account_id
-                and not (project.context or {}).get("runtime_reset_required")
-                and self.service.is_project_owner_enabled(project_id)
-                and self.store.matches_async_card_thread(project_id, thread_id)
-                and (not root.active_turn_id or root.active_turn_id == turn_id)
-                and root.active_history_round_id in (round_id, None)
-                and (not history or history.user_instructions == instructions)
+        if (message_id and self.settings.wechat_choice_binding
+                and not any(q.get("isSecret") for q in item["questions"])):
+            queue_wechat_reminder(
+                service, event_key=f"interaction:{interaction_id}",
+                project_id=project_id, interaction_id=interaction_id,
             )
-
-        if not still_current():
-            return
-        questions = [q.model_dump() for q in self.service.get_questions_for_interaction(interaction_id)]
-        if not questions or any(q["sensitivity"] == "secret" or not q["options"] for q in questions):
-            return
-        result = await self._project_owner_decide(project, questions)
-        if not still_current():
-            return
-        if result.outcome != "decide":
-            if self.settings.wechat_choice_binding:
-                queue_wechat_reminder(
-                    self.service, event_key=f"interaction:{interaction_id}",
-                    project_id=project_id, interaction_id=interaction_id,
-                )
-            return
-        await self.rotate_progress_for_timeline_event(project_id)
-        if not still_current():
-            return
-        response = await self._apply_project_owner_decision(
-            project, item_id, questions, result, interaction,
-        )
-        if response is None:
-            return
-        # Async cards have no outstanding server request. Return the answer
-        # to the same native thread, never as a new instruction from a human.
-        lines = [f"{q['question']}\n答复：{result.answers[q['question_id']]}" for q in questions]
-        text = "[AI Project Owner 代答，仅在已有授权内继续]\n" + "\n\n".join(lines)
-        decision = self.service.get_project_decision_by_request_item_id(project_id, item_id)
-        if not decision:
-            return
-
-        def superseded() -> bool:
-            if still_current(answered=True) and decision.status == "applied":
-                return False
-            if decision.status == "applied":
-                self.service.update_project_decision(
-                    decision.id, status="superseded", execution_status="superseded",
-                )
-            return True
-
-        # Recall, receipt delivery and a rejected steer all yield to human input.
-        if superseded() or await self.steer(
-            project_id, text, origin="project_owner", expected_thread_id=thread_id,
-        ):
-            return
-        if superseded():
-            return
-        schedule_root_turn(
-            self.bind, self.runtime, self.settings, project_id, text,
-            request_origin="project_owner", parent_decision_id=decision.id,
-            expected_thread_id=thread_id,
-        )
 
     async def _project_native_activity(self, project_id: str, event: AgentEvent) -> None:
         state = self._progress.get(project_id)
@@ -5877,287 +5683,14 @@ class RootAgentEngine:
             return await self._request_native_approval(project_id, request)
         raise RuntimeError("Unsupported coding agent request")
 
-    async def _project_owner_decide(
-        self,
-        project: Project,
-        questions: list[dict[str, Any]],
-    ) -> ProjectOwnerResult:
-        """Consult one isolated Project Owner without changing the Root thread."""
-
-        if not self.service.is_project_owner_enabled(project.id):
-            raise RuntimeError("Project Owner 已关闭")
-        root_session = self.store.ensure(project.id)
-        return await ProjectOwner(self.service, self.settings).decide(
-            project,
-            questions,
-            request_context={
-                "text": root_session.last_user_request or "",
-                "origin": root_session.last_request_origin or "human",
-                "parent_decision_id": root_session.last_parent_decision_id,
-            },
-        )
-
-    async def _apply_project_owner_decision(
-        self,
-        project: Project,
-        item_id: str,
-        questions: list[dict[str, Any]],
-        result: ProjectOwnerResult,
-        interaction: QuestionInteraction,
-        response_builder: Callable[[dict[str, str]], dict[str, Any]] = _request_user_input_response,
-        approval: ApprovalRequest | None = None,
-    ) -> dict[str, Any] | None:
-        """Apply an isolated Owner answer to the original interaction.
-
-        The native question interaction remains the lifecycle source of truth.
-        Project Owner adds a durable decision record and answers that same
-        interaction. The old interactive card is then closed; the later Owner
-        decision is appended at the newest point in the chat timeline.
-        """
-
-        if result.outcome != "decide" or not result.answers:
-            return None
-        if not self.service.is_project_owner_enabled(project.id):
-            return None
-        selected = {
-            question["question_id"]: result.answers[question["question_id"]]
-            for question in questions
-            if question["question_id"] in result.answers
-        }
-        if len(selected) != len(questions):
-            return None
-        current_interaction = self.service.get_question_interaction(interaction.id)
-        if current_interaction is None or current_interaction.status != "pending":
-            # Another responder may have completed the original card while the
-            # isolated Owner was thinking. The first durable response wins.
-            return None
-        response = response_builder(selected)
-        resulting_state = approval.resolution(response)[1] if approval else "running"
-        existing = self.service.get_project_decision_by_request_item_id(
-            project.id, item_id
-        )
-        if existing is not None and existing.status == "applied":
-            return dict(existing.answer_payload or response)
-        if not self.service.claim_question_interaction(
-            interaction.id, resolution_source="project_owner"
-        ):
-            # The user completed the original card after the Owner started but
-            # before its result was ready. The durable first responder wins.
-            return None
-        durable = self.store.ensure(project.id)
-        question_text = "；".join(
-            str(question.get("question") or "") for question in questions
-        )
-        options = [
-            {
-                "question_id": question["question_id"],
-                "label": option.get("label"),
-                "description": option.get("description"),
-            }
-            for question in questions
-            for option in question.get("options") or []
-        ]
-        decision = self.service.create_project_decision(
-            project.id,
-            request_item_id=item_id,
-            native_turn_id=durable.active_turn_id,
-            question=question_text,
-            options=options,
-            decision=result.decision,
-            rationale=result.rationale,
-            impact=result.impact,
-            reversible=result.reversible,
-            confidence=result.confidence,
-            answer_payload=response,
-            context_refs=list(result.context_refs),
-            authority_refs=list(result.authority_refs),
-            actor_model=result.model,
-            actor_usage=result.usage,
-            actor_duration_seconds=result.duration_seconds,
-            status="applying",
-            decision_type=(
-                "approval" if interaction.stage == "native_approval" else "question"
-            ),
-        )
-        if self.feishu_bridge is None or not project.feishu_chat_id:
-            self.service.update_project_decision(
-                decision.id, status="application_failed"
-            )
-            self.service.release_question_interaction(
-                interaction.id, resolution_source="project_owner"
-            )
-            return None
-        try:
-            stored_questions = self.service.get_questions_for_interaction(interaction.id)
-            for question in stored_questions:
-                value = result.answers[question.question_id]
-                await self.service.submit_question_answer(
-                    question.id,
-                    value,
-                    value,
-                    False,
-                    "project_owner",
-                    answer_source="project_owner",
-                    source_refs=list(
-                        result.answer_source_refs.get(question.question_id, ())
-                    ),
-                    commit=False,
-                )
-            if not self.service.complete_question_interaction_claim(
-                interaction.id,
-                claimed_by="project_owner",
-                resolution_source="project_owner",
-                commit=False,
-            ):
-                raise RuntimeError("Project Owner reservation was lost")
-            decision.status = "applied"
-            decision.updated_at = _now()
-            self.session.add(decision)
-            self.session.commit()
-        except Exception:
-            self.session.rollback()
-            failed = self.service.update_project_decision(
-                decision.id, status="application_failed"
-            )
-            self.service.release_question_interaction(
-                interaction.id, resolution_source="project_owner"
-            )
-            if interaction.stage == "native_approval":
-                logger.warning(
-                    "Project Owner approval could not be applied; preserving original approval card",
-                    exc_info=True,
-                )
-                return None
-            failed_card = build_project_decision_card(
-                failed.id,
-                project_name=self._project_display_name(project),
-                question=failed.question,
-                decision=failed.decision,
-                rationale=failed.rationale,
-                impact=failed.impact,
-                reversible=failed.reversible,
-                status=failed.status,
-                actor_model=failed.actor_model,
-                actor_usage=failed.actor_usage,
-                actor_duration_seconds=failed.actor_duration_seconds,
-                chat_id=project.feishu_chat_id,
-                chat_type=project.feishu_chat_type,
-            )
-            try:
-                await deliver_card(
-                    self.service,
-                    self.feishu_bridge,
-                    dedupe_key=f"project-owner-application-failed:{failed.id}",
-                    recipient_id=project.feishu_chat_id,
-                    recipient_type="chat_id",
-                    intent_type="decision",
-                    card=failed_card,
-                    project_id=project.id,
-                    update_message_id=failed.card_message_id,
-                    projection_key=f"decision:{failed.id}",
-                    subject_type="project_decision",
-                    subject_id=failed.id,
-                    lifecycle_status="application_failed",
-                    resulting_state="running",
-                )
-            except Exception:
-                logger.warning(
-                    "Could not update failed Project Owner decision card",
-                    exc_info=True,
-                )
-            logger.warning(
-                "Project Owner decision could not be applied; asking the user instead",
-                exc_info=True,
-            )
-            return None
-
-        recalled = False
-        if interaction.card_message_id:
-            try:
-                await self.feishu_bridge.delete_message(interaction.card_message_id)
-                recalled = True
-            except Exception:
-                # The durable interaction already rejects late callbacks. Do
-                # not rewrite the historical card with facts that happened
-                # later merely because Feishu could not recall the message.
-                logger.warning(
-                    "Project Owner answer applied but old interaction card could not be recalled",
-                    exc_info=True,
-                )
-        self.service.upsert_card_projection(
-            projection_key=f"question:{interaction.id}",
-            project_id=project.id,
-            subject_type="question_interaction",
-            subject_id=interaction.id,
-            card_kind="question",
-            provider_message_id=interaction.card_message_id,
-            lifecycle_status="recalled" if recalled else "closed_unrecalled",
-            selected_action="project_owner",
-            resolved_by="project_owner",
-            resulting_state=resulting_state,
-        )
-
-        # Only claim success publicly after the selected answer and the native
-        # question lifecycle are durable. The decision card is the later event;
-        # notification delivery can retry independently
-        # without rolling back an answer Codex has already received.
-        card = build_project_decision_card(
-            decision.id,
-            project_name=self._project_display_name(project),
-            question=decision.question,
-            decision=decision.decision,
-            rationale=decision.rationale,
-            impact=decision.impact,
-            reversible=decision.reversible,
-            status="applied",
-            actor_model=decision.actor_model,
-            actor_usage=decision.actor_usage,
-            actor_duration_seconds=decision.actor_duration_seconds,
-            chat_id=project.feishu_chat_id,
-            chat_type=project.feishu_chat_type,
-        )
-        try:
-            message_id = await deliver_card(
-                self.service,
-                self.feishu_bridge,
-                dedupe_key=f"project-owner:{project.id}:{item_id}",
-                recipient_id=project.feishu_chat_id,
-                recipient_type="chat_id",
-                intent_type="decision",
-                card=card,
-                project_id=project.id,
-                projection_key=f"decision:{decision.id}",
-                subject_type="project_decision",
-                subject_id=decision.id,
-                lifecycle_status="applied",
-                resulting_state="running",
-            )
-        except Exception:
-            logger.warning(
-                "Project Owner answer applied but decision card delivery failed",
-                exc_info=True,
-            )
-        else:
-            self.service.update_project_decision(
-                decision.id,
-                status="applied",
-                card_message_id=message_id,
-            )
-        return response
-
-    def _stage_owner_choice(self, project, review, result, human_context, title, content):
+    def _stage_owner_choice(self, project, review, result: ProjectOwnerResult, human_context, title, content):
         """Persist the buttons and their outbox row in the review's transaction."""
-        next_step = result.outcome == "decide"
-        if next_step and not result.user_options:
+        if not result.user_options:
             return None
         advice = result.outcome != "require_user"
         presentation_status = "advice" if advice else "requires_user"
         request_item_id = review.request_item_id
-        if next_step:
-            request_item_id += ":next-step-options"
-            question = "本轮推进中的下一步选择" if result.continue_execution else "本轮汇报后的下一步选择"
-        else:
-            question = "本轮汇报后的建议" if advice else "本轮汇报后的项目决定"
+        question = "本轮汇报后的建议" if advice else "本轮汇报后的项目决定"
         if self.service.get_project_decision_by_request_item_id(project.id, request_item_id):
             return None
         decision = self.service.create_project_decision(
@@ -6166,7 +5699,7 @@ class RootAgentEngine:
             rationale=result.rationale, impact=result.impact, reversible=False,
             confidence=result.confidence or "low",
             answer_payload={
-                "requires_user": True, "continue_execution": result.continue_execution,
+                "requires_user": True,
                 **redact_secrets({"human_context": human_context,
                                   "source_report": {"title": title, "content": content}}),
             },
@@ -6200,8 +5733,6 @@ class RootAgentEngine:
                 "card": card, "projection_key": f"decision:{decision.id}",
                 "subject_type": "project_decision", "subject_id": decision.id,
                 "lifecycle_status": "requires_user", "resulting_state": "waiting_user",
-                **({"after_owner_card": _owner_card_key(review)}
-                   if next_step and result.continue_execution else {}),
             },
         )
 
@@ -6214,71 +5745,6 @@ class RootAgentEngine:
             # The persisted outbox owns retries, including after a restart.
             self.session.rollback()
             logger.warning("Project Owner choice delivery failed", exc_info=True)
-
-    async def _sync_governance_decision_card(
-        self, project: Project, decision: ProjectDecision
-    ) -> None:
-        """Append the latest governance state without rewriting its old card."""
-
-        if bool((decision.answer_payload or {}).get("embedded_report")):
-            return
-
-        if (
-            self.feishu_bridge is None
-            or not project.feishu_chat_id
-            or not decision.card_message_id
-        ):
-            return
-        card = build_project_decision_card(
-            decision.id,
-            project_name=self._project_display_name(project),
-            question=decision.question,
-            decision=decision.decision,
-            rationale=decision.rationale,
-            impact=decision.impact,
-            reversible=decision.reversible,
-            status=decision.status,
-            user_override=decision.user_override,
-            actor_model=decision.actor_model,
-            actor_usage=decision.actor_usage,
-            actor_duration_seconds=decision.actor_duration_seconds,
-            chat_id=project.feishu_chat_id,
-            chat_type=project.feishu_chat_type,
-            execution_status=decision.execution_status,
-            execution_rounds=decision.execution_rounds,
-        )
-        try:
-            message_id = await deliver_card(
-                self.service,
-                self.feishu_bridge,
-                dedupe_key=(
-                    f"governance-decision-update:{decision.id}:"
-                    f"{decision.updated_at.isoformat()}"
-                ),
-                recipient_id=project.feishu_chat_id,
-                recipient_type="chat_id",
-                intent_type="decision",
-                card=card,
-                project_id=project.id,
-                projection_key=f"decision:{decision.id}",
-                subject_type="project_decision",
-                subject_id=decision.id,
-                lifecycle_status=decision.execution_status,
-                resulting_state=project.execution_status,
-            )
-            if message_id and message_id != decision.card_message_id:
-                self.service.update_project_decision(
-                    decision.id,
-                    status=decision.status,
-                    card_message_id=message_id,
-                    execution_status=decision.execution_status,
-                )
-        except Exception:
-            logger.warning(
-                "Could not sync Project Owner governance decision %s",
-                decision.id,
-                exc_info=True,
-            )
 
     async def _review_delivered_report(
         self,
@@ -6294,12 +5760,7 @@ class RootAgentEngine:
         review_id: str | None = None,
         request_item_id: str | None = None,
     ) -> None:
-        """Let the isolated Owner review one user-visible logical report.
-
-        The report is already delivered before this method runs. A decision is
-        appended after it and only then, when requested by the Owner, handed
-        back to the persistent Root thread as a new native turn.
-        """
+        """Review the delivered report. Only a human choice may start another turn."""
 
         source_id = request_item_id or f"report:{turn_id}"
         if not self.service.is_project_owner_enabled(project.id):
@@ -6367,8 +5828,9 @@ class RootAgentEngine:
                 if current_review is not None:
                     await self._sync_report_owner_review_card(project, current_review)
                 return
-        if result.wait_for and result.continue_execution:
-            result = replace(result, continue_execution=False)
+        # Old adapters can still return decide/continue_execution. Neither a
+        # recommendation nor its delivery receipt grants execution authority.
+        outcome = "advise" if result.outcome == "decide" else result.outcome
         review_context_refs = list(
             dict.fromkeys([source_id, *result.context_refs])
         )
@@ -6415,12 +5877,8 @@ class RootAgentEngine:
                 list(result.project_policy_observations),
                 source_ref=source_id,
             )
-        # Policy observations may commit independently. From here the completed
-        # judgment, changed commitments and its outbox intent must commit together.
-        needs_delivery = bool(result.decision and (
-            result.outcome in {"advise", "require_user"}
-            or (result.outcome == "decide" and (result.continue_execution or result.user_options))
-        ))
+        # Stage the review and its optional actionable card in one transaction.
+        needs_delivery = bool(result.decision and result.user_options)
         if review_id is not None:
             current_review = self.session.get(ProjectOwnerReview, review_id, populate_existing=True)
             if not current_review or current_review.status != "running":
@@ -6429,7 +5887,7 @@ class RootAgentEngine:
             project.id,
             request_item_id=source_id,
             native_turn_id=turn_id,
-            outcome=result.outcome,
+            outcome=outcome,
             decision=result.decision,
             rationale=result.rationale,
             impact=result.impact,
@@ -6439,7 +5897,7 @@ class RootAgentEngine:
             actor_model=result.model,
             actor_usage=result.usage,
             actor_duration_seconds=result.duration_seconds,
-            continue_execution=result.continue_execution,
+            continue_execution=False,
             memory_updates=list(result.preference_observations),
             policy_updates=list(result.project_policy_observations),
             status="completed",
@@ -6530,221 +5988,18 @@ class RootAgentEngine:
                 )
             return
 
-        if result.outcome == "no_action":
-            if parent_decision is not None:
-                parent_decision = self.service.update_project_decision(
-                    parent_decision.id,
-                    status=parent_decision.status,
-                    execution_status="completed",
-                    result_ref=source_id,
-                )
-            await self._sync_report_owner_review_card(
-                project, review, parent_decision=parent_decision
+        if parent_decision is not None and parent_decision.execution_status == "active":
+            # Close only the legacy dispatch whose report has now arrived.
+            parent_decision = self.service.update_project_decision(
+                parent_decision.id, status=parent_decision.status, execution_status="completed",
+                result_ref=source_id, commit=False,
             )
-            return
-
-        if result.outcome in {"advise", "require_user"} and result.decision:
-            if parent_decision is not None:
-                parent_decision = self.service.update_project_decision(
-                    parent_decision.id, status=parent_decision.status, execution_status="completed",
-                    result_ref=source_id, commit=False,
-                )
+        choice = None
+        if outcome in {"advise", "require_user"} and needs_delivery:
             choice = self._stage_owner_choice(project, review, result, human_context, title, content)
-            self.session.commit()
-            await self._sync_report_owner_review_card(project, review, parent_decision=parent_decision)
-            await self._send_owner_choice(choice)
-            return
-
-        if result.outcome != "decide" or not result.decision:
-            await self._sync_report_owner_review_card(project, review)
-            return
-
-        trigger = ""
-        if result.continue_execution:
-            latest_instruction = _owner_human_context(
-                authority_round, None, fallback_text=human_request
-            )[:1]
-            rendered_instruction = _render_owner_human_context(latest_instruction)
-            if self._project_multi_agent_mode(project)[0] == "proactive":
-                cited = _cited_delegation_context(
-                    self.service, project.id, latest_instruction, result.authority_refs
-                )
-                if cited:
-                    rendered_instruction += (
-                        ("\n\n" if rendered_instruction else "")
-                        + "近期引用（新到旧），仅用于辨认当前决定下仍有效的交办范围。"
-                        "遵守最新限制，示例、已撤回和未交办的事项不得执行。\n" + cited
-                    )
-            trigger = (
-                (f"{rendered_instruction}\n\n" if rendered_instruction else "")
-                + f"[AI Project Owner 自动续推]\n当前决定：{result.decision}\n"
-                "以最新用户指令为准，仅在已有授权范围内执行当前决定。"
-                "如需用户确认，使用 request_user_input。"
-            )
-
-        waiting_decision = None
-        if result.followup_ref:
-            waiting_decision = self.service.get_project_decision(result.followup_ref)
-            if (
-                waiting_decision is None
-                or waiting_decision.project_id != project.id
-                or waiting_decision.decision_type != "governance"
-                or waiting_decision.status not in {"applied", "adjusted"}
-                or waiting_decision.execution_status != "waiting"
-            ):
-                if needs_delivery:
-                    review.continue_execution = False
-                    self.session.commit()
-                await self._sync_report_owner_review_card(
-                    project, review, conclusion="等待事项已变更"
-                )
-                return
-
-        # Queue the same-round choice before the decision receipt can release
-        # this continuation. A restart never needs to ask Owner for it again.
-        choice = self._stage_owner_choice(project, review, result, human_context, title, content)
-        if (
-            parent_decision is not None
-            and result.continue_execution
-            and not result.followup_ref
-        ):
-            parent_decision = self.service.update_project_decision(
-                parent_decision.id,
-                status=parent_decision.status,
-                execution_status="active",
-                result_ref=source_id,
-                increment_execution_rounds=True,
-                commit=False,
-            )
-            await self._continue_after_owner_card(project, review, parent_decision, trigger,
-                                                  parent_decision=parent_decision)
-            await self._send_owner_choice(choice)
-            return
-
-        if parent_decision is not None and not result.wait_for:
-            parent_decision = self.service.update_project_decision(
-                parent_decision.id,
-                status=parent_decision.status,
-                execution_status="completed",
-                result_ref=source_id,
-                commit=False,
-            )
-
-        if not result.wait_for and (waiting_decision is None or result.continue_execution):
-            previous_active = self.service.get_active_project_decision(project.id)
-            if previous_active is not None:
-                self.service.update_project_decision(
-                    previous_active.id,
-                    status=previous_active.status,
-                    execution_status="superseded",
-                    result_ref=source_id,
-                    commit=False,
-                )
-
-        report_card = dict((review.input_payload or {}).get("report_card") or {})
-        previous_commitment = waiting_decision or parent_decision
-        decision = self.service.create_project_decision(
-            project.id,
-            request_item_id=source_id,
-            native_turn_id=turn_id,
-            question="本轮汇报后的项目决定",
-            options=[],
-            decision=result.decision,
-            rationale=result.rationale,
-            impact=result.impact,
-            reversible=result.reversible,
-            confidence=result.confidence,
-            answer_payload={
-                "source": "report_review",
-                **(
-                    {"embedded_report": True, "report_card": report_card}
-                    if report_card
-                    else {}
-                ),
-                "continue_execution": result.continue_execution,
-                "human_context": human_context,
-                **({"wait_for": result.wait_for} if result.wait_for else {}),
-                **({"followup_ref": waiting_decision.id} if waiting_decision else {}),
-            },
-            context_refs=review_context_refs,
-            authority_refs=list(result.authority_refs),
-            actor_model=result.model,
-            actor_usage=result.usage,
-            actor_duration_seconds=result.duration_seconds,
-            status="pending_delivery",
-            decision_type="governance",
-            commit=False,
-            execution_status=(
-                "waiting" if result.wait_for
-                else "active" if result.continue_execution
-                else "completed"
-            ),
-            execution_rounds=(1 if result.continue_execution else 0),
-            acceptance_criteria=(
-                list(previous_commitment.acceptance_criteria)
-                if previous_commitment is not None
-                else []
-            ),
-        )
-        # Publish the replacement commitment and close the previous one together.
-        if result.wait_for and parent_decision is not None and parent_decision is not waiting_decision:
-            parent_decision = self.service.update_project_decision(
-                parent_decision.id,
-                status=parent_decision.status,
-                execution_status="superseded",
-                result_ref=source_id,
-                commit=False,
-            )
-        if waiting_decision is not None:
-            self.service.update_project_decision(
-                waiting_decision.id,
-                status=waiting_decision.status,
-                execution_status=(
-                    "superseded" if result.wait_for or result.continue_execution
-                    else "completed"
-                ),
-                result_ref=source_id,
-                commit=False,
-            )
-        if result.continue_execution:
-            await self._continue_after_owner_card(project, review, decision, trigger,
-                                                  parent_decision=parent_decision)
-        else:
-            decision = self.service.update_project_decision(
-                decision.id, status="applied", card_message_id=report_card.get("message_id") or None)
-            await self._sync_report_owner_review_card(
-                project, review, decision=decision, parent_decision=parent_decision
-            )
+        self.session.commit()
+        await self._sync_report_owner_review_card(project, review, parent_decision=parent_decision)
         await self._send_owner_choice(choice)
-
-    async def _continue_after_owner_card(self, project, review, decision, trigger, *, parent_decision):
-        if not project.feishu_chat_id:
-            # Local projects have no Feishu timeline.
-            self.service.update_project_decision(decision.id, status="applied")
-            schedule_root_turn(self.bind, self.runtime, self.settings, project.id, trigger,
-                               visible_request=f"Owner 决定：{review.decision}", request_origin="project_owner",
-                               parent_decision_id=decision.id)
-            return
-        decision.status = "pending_delivery"
-        if not decision.card_message_id:
-            decision.card_message_id = (review.input_payload.get("report_card") or {}).get("message_id")
-        decision.answer_payload = {**decision.answer_payload, "pending_owner_turn": {
-            "review_id": review.id, "trigger": trigger,
-            "receipt_key": _owner_card_key(review),
-        }}
-        # enqueue_notification commits this intent with its exact decision card.
-        self.session.add(decision)
-        await self._deliver_owner_review_status(
-            self.service, self.feishu_bridge, project, review,
-            decision=decision, parent_decision=parent_decision,
-        )
-        notice = self.session.exec(select(NotificationOutbox).where(
-            NotificationOutbox.dedupe_key == _owner_card_key(review))).first()
-        if notice is None:
-            self.service.update_project_decision(
-                decision.id, status="superseded", execution_status="superseded")
-            return
-        _schedule_delivered_owner_turn(self.service, self.runtime, self.settings, review.id)
 
     async def _sync_report_owner_review_card(
         self,
@@ -6773,14 +6028,13 @@ class RootAgentEngine:
     ) -> None:
         if not project.feishu_chat_id:
             return
-        report_card = dict((review.input_payload or {}).get("report_card") or {})
+        source = review.input_payload or {}
+        report_card = dict(source.get("report_card") or {})
         projection_key = str(report_card.get("projection_key") or "").strip()
-        followup = bool(decision and (decision.answer_payload or {}).get("pending_owner_turn"))
-        if not projection_key and not followup:
+        if not projection_key:
             return
         projection = projection_service.get_card_projection(projection_key) if projection_key else None
-        # Freeze a historical report. A handoff card may now be below it,
-        # so publish the outcome separately without repeating the report.
+        # A later timeline event changes the destination, never the report body.
         newer = False
         if projection is not None:
             newer = projection_service.session.exec(
@@ -6805,10 +6059,7 @@ class RootAgentEngine:
             or (projection.provider_message_id if projection is not None else "")
             or ""
         ).strip()
-        if followup and (not projection_key or not message_id):
-            newer = True
-            projection_key = f"owner-review-outcome:{review.id}"
-        elif not message_id:
+        if not message_id:
             return
 
         current_project = projection_service.get_project(project.id) or project
@@ -6861,7 +6112,7 @@ class RootAgentEngine:
                 "no_action": "无需新决定",
                 "advise": "有一项建议",
                 "require_user": "需要你决定",
-                "decide": "已决定",
+                "decide": "有一项建议",
             }.get(str(review.outcome or ""), "审阅完成")
             if wait_for:
                 outcome_text = "等待新情况"
@@ -6925,9 +6176,11 @@ class RootAgentEngine:
             details.append(("Agent 与用量详情", agent_rows, False))
 
         owner_review = None
-        if review.status == "completed" and review.outcome == "decide":
+        if (review.status == "completed" and review.outcome in {"decide", "advise"}
+                and not (decision and decision.options)):
+            # A suggestion without options belongs on the report itself.
             owner_review = {
-                "outcome": review.outcome,
+                "outcome": "advise",
                 "decision": review.decision,
                 "decision_id": decision.id if decision is not None else "",
                 "options": list(decision.options or []) if decision is not None else [],
@@ -6936,36 +6189,23 @@ class RootAgentEngine:
                 "chat_type": project.feishu_chat_type,
             }
 
-        presentation = dict(
+        card = build_content_card(
+            str(report_card.get("title") or source.get("title") or "本轮结果"),
+            str(report_card.get("content") or source.get("content") or ""),
+            page=int(report_card.get("page") or 1), total=int(report_card.get("total") or 1),
             color=str(report_card.get("color") or "blue"),
             footer=[*report_card.get("footer", []), visible_status, execution_status_text],
             details=details,
             owner_review=owner_review,
         )
-        # Preserve the exact review, including folded evidence and controls, if a
-        # later timeline event turns an update into a new post during retry.
-        standalone = None
-        if newer or followup:
-            standalone = build_content_card(
-                "Project Owner 审阅结果", review.decision or visible_status, **presentation
-            )
-        if newer:
-            card = standalone
-        else:
-            card = build_content_card(
-                str(report_card.get("title") or "本轮结果"), str(report_card.get("content") or ""),
-                page=int(report_card.get("page") or 1), total=int(report_card.get("total") or 1),
-                **presentation,
-            )
-            if report_card.get("plain_report"):
-                card = plain_report_card(card)
+        if report_card.get("plain_report"):
+            card = plain_report_card(card)
         try:
             await deliver_card(
                 projection_service,
                 bridge,
                 dedupe_key=_owner_card_key(review, conclusion),
-                owner_turn_decision_id=decision.id if followup else None,
-                owner_standalone_card=standalone if not newer else None,
+                owner_review_id=review.id if review.status in {"completed", "failed"} else None,
                 recipient_id=project.feishu_chat_id,
                 recipient_type="chat_id",
                 intent_type="report",
@@ -7008,17 +6248,8 @@ class RootAgentEngine:
         questions: list[dict[str, Any]],
         *,
         request_key: str,
-        owner_result: ProjectOwnerResult | None = None,
-        pending_notice: str | None = None,
     ) -> None:
-        """Turn one unresolved Owner review into an actual human approval.
-
-        The original native approval remains the lifecycle source of truth.
-        Updating that same unfinished card preserves timeline order while the
-        routing fields make clear that the user was asked only after Owner
-        could not reliably complete the approval.
-        """
-
+        """Restore the human controls if an automatic grant expired during delivery."""
         current = self.service.get_question_interaction(interaction.id)
         if current is None or current.status != "pending":
             return
@@ -7033,14 +6264,6 @@ class RootAgentEngine:
         ):
             return
 
-        owner_decision = None
-        if owner_result is not None:
-            owner_decision = {
-                "decision": owner_result.decision,
-                "rationale": owner_result.rationale,
-                "impact": owner_result.impact,
-                "status": "requires_user",
-            }
         card = build_question_batch_card(
             current.id,
             current.id,
@@ -7052,8 +6275,6 @@ class RootAgentEngine:
             project_name=self._project_display_name(project),
             chat_id=project.feishu_chat_id,
             chat_type=project.feishu_chat_type,
-            owner_decision=owner_decision,
-            pending_notice=pending_notice,
         )
         try:
             await deliver_card(
@@ -7378,12 +6599,7 @@ class RootAgentEngine:
         can_reply = reply is not None or request.callback_pending is not None
         grant = (request.authorization(self.service, project_id)
                  if can_reply and request.authorization is not None else None)
-        owner_first = bool(
-            request.owner_eligible
-            and self.feishu_bridge is not None
-            and project.feishu_chat_id
-            and self.service.is_project_owner_enabled(project.id)
-        )
+        checking_grant = grant is not None and self.service.is_project_owner_enabled(project.id)
         interaction = await self.service.create_question_interaction(
             project.id,
             None,
@@ -7395,8 +6611,8 @@ class RootAgentEngine:
             questions,
             executor_label=self._card_executor(project),
             request_item_id=request_key,
-            requested_to="project_owner" if owner_first else "user",
-            escalated_to_user=not owner_first,
+            requested_to="user",
+            escalated_to_user=True,
         )
         loop = asyncio.get_running_loop()
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -7422,7 +6638,7 @@ class RootAgentEngine:
                 self.store.set_turn(
                     project.id,
                     turn_id=request_turn_id,
-                    status="owner_reviewing" if owner_first else "waiting_user",
+                    status="waiting_user",
                     reason=questions[0]["question"],
                 )
 
@@ -7441,7 +6657,7 @@ class RootAgentEngine:
                     project_name=self._project_display_name(project),
                     chat_id=project.feishu_chat_id,
                     chat_type=project.feishu_chat_type,
-                    owner_reviewing=owner_first,
+                    owner_reviewing=checking_grant,
                     checking_policy=grant is not None,
                 )
                 card_message_id = await self._deliver_native_interaction_card(
@@ -7457,9 +6673,7 @@ class RootAgentEngine:
                         "subject_type": "question_interaction",
                         "subject_id": interaction.id,
                         "lifecycle_status": "pending",
-                        "resulting_state": (
-                            "running" if grant else "owner_reviewing" if owner_first else "waiting_user"
-                        ),
+                        "resulting_state": "running" if grant else "waiting_user",
                     },
                 )
                 card_delivered = True
@@ -7477,76 +6691,18 @@ class RootAgentEngine:
                     return None if reply is not None else approved
                 if closed():
                     return {"decision": "decline"}
-                if not owner_first:
+                if not future.done() and (reply is None or reply.is_pending()):
                     self.store.set_turn(project_id, turn_id=request_turn_id, status="waiting_user",
                                         reason=questions[0]["question"])
+                    if checking_grant:
+                        await self._escalate_native_approval_to_user(
+                            project, interaction, questions, request_key=request_key,
+                        )
             if card_delivered and reply is not None:
                 if not reply.is_pending():
                     return None
                 if future.done():
                     return await future
-            if card_delivered and owner_first:
-                self.store.set_turn(
-                    project.id,
-                    turn_id=request_turn_id,
-                    status="owner_reviewing",
-                    reason=f"AI Project Owner 正在审阅：{questions[0]['question']}",
-                )
-                try:
-                    owner_result = await self._project_owner_decide(project, questions)
-                    if closed():
-                        return {"decision": "decline"}
-                    if future.done():
-                        return await future
-                    owner_response = await self._apply_project_owner_decision(
-                        project,
-                        request_key,
-                        questions,
-                        owner_result,
-                        interaction,
-                        response_builder,
-                        approval=request,
-                    )
-                    if owner_response is not None:
-                        self.store.set_turn(
-                            project.id,
-                            turn_id=request_turn_id,
-                            status="running",
-                        )
-                        return owner_response
-                    self.store.set_turn(
-                        project.id,
-                        turn_id=request_turn_id,
-                        status="waiting_user",
-                        reason=questions[0]["question"],
-                    )
-                    await self._escalate_native_approval_to_user(
-                        project,
-                        interaction,
-                        questions,
-                        request_key=request_key,
-                        owner_result=owner_result,
-                    )
-                except Exception:
-                    self.store.set_turn(
-                        project.id,
-                        turn_id=request_turn_id,
-                        status="waiting_user",
-                        reason=questions[0]["question"],
-                    )
-                    logger.warning(
-                        "Project Owner could not review native approval; preserving user choice",
-                        exc_info=True,
-                    )
-                    await self._escalate_native_approval_to_user(
-                        project,
-                        interaction,
-                        questions,
-                        request_key=request_key,
-                        pending_notice=(
-                            "AI Project Owner 本次审阅未完成，请你确认后继续。"
-                        ),
-                    )
             if not future.done():
                 queue_wechat_reminder(
                     self.service, event_key=f"interaction:{interaction.id}",
@@ -7620,11 +6776,6 @@ class RootAgentEngine:
                 }
             )
 
-        existing = self.service.get_project_decision_by_request_item_id(
-            project.id, item_id
-        )
-        if existing is not None and existing.status == "applied":
-            return dict(existing.answer_payload or {"answers": {}})
         interaction = await self.service.create_question_interaction(
             project.id,
             None,
@@ -7659,10 +6810,6 @@ class RootAgentEngine:
             reason=questions[0]["question"],
         )
 
-        owner_eligible = not any(
-            question["sensitivity"] == "secret" for question in questions
-        )
-        question_card_delivered = False
         progress_suspended = False
         if self.feishu_bridge is not None and project.feishu_chat_id:
             progress_suspended = await self._suspend_progress_for_interaction(
@@ -7694,9 +6841,7 @@ class RootAgentEngine:
                         "subject_type": "question_interaction",
                         "subject_id": interaction.id,
                         "lifecycle_status": "pending",
-                        "resulting_state": (
-                            "owner_reviewing" if owner_eligible else "waiting_user"
-                        ),
+                        "resulting_state": "waiting_user",
                     },
                 )
             except (Exception, asyncio.CancelledError):
@@ -7712,64 +6857,8 @@ class RootAgentEngine:
                     if _PENDING_USER_REQUESTS.get(interaction.id) is pending:
                         _PENDING_USER_REQUESTS.pop(interaction.id, None)
                 raise
-            else:
-                question_card_delivered = True
 
         try:
-            if future.done():
-                return await future
-            can_consult_owner = bool(
-                question_card_delivered
-                and owner_eligible
-                and self.service.is_project_owner_enabled(project.id)
-            )
-            if can_consult_owner:
-                self.store.set_turn(
-                    project.id,
-                    turn_id=durable.active_turn_id,
-                    status="owner_reviewing",
-                    reason=f"AI Project Owner 正在审阅：{questions[0]['question']}",
-                )
-                try:
-                    owner_result = await self._project_owner_decide(project, questions)
-                    if future.done():
-                        return await future
-                    owner_response = await self._apply_project_owner_decision(
-                        project,
-                        item_id,
-                        questions,
-                        owner_result,
-                        interaction,
-                    )
-                    if owner_response is not None:
-                        durable = self.store.ensure(project.id)
-                        self.store.set_turn(
-                            project.id,
-                            turn_id=durable.active_turn_id,
-                            status="running",
-                        )
-                        return owner_response
-                    self.store.set_turn(
-                        project.id,
-                        turn_id=durable.active_turn_id,
-                        status="waiting_user",
-                        reason=questions[0]["question"],
-                    )
-                    # The native question already contains the unresolved
-                    # choice. A deferred Owner answer adds no new judgment, so
-                    # do not duplicate it as a second "AI decision" card.
-                except Exception:
-                    self.store.set_turn(
-                        project.id,
-                        turn_id=durable.active_turn_id,
-                        status="waiting_user",
-                        reason=questions[0]["question"],
-                    )
-                    logger.warning(
-                        "Project Owner could not decide; preserving native user question",
-                        exc_info=True,
-                    )
-
             if not future.done():
                 queue_wechat_reminder(
                     self.service, event_key=f"interaction:{interaction.id}",

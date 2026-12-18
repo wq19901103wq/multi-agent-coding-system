@@ -126,7 +126,7 @@ async def test_callback_approval_uses_native_once_without_model(
             return f"om-{len(cards)}"
 
     engine.feishu_bridge = Bridge()
-    monkeypatch.setattr(engine, "_project_owner_decide", AsyncMock(side_effect=pytest.fail.Exception("Owner")))
+    monkeypatch.setattr(root_agent_module.ProjectOwner, "decide", AsyncMock(side_effect=pytest.fail.Exception("Owner")))
     if adapter is ClaudeCodeThread:
         result = await runtime._permission("Bash", {"command": "pwd"},
                                            SimpleNamespace(tool_use_id="call", description="Bash"))
@@ -216,7 +216,7 @@ async def test_callback_never_approves_outside_grant_or_live_turn(
             return "om-first"
 
     engine.feishu_bridge = Bridge()
-    monkeypatch.setattr(engine, "_project_owner_decide", AsyncMock(side_effect=pytest.fail.Exception("Owner")))
+    monkeypatch.setattr(root_agent_module.ProjectOwner, "decide", AsyncMock(side_effect=pytest.fail.Exception("Owner")))
     if case == "revoked":
         reminded = asyncio.Event()
         monkeypatch.setattr(engine.service, "is_project_owner_enabled", lambda _: False)
@@ -300,7 +300,7 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
         return True
 
     engine.feishu_bridge = RecordingBridge()
-    monkeypatch.setattr(engine, "_project_owner_decide", unexpected_owner)
+    monkeypatch.setattr(root_agent_module.ProjectOwner, "decide", unexpected_owner)
     method = f"item/{'commandExecution' if kind == 'command' else kind}/requestApproval"
     params = {"turnId": "turn-1", "itemId": "test-approval"}
     if kind == "permissions":

@@ -15,7 +15,7 @@ from mac_system.core.project_service import ProjectService
 from mac_system.core.project_files import rewrite_card_project_file_links
 from mac_system.core.wechat_notifications import notify_original_card, queue_wechat_reminder
 from mac_system.feishu.bridge import FeishuBridge
-from mac_system.models import CardProjection, NotificationOutbox, ProjectDecision, ProjectOwnerReview
+from mac_system.models import CardProjection, NotificationOutbox, ProjectOwnerReview
 
 
 def is_retryable_delivery_error(exc: Exception) -> bool:
@@ -80,8 +80,7 @@ async def deliver_card(
     view_state: str | None = None,
     resolved_by: str | None = None,
     resulting_state: str | None = None,
-    owner_turn_decision_id: str | None = None,
-    owner_standalone_card: dict[str, Any] | None = None,
+    owner_review_id: str | None = None,
 ) -> str | None:
     """Deliver one card once per stable intent key.
 
@@ -101,8 +100,7 @@ async def deliver_card(
         intent_type=intent_type,
         payload={
             "card": card,
-            **({"owner_turn_decision_id": owner_turn_decision_id} if owner_turn_decision_id else {}),
-            **({"owner_standalone_card": owner_standalone_card} if owner_standalone_card else {}),
+            **({"owner_review_id": owner_review_id} if owner_review_id else {}),
             "update_message_id": update_message_id,
             "projection_key": projection_key,
             "subject_type": subject_type,
@@ -304,30 +302,32 @@ async def retry_notification(service: ProjectService, bridge: Any, notification:
             if not prior or prior.status != "sent" or not prior.provider_message_id:
                 service.finish_notification(notification.id, error="Owner decision unavailable", retryable=False)
                 return None
-        if decision_id := payload.get("owner_turn_decision_id"):
-            decision = service.session.get(ProjectDecision, decision_id, populate_existing=True)
-            pending = (decision.answer_payload or {}).get("pending_owner_turn", {}) if decision else {}
-            review = service.session.get(ProjectOwnerReview, pending["review_id"]) if pending else None
+        review_id = payload.get("owner_review_id")
+        if payload.get("owner_turn_decision_id"):
+            service.finish_notification(notification.id, error="Owner decision superseded", retryable=False)
+            return None
+        if review_id:
             project = service.get_project(notification.project_id)
-            if (not project or not review or not decision or decision.status != "pending_delivery"
-                    or pending.get("receipt_key") != notification.dedupe_key
+            review = service.session.get(ProjectOwnerReview, review_id, populate_existing=True)
+            if (not project or not review or review.status not in {"completed", "failed"}
                     or not service.owner_turn_is_current(project, review, notification)):
-                service.finish_notification(notification.id, error="Owner decision superseded", retryable=False)
+                service.finish_notification(notification.id, error="Owner review superseded", retryable=False)
                 return None
             if payload.get("update_message_id") and service.session.exec(select(CardProjection.id).where(
-                CardProjection.project_id == project.id,
+                CardProjection.project_id == notification.project_id,
                 CardProjection.created_at > notification.created_at,
                 CardProjection.provider_message_id.is_not(None),
                 CardProjection.projection_key != payload["projection_key"],
             ).limit(1)).first():
-                # Keep the original report frozen. Retry only the decision with the same UUID.
-                payload.update(update_message_id=None, projection_key=f"owner-review-outcome:{review.id}",
-                               card=payload.pop("owner_standalone_card", payload.get("card")))
+                # Repost the same rendered result page, including the Owner section.
+                # Older outbox records also contain a separate review-only card.
+                payload.pop("owner_standalone_card", None)
+                payload.update(update_message_id=None, projection_key=f"owner-review-outcome:{review_id}")
                 notification.payload = payload
                 service.session.commit()
         if (notification.project_id and payload.get("projection_key")
                 and (payload.get("subject_type"), payload.get("lifecycle_status")) in {
-                    ("root_agent", "running"), ("root_turn", "owner_reviewing"),
+                    ("root_agent", "running"), ("root_agent", "waiting_external"), ("root_turn", "owner_reviewing"),
                 }):
             # A delayed snapshot must never put a finished turn back in progress.
             newer = service.session.exec(select(CardProjection.id).where(

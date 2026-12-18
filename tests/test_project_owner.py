@@ -454,7 +454,7 @@ async def test_owner_review_accepts_prose_before_json_in_final_message(
     ).review_report(
         project, title="本轮结果", content="结果内容", user_request="完成结果"
     )
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.decision == "保持当前结论"
 
 
@@ -531,7 +531,7 @@ async def test_owner_review_accepts_authority_refs_visible_in_history_snapshot(
         native_turn_id="turn-current",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
 
 
 @pytest.mark.asyncio
@@ -651,7 +651,7 @@ async def test_owner_empty_structured_output_gets_feedback_and_retries(
         user_request="完成结果",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert attempts == 2
     assert len(prompts) == 2
     assert "上次输出没有产生可用的结构化结果" in prompts[1]
@@ -674,7 +674,7 @@ async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
         async def run_turn(self, prompt, *, output_schema=None):
             prompts.append(prompt)
             payload = {
-                "outcome": "advise",
+                "outcome": "require_user",
                 "decision": "下一步核对真实用户体验",
                 "rationale": "当前结果只覆盖了内部验证。",
                 "impact": "用户可以选择是否继续核对。",
@@ -719,7 +719,7 @@ async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
         user_request="完成这一轮并给出下一步建议。",
     )
 
-    assert result.outcome == "advise"
+    assert result.outcome == "require_user"
     assert [option["label"] for option in result.user_options] == ["继续核对"]
     assert len(prompts) == 2
     assert "上次输出未通过确定性边界校验" in prompts[1]
@@ -940,7 +940,7 @@ def test_project_owner_question_answer_accepts_combined_multi_source_evidence():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason_length", [300, 13_000])
 @pytest.mark.parametrize("first_failure", [None, "startup_timeout", "turn_timeout", "transport"])
-async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
+async def test_owner_evaluation_cannot_answer_an_ordinary_approval(
     owner_context, monkeypatch, tmp_path, reason_length, first_failure
 ):
     service, project, _workspace = owner_context
@@ -985,9 +985,8 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
                 if first_failure == "transport":
                     raise OSError("temporary connection reset")
             instruction, data = prompt.split("数据：\n", 1)
-            assert "answer_approval" in instruction
-            assert "整组授权内的申请也直接代答" in instruction
-            assert "原生拒绝并继续" in instruction
+            assert "不能替用户回答或审批" in instruction
+            assert "使用 defer" in instruction
             assert "wait_for" not in instruction
             assert "advise" not in instruction
             payload = project_owner_module.json.loads(data)
@@ -1041,7 +1040,7 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
         PROJECT_LEAD_FAILOVER_PROVIDER="", PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id,
     ))
     if first_failure:
-        with pytest.raises(OSError if first_failure == "transport" else TimeoutError):
+        with pytest.raises(OSError if first_failure == "transport" else (TimeoutError, project_owner_module.asyncio.TimeoutError)):
             await owner.decide(project, [question])
         assert len(runtimes) == 1 and runtimes[0].closed
         return
@@ -1063,9 +1062,8 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
     assert captured["authority"]["current_human_instructions"][0]["text"] == (
         "修复登录故障并确认结果可用。"
     )
-    assert result.outcome == "decide"
-    assert result.answers == {"approval_decision": "允许本次"}
-    assert result.answer_source_refs["approval_decision"]
+    assert result.outcome == "defer"
+    assert result.answers == {} and not result.answer_source_refs
 
 
 @pytest.mark.parametrize("can_decline_and_continue", [True, False])
@@ -1342,9 +1340,8 @@ async def test_owner_continuation_keeps_parent_human_context_for_approval_scope(
         }],
         "authority_rank": "project_owner_below_human",
     }
-    assert result.outcome == "decide"
-    assert result.answers == {"approval_decision": "允许本次"}
-    assert result.answer_source_refs["approval_decision"] == (parent.id,)
+    assert result.outcome == "defer"
+    assert result.answers == {} and not result.answer_source_refs
 
 
 @pytest.mark.asyncio
@@ -1402,8 +1399,8 @@ async def test_owner_review_treats_same_turn_human_steer_as_current_authority(
 
         async def run_turn(self, prompt, *, output_schema=None):
             instruction = prompt.split("数据：\n", 1)[0]
-            assert "即使没有选项也继续" in instruction
-            assert "明确暂停、只答不做" in instruction
+            assert "本轮完整汇报" in instruction
+            assert "不发起执行" in instruction
             captured.update(project_owner_module.json.loads(
                 prompt.split("数据：\n", 1)[1]
             ))
@@ -1452,7 +1449,7 @@ async def test_owner_review_treats_same_turn_human_steer_as_current_authority(
         captured["authority"]["current_human_instructions"][0]
     )
     assert "parent_decision" not in captured["task"]
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.continue_execution is False
 
 
@@ -1685,9 +1682,9 @@ def test_project_owner_validation_accepts_report_decision_without_answers():
         model="test-model",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.answers == {}
-    assert result.continue_execution is True
+    assert result.continue_execution is False
 
 
 def test_project_owner_validation_preserves_human_turn_decision_without_followup():
@@ -1698,7 +1695,7 @@ def test_project_owner_validation_preserves_human_turn_decision_without_followup
         model="test-model",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.answers == {}
     assert result.continue_execution is False
 
@@ -1772,12 +1769,10 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
 
         async def run_turn(self, prompt, *, output_schema=None):
             prompts.append(prompt)
-            field = output_schema["properties"]["followup_ref"]
-            assert field["enum"] == (["", waiting_ref] if has_waiting else [""])
-            # Also exercise MAC's fallback when a provider ignores the schema.
+            assert "followup_ref" not in output_schema["properties"]
+            assert "continue_execution" not in output_schema["properties"]
+            # Existing commitments are evidence only, even for an old provider.
             followup_ref = waiting_ref
-            if not has_waiting and len(prompts) == 1:
-                followup_ref = commitments["active"]
             return TurnResult(
                 thread_id="thread-owner-followup",
                 turn_id="turn-owner-followup",
@@ -1810,9 +1805,8 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
         commitments["active"]
     ]
     assert result.followup_ref == waiting_ref
-    assert len(prompts) == (1 if has_waiting else 2)
-    if not has_waiting:
-        assert "本轮没有可引用的等待事项，followup_ref 必须为空字符串" in prompts[1]
+    assert len(prompts) == 1
+    assert result.outcome == "advise" and not result.continue_execution
 
 
 def test_owner_output_does_not_duplicate_parent_decision_state():
@@ -1828,14 +1822,14 @@ def test_owner_output_does_not_duplicate_parent_decision_state():
         has_parent_decision=False,
     )
 
-    assert result.outcome == "decide"
-    assert result.continue_execution is True
+    assert result.outcome == "advise"
+    assert result.continue_execution is False
     assert "parent_decision_status" not in project_owner_module._owner_output_schema(
         report_review=True
     )["properties"]
 
 
-def test_owner_generated_turn_may_continue_the_linked_commitment():
+def test_owner_generated_turn_cannot_continue_the_linked_commitment():
     result = ProjectOwner._validated_result(
         _submission(
             answers=[],
@@ -1848,8 +1842,8 @@ def test_owner_generated_turn_may_continue_the_linked_commitment():
         has_parent_decision=True,
     )
 
-    assert result.outcome == "decide"
-    assert result.continue_execution is True
+    assert result.outcome == "advise"
+    assert result.continue_execution is False
 
 
 def test_project_owner_validation_rejects_no_action_for_report_review():
@@ -1919,11 +1913,11 @@ def test_project_owner_validation_preserves_report_that_requires_user():
     assert result.answers == {}
 
 
-def test_project_owner_validation_does_not_fabricate_advice_option():
+def test_project_owner_question_requires_actual_choices():
     with pytest.raises(OwnerOutputValidationError, match="user_options"):
         ProjectOwner._validated_result(
             _submission(
-                outcome="advise",
+                outcome="require_user",
                 decision="明早首轮运行后核对浏览器导航和新增职位数",
                 rationale="修复尚未经过允许时段内的真实链路验证。",
                 answers=[],
@@ -1964,7 +1958,7 @@ def test_project_owner_validation_keeps_uncertain_advice_as_actionable_advice():
 
 
 @pytest.mark.parametrize("continue_execution", [True, False])
-def test_project_owner_validation_allows_decide_to_carry_user_options(
+def test_legacy_decide_preserves_options_without_execution(
     continue_execution,
 ):
     result = ProjectOwner._validated_result(
@@ -1990,8 +1984,8 @@ def test_project_owner_validation_allows_decide_to_carry_user_options(
         model="test-model",
     )
 
-    assert result.outcome == "decide"
-    assert result.continue_execution is continue_execution
+    assert result.outcome == "advise"
+    assert result.continue_execution is False
     assert [item["label"] for item in result.user_options] == [
         "采纳提速方案",
         "暂不改造",
@@ -2013,7 +2007,7 @@ def test_project_owner_neutral_report_still_gives_non_executing_advice():
         model="test-model",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.continue_execution is False
 
 
@@ -2033,119 +2027,20 @@ def test_owner_prompt_reuses_validation_evidence_and_stops_rechecking():
     assert "连续两轮没有实质性代码改动时，停止该修改任务的迭代" in instructions
 
 
-def test_owner_prompt_keeps_scope_boundary_while_proactively_advising():
-    assert "current_human_instructions 优先决定本轮范围" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "查询本身不是暂停或撤销授权" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "查询已经答复不等于此前已授权的工作已经完成" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "应使用 decide 且 continue_execution=true" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不从旧 Owner 决定继承授权" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "后续普通查询不能恢复已暂停的工作或验收" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不指定文件、命令、协议字段" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "所有输入只分为两类" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不维护另一套长期状态" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "必须在 user_options 中至少" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不要把“遵守用户本轮限制”本身包装成新的项目决定" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "使用 decide、continue_execution=false" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "给出至少一条具体意见" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "尚未选定的真实下一步方向" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "使用 advise 且 continue_execution=false" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "没有真实取舍时 user_options 留空，不影响继续执行" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不能擅自缩成日常操作，也不延伸到组外" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "即使正确原则已存在也要指明替换关系" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "仅限本次的例外只管本次" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "主动判断下一步怎样最符合用户的原则和做事风格" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "纵向比较最近几轮是否在反复重做同一流程" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "主动寻找最有价值的下一步不等于每轮重新设计流程" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "一个决定只向 Root 推动一个当前最高价值的主要结果" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "非主线问题先保留为意见" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    scope = project_owner_module._OWNER_INSTRUCTIONS
-    assert "续推的 decision 要简述整组尚可推进的范围" in scope
-    assert "保留真人最新的单项限制、顺序和暂停要求" in scope
-    assert "排除已完成、仍受阻和未交办的事项" in scope
-    assert "由 Root 决定如何分工" in scope
-    assert "对齐程度取决于决定对项目的影响层级" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "实现细节和普通执行取舍" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "影响后续多轮的大方向、核心流程、成功标准" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "先给出你的明确推荐和关键取舍" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不能因为“主动代理”而替用户首次定义重大方向" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "只授权你消除模糊表述，不授权你创造固定总次数" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不能把一次纠正扩写成整套新制度" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "已有结果、基线或中间产物能够继续使用时" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "只有当前真人原话或现行项目规则直接支持同一个选项" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "repeated_choice 只能支持" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不复制项目历史" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "至少两处不同真人消息或选择" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不得写入 project_policy_observations" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不要为了显得考虑全面而批量重读旧汇报" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "被测对象就是已对齐的当前候选" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "对象跑错、条件不可比或数据泄漏" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "选择下一个新假设不属于普通实现细节" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "若现有证据能确认某步骤及其工作目录属于该流程的日常操作" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不得建立命令关键词白名单" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "名称本身不是唯一身份证据" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "technical_continuation_context" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "旧 Owner 决定不具备继承权威" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "改变实验/评估方法" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "把本地或私有结果改为公网发布" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "只使用 preference 的 memory_ref" in project_owner_module._OWNER_INSTRUCTIONS
+def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
+    instructions = project_owner_module._OWNER_INSTRUCTIONS
+    for phrase in (
+        "只有建议权", "本轮完整汇报", "本轮汇报中的一项具体事实", "旧 Owner 结论和未选的选项",
+        "只有用户明确选中 execute", "record_only 只记录选择", "后续普通查询不能恢复已暂停的工作",
+        "至少两处不同真人消息或选择", "不得写入 project_policy_observations",
+        "即使正确原则已存在也要指明替换关系", "不要为了显得考虑全面而批量重读旧汇报",
+        "被测对象就是已对齐的当前候选", "对象跑错、条件不可比或数据泄漏",
+    ):
+        assert phrase in instructions
+    assert "continue_execution=true" not in instructions
+    fields = project_owner_module._owner_output_schema(report_review=True)["properties"]
+    assert fields["outcome"]["enum"] == ["advise", "require_user"]
+    assert {"continue_execution", "wait_for", "followup_ref", "answers"}.isdisjoint(fields)
 
 
 def test_owner_runtime_registry_is_provider_neutral(tmp_path):
@@ -2592,8 +2487,8 @@ async def test_project_owner_runtime_receives_public_aliases_not_backend_ids(
         },
     )
 
-    assert result.outcome == "decide"
-    assert result.answers == {"backend-internal-style-id": "现代简洁"}
+    assert result.outcome == "defer"
+    assert result.answers == {} and not result.answer_source_refs
     assert result.usage == {
         "inputTokens": 120,
         "cachedInputTokens": 80,
@@ -2840,10 +2735,10 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
         native_turn_id="turn-owner-review",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.decision == "采用 A 方案"
     assert result.answers == {}
-    assert result.continue_execution is True
+    assert result.continue_execution is False
     context_log = service.session.exec(
         select(EventLog).where(
             EventLog.message == "Project Owner context snapshot"
@@ -2901,7 +2796,6 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
     ] == 1
     assert captured["kwargs"]["continuation_max_attempts"] == 0
     assert captured["output_schema"]["properties"]["outcome"]["enum"] == [
-        "decide",
         "advise",
         "require_user",
     ]
@@ -3037,7 +2931,7 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
     ).review_report(
         project,
         title="第 8 轮汇报",
-        content="汇报结果 8",
+        content="汇报结果 8 [报告](https://example.test/files?sig=private-link)\n" + "对照数据" * 3200 + "\n末尾结论：尚未训练，token=private-result",
         user_request="用户指令 8",
         native_turn_id="turn-8",
         history_round_id=current_round_id,
@@ -3063,10 +2957,11 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
         "current_human_instructions",
         "recent_human_instructions",
     ]
-    assert (
-        evidence["current_project_outcome"]["result"]["outcome_excerpt"]
-        == "汇报结果 8"
-    )
+    current = evidence["current_project_outcome"]["result"]
+    assert current["content"].endswith("末尾结论：尚未训练，token=[REDACTED]")
+    assert "private-result" not in captured["prompt"] and "private-link" not in captured["prompt"]
+    assert "outcome_excerpt" not in current
+    assert list(payload)[:3] == ["human_mainline", "task", "evidence"]
     assert [row["sequence"] for row in evidence["recent_project_outcomes"]] == [7, 6, 5, 4, 3]
     assert evidence["recent_project_outcomes"][0]["user_instructions"][0][
         "reply_to"

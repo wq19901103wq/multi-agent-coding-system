@@ -551,6 +551,8 @@ async def test_owner_continuation_applies_choice_saved_before_restart(root_conte
     await engine.run("proj-root", "resume", request_origin="system_recovery",
                      recovery_thread_id="kimi-thread")
     await engine.run("proj-root", "after review", request_origin="project_owner")
+    assert starts == [("kimi_code", "kimi-thread")]
+    await engine.run("proj-root", "用户选择继续", request_origin="human")
     assert starts == [("kimi_code", "kimi-thread"), ("codex", None)]
     assert not row.next_turn_settings and row.active_turn_id is None
 
@@ -2218,11 +2220,7 @@ async def test_async_question_projects_once_and_retries_through_outbox(root_cont
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", [
-    "steer", "idle", "defer", "draft", "submitted", "switched", "off", "correction",
-    "late_off", "late_correction",
-])
-async def test_async_question_owner_respects_original_form_and_thread(root_context, monkeypatch, case):
+async def test_async_question_waits_for_human_without_owner_steer(root_context, monkeypatch):
     from unittest.mock import AsyncMock, Mock
 
     session, engine = root_context
@@ -2241,84 +2239,22 @@ async def test_async_question_owner_respects_original_form_and_thread(root_conte
     )
     bridge = Mock(_send_interactive=AsyncMock(side_effect=["om-card", "om-receipt", "om-progress"]),
                   delete_message=AsyncMock(), close=AsyncMock())
-    async def on_recall(_):
-        if case == "late_off":
-            engine.service.set_project_owner_enabled("proj-root", False)
-        if case == "late_correction":
-            engine.store.append_history_instruction("proj-root", "请等我决定")
-
-    bridge.delete_message.side_effect = on_recall
     engine.feishu_bridge = bridge
-    monkeypatch.setattr("mac_system.feishu.accounts.create_feishu_bridge", lambda *_: bridge)
     schedule = Mock()
     monkeypatch.setattr(root_agent_module, "schedule_root_turn", schedule)
-
-    async def decide(self, project, questions):
-        assert bridge._send_interactive.await_count == 1
-        assert questions[0]["recommended_option"] is None
-        interaction = self.session.exec(select(QuestionInteraction)).one()
-        if case == "draft":
-            self.service.set_question_selections(interaction.id, {"1": "改版"})
-        if case == "submitted":
-            await self.service.resolve_question_interaction(interaction.id, resolution_source="user")
-        if case == "switched":
-            self.store.set_native_thread(project.id, "replacement")
-        if case == "off":
-            self.service.set_project_owner_enabled(project.id, False)
-        if case == "correction":
-            self.store.append_history_instruction(project.id, "先暂停，不决定样式")
-        if case == "idle":
-            self.store.set_turn(project.id, turn_id=None, status="idle")
-        return ProjectOwnerResult(
-            outcome="defer" if case == "defer" else "decide",
-            decision="沿用现有样式", rationale="已有明确要求", impact="随时可以改回",
-            reversible=True, confidence="high", answers={"1": "沿用"},
-            context_refs=("instruction",), answer_source_refs={"1": ("instruction",)},
-        )
-
-    monkeypatch.setattr(RootAgentEngine, "_project_owner_decide", decide)
     event = AgentEvent("item/completed", "thread-1", "turn-1", {"item": {
         "type": "agentMessage", "id": "ask", "delivery": "async",
         "questions": [{"title": "使用哪种样式？", "options": ["改版", "沿用"]}],
     }})
     await engine._on_event(project.id, event)
     interaction = session.exec(select(QuestionInteraction)).one()
-    await root_agent_module._OWNER_REVIEW_TASKS[interaction.id]
-    session.expire_all()
     await engine._on_event(project.id, event)
-    if case == "defer":
-        assert remind.call_count == 1
-        assert remind.call_args.kwargs["interaction_id"] == interaction.id
-    else:
-        remind.assert_not_called()
-    if case in ("steer", "idle"):
-        assert interaction.resolution_source == "project_owner"
-        assert session.exec(select(QuestionAnswer)).one().answer == "沿用"
-        assert session.exec(select(ProjectDecision)).one().status == "applied"
-        bridge.delete_message.assert_awaited_once_with("om-card")
-        assert [n.intent_type for n in session.exec(select(NotificationOutbox)).all()
-                if n.intent_type != "progress"] == ["question", "decision"]
-    elif case.startswith("late_"):
-        decision = session.exec(select(ProjectDecision)).one()
-        assert decision.status == decision.execution_status == "superseded"
-    else:
-        assert interaction.status == ("answered" if case == "submitted" else "pending")
-        assert not session.exec(select(ProjectDecision)).all()
-        assert bridge._send_interactive.await_count == 1
-    if case == "steer":
-        runtime.steer.assert_awaited_once()
-        assert runtime.steer.await_args.args[0] == "turn-1"
-        assert "沿用" in runtime.steer.await_args.args[1]
-        history = engine.service.get_project_history_round(project.id)
-        assert history.user_instructions[-1]["origin"] == "project_owner"
-    else:
-        runtime.steer.assert_not_awaited()
-    if case == "idle":
-        schedule.assert_called_once()
-        assert schedule.call_args.kwargs["request_origin"] == "project_owner"
-        assert schedule.call_args.kwargs["expected_thread_id"] == "thread-1"
-    else:
-        schedule.assert_not_called()
+    assert interaction.id not in root_agent_module._OWNER_REVIEW_TASKS
+    assert interaction.status == "pending"
+    assert session.exec(select(ProjectDecision)).all() == []
+    assert remind.call_count == 1 and remind.call_args.kwargs["interaction_id"] == interaction.id
+    runtime.steer.assert_not_called()
+    schedule.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -3895,6 +3831,7 @@ async def test_completed_report_is_published_before_owner_review(
         "page": 1,
         "total": 1,
         "color": "blue",
+        "footer": [],
         "projection_key": "root-result:turn-report-review:1",
         "message_id": "om-1",
     }
@@ -4145,7 +4082,7 @@ async def test_report_card_exposes_owner_review_lifecycle_without_extra_no_actio
 
 
 @pytest.mark.asyncio
-async def test_delivered_maintenance_audit_resumes_same_root_without_fabricating_history(
+async def test_delivered_maintenance_audit_cannot_start_a_turn(
     root_context, monkeypatch
 ):
     session, engine = root_context
@@ -4162,9 +4099,12 @@ async def test_delivered_maintenance_audit_resumes_same_root_without_fabricating
     engine.store.set_turn(project.id, turn_id="original-turn", status="idle")
     before = [row.model_dump(mode="json") for row in session.exec(select(ProjectHistoryRound)).all()]
     notice_id = maintenance.notify(engine.bind, project.id, "resume", "restored",
-                                   "重启完成，仍须真实验收。", owner_audit=True)
+                                   "重启完成，仍须真实验收。")
     session.expire_all()
     notice = session.get(NotificationOutbox, notice_id)
+    # A legacy maintenance report waiting for reconciliation after restart.
+    notice.payload = {**notice.payload, "subject_type": "maintenance_report",
+                      "subject_id": "maintenance:resume:acceptance"}
     notice.status = "sent"
     notice.provider_message_id = "om-maintenance-delivered"
     session.add(notice)
@@ -4203,11 +4143,8 @@ async def test_delivered_maintenance_audit_resumes_same_root_without_fabricating
         project, turn_id="", title=payload["title"], content=payload["content"],
         request_origin="owner_audit", review_id=review_id, request_item_id=review.request_item_id,
     )
-    assert len(scheduled) == 1
-    assert scheduled[0][0][3] == project.id
-    assert "等已有任务自然结束" in scheduled[0][0][4]
-    assert "真实飞书验收" in scheduled[0][0][4]
-    assert scheduled[0][1]["request_origin"] == "project_owner"
+    assert not scheduled
+    assert not review.continue_execution
     session.expire_all()
     assert session.exec(select(ProjectOwnerReview)).one().status == "completed"
     assert session.exec(select(RootAgentSession)).one().native_thread_id == "original-long-thread"
@@ -4488,7 +4425,7 @@ async def test_failure_report_skips_demand_proposal_when_disabled(
     ("continue_execution", "wait_for"),
     [(True, ""), (False, ""), (True, "下次常规审阅出现试用样本")],
 )
-async def test_report_owner_decision_updates_result_card_and_schedules_root_followup(
+async def test_report_owner_legacy_decision_is_inline_advice_without_followup(
     root_context, monkeypatch, continue_execution, wait_for
 ):
     session, engine = root_context
@@ -4609,160 +4546,18 @@ async def test_report_owner_decision_updates_result_card_and_schedules_root_foll
     assert "本轮结果" in str(bridge.cards[0][2])
     assert len(bridge.updates) == 1
     assert bridge.updates[0][0] == report_message_id
-    assert "Owner 决定" in str(bridge.updates[0][1])
+    assert "Owner 建议" in str(bridge.updates[0][1])
     assert "采用 A 方案" in str(bridge.updates[0][1])
     assert "Owner 判断依据" in str(bridge.updates[0][1])
-    if wait_for:
-        assert "等待新情况" in str(bridge.updates[0][1])
-        assert wait_for in str(bridge.updates[0][1])
-    decision = session.exec(select(ProjectDecision)).one()
+    assert session.exec(select(ProjectDecision)).all() == []
     review = session.exec(select(ProjectOwnerReview)).one()
-    assert review.outcome == "decide"
+    assert review.outcome == "advise" and not review.continue_execution
     assert review.request_item_id == "report:turn-report-owner"
     assert session.exec(select(ProjectOwnerState)).all() == []
     policy = session.exec(select(ProjectPolicy)).one()
     assert policy.content == "移动端入口属于本项目验收范围"
     assert review.policy_updates[0]["source_ref"] == "current_request"
-    assert decision.request_item_id == "report:turn-report-owner"
-    assert decision.answer_payload["source"] == "report_review"
-    assert decision.answer_payload["embedded_report"] is True
-    should_schedule = continue_execution and not wait_for
-    assert decision.answer_payload["continue_execution"] is should_schedule
-    assert review.continue_execution is should_schedule
-    assert decision.answer_payload.get("wait_for", "") == wait_for
-    assert decision.answer_payload["human_context"] == [{
-        "text": "我是说用火山的 DeepSeek 生成样本，Judge 继续用 Codex。",
-        "origin": "human_steer",
-        "time": history_round.user_instructions[1]["time"],
-        "source_ref": f"{history_round.id}:instruction:2",
-        "reply_to": {"request": "生成 C0 样本时使用哪个 DeepSeek 接口？"},
-    }, {
-        "text": "先选定样本生成接口。",
-        "origin": "human",
-        "time": history_round.user_instructions[0]["time"],
-        "source_ref": f"{history_round.id}:instruction:1",
-    }]
-    assert decision.card_message_id == report_message_id
-    assert len(scheduled) == int(should_schedule)
-    expected_status = "waiting" if wait_for else "active" if should_schedule else "completed"
-    assert decision.execution_status == expected_status
-    assert decision.execution_rounds == int(should_schedule)
-    if not should_schedule:
-        return
-    trigger = scheduled[0][0][4]
-    assert "当前决定：采用 A 方案" in trigger
-    assert trigger.count("用户原话：") == 1
-    assert "生成 C0 样本时使用哪个 DeepSeek 接口" in trigger
-    assert trigger.index("Judge 继续用 Codex") < trigger.index("采用 A 方案")
-    assert "先选定样本生成接口" not in trigger
-    assert "仅在已有授权范围内执行当前决定" in trigger
-    assert "request_user_input" in trigger
-    assert "完成个人 Agent 交付" not in trigger
-    assert scheduled[0][1]["visible_request"].startswith("Owner 决定")
-    assert scheduled[0][1]["request_origin"] == "project_owner"
-    assert scheduled[0][1]["parent_decision_id"] == decision.id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("resume", [True, False])
-async def test_owner_waiting_commitment_survives_unrelated_review_and_is_resolved(
-    root_context, monkeypatch, resume
-):
-    session, engine = root_context
-    project = session.get(Project, "proj-root")
-    parent = engine.service.create_project_decision(
-        project.id,
-        request_item_id="report:pilot",
-        native_turn_id="turn-pilot",
-        question="跟进精简试用",
-        options=[],
-        decision="收集试用结果",
-        rationale="用户已选择试用。",
-        impact="记录实际用量与耗时。",
-        reversible=True,
-        confidence="high",
-        answer_payload={"continue_execution": True},
-        context_refs=[],
-        actor_model="gpt-owner-test",
-        decision_type="governance",
-        execution_status="active",
-        execution_rounds=1,
-        acceptance_criteria=["记录整轮用量与耗时"],
-    )
-    scheduled = []
-    monkeypatch.setattr(
-        root_agent_module,
-        "schedule_root_turn",
-        lambda *args, **kwargs: scheduled.append((args, kwargs)),
-    )
-    reviews = {
-        "turn-waiting": {
-            "decision": "保留试用观察",
-            "wait_for": "日常审阅出现需要查旧决定的真实事项",
-            "continue_execution": True,
-        },
-        "turn-unrelated": {"decision": "本轮内存检查收尾"},
-    }
-
-    async def review_report(_owner, _project, *, native_turn_id, **_kwargs):
-        return ProjectOwnerResult(
-            outcome="decide",
-            rationale="依据本轮公开证据。",
-            impact="跟进已授权范围内的事项。",
-            reversible=True,
-            confidence="high",
-            answers={},
-            context_refs=(),
-            model="gpt-owner-test",
-            **reviews[native_turn_id],
-        )
-
-    monkeypatch.setattr(
-        "mac_system.core.project_owner.ProjectOwner.review_report", review_report
-    )
-    await engine._review_delivered_report(
-        project,
-        turn_id="turn-waiting",
-        title="试用跟进",
-        content="尚无真实样本。",
-        request_origin="project_owner",
-        parent_decision_id=parent.id,
-    )
-    waiting, = engine.service.get_open_project_commitments(project.id)
-    assert parent.execution_status == "superseded"
-    assert parent.execution_rounds == 1
-    assert waiting.execution_status == "waiting"
-    assert waiting.execution_rounds == 0
-    assert scheduled == []
-
-    await engine._review_delivered_report(
-        project, turn_id="turn-unrelated", title="内存", content="内存检查完成。"
-    )
-    assert engine.service.get_open_project_commitments(project.id) == [waiting]
-    assert scheduled == []
-
-    reviews["turn-new-evidence"] = {
-        "decision": "读取样本并比较用量" if resume else "已核对实际试用结果",
-        "followup_ref": waiting.id,
-        "continue_execution": resume,
-    }
-    await engine._review_delivered_report(
-        project, turn_id="turn-new-evidence", title="试用", content="出现了真实样本。"
-    )
-
-    result = engine.service.get_project_decision_by_request_item_id(
-        project.id, "report:turn-new-evidence"
-    )
-    assert result.answer_payload["followup_ref"] == waiting.id
-    assert result.acceptance_criteria == ["记录整轮用量与耗时"]
-    assert waiting.execution_status == ("superseded" if resume else "completed")
-    assert len(scheduled) == int(resume)
-    if resume:
-        assert "当前决定：读取样本并比较用量" in scheduled[0][0][4]
-        assert scheduled[0][1]["parent_decision_id"] == result.id
-        assert engine.service.get_open_project_commitments(project.id) == [result]
-    else:
-        assert engine.service.get_open_project_commitments(project.id) == []
+    assert not scheduled
 
 
 @pytest.mark.asyncio
@@ -4898,9 +4693,7 @@ async def test_report_owner_decide_publishes_next_step_options(
         parent_decision_id=(parent.id if parent is not None else None),
     )
 
-    assert len(scheduled) == int(continue_execution)
-    if continue_execution:
-        assert "继续完成现有实验与整批 Wiki" in scheduled[0][0][4]
+    assert not scheduled
     assert len(bridge.cards) == 2
     options_card = bridge.cards[-1][2]
     assert options_card["header"]["title"]["content"] == "AI 建议"
@@ -4916,18 +4709,15 @@ async def test_report_owner_decide_publishes_next_step_options(
     decisions = session.exec(select(ProjectDecision)).all()
     advice = next(row for row in decisions if row.decision_type == "advice")
     assert advice.status == "requires_user"
-    assert advice.answer_payload["continue_execution"] is continue_execution
+    assert not advice.answer_payload.get("continue_execution")
     assert [option["label"] for option in advice.options] == [
         "采纳提速方案",
         "暂不改造",
     ]
-    governance = [row for row in decisions if row.decision_type == "governance"][-1]
-    assert governance.execution_status == (
-        "active" if continue_execution else "completed"
-    )
+    assert all(row.execution_status != "active" for row in decisions)
+    assert len(decisions) == 1 + int(has_parent)
     review = session.exec(select(ProjectOwnerReview)).one()
-    assert review.outcome == "decide"
-    assert review.continue_execution is continue_execution
+    assert review.outcome == "advise" and not review.continue_execution
     assert advice.answer_payload["source_report"]["content"] == (
         "实验与 Wiki 均有进展，提速方案仍待决定。"
     )
@@ -5181,27 +4971,9 @@ async def test_owner_followup_closes_linked_decision_on_a_new_latest_card(
     assert updated.card_message_id == "om-owner"
 
 
-def test_cited_delegation_context_never_skips_a_correction(root_context):
-    _, engine = root_context
-    service = engine.service
-    earlier = service.begin_project_history_round("proj-root", user_request="分别迁移甲、乙、丙。")
-    current = service.begin_project_history_round("proj-root", user_request="丙暂停。")
-    service.append_project_history_instruction(current.id, "继续。")
-    latest = root_agent_module._owner_human_context(current, None)[:1]
-    refs = (f"{current.id}:instruction:2", f"{current.id}:instruction:1",
-            f"{earlier.id}:instruction:1")
-    cited = root_agent_module._cited_delegation_context
-    assert cited(service, "proj-root", latest, refs) == "- 用户原话：丙暂停。\n- 用户原话：分别迁移甲、乙、丙。"
-    assert not cited(service, "proj-root", latest, refs[::2])
-    assert not cited(service, "proj-root", [], refs[1:])
-    assert not cited(service, "proj-root", [], ("foreign:instruction:1",))
-    long = service.begin_project_history_round("proj-root", user_request="资料" * 700 + "不要执行。")
-    assert not cited(service, "proj-root", [], (f"{long.id}:instruction:1", *refs))
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode,cite", [("proactive", False), ("proactive", True), ("native", True)])
-async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
+async def test_owner_followup_never_relaunches_even_with_prior_authority(
     root_context, monkeypatch, mode, cite
 ):
     session, engine = root_context
@@ -5310,37 +5082,13 @@ async def test_owner_followup_reworks_linked_decision_on_a_new_latest_card(
     )
 
     updated = engine.service.get_project_decision(parent.id)
-    assert updated.execution_status == "active"
-    assert updated.execution_rounds == 2
+    assert updated.execution_status == "completed"
+    assert updated.execution_rounds == 1
     assert updated.result_refs == ["report:turn-owner-rework"]
     assert session.exec(select(ProjectDecision)).all() == [updated]
-    assert len(scheduled) == 1
-    trigger = scheduled[0][0][4]
-    assert f"当前决定：{decision}" in trigger
-    if cite and mode == "proactive":
-        assert trigger.count("用户原话：") == 2
-        assert trigger.index("导出暂缓") < trigger.index("桌面端和移动端各自验收") < trigger.index(decision)
-        assert "已撤回和未交办的事项不得执行" in trigger
-        assert "查看桌面端进展" not in trigger
-    else:
-        assert "用户原话：" not in trigger
-    assert "完成现有功能并跑通验收" not in trigger
-    assert "先梳理当前可用的浏览器工具" not in trigger
-    assert "真实浏览器验收通过" not in trigger
-    assert "以最新用户指令为准" in trigger
-    assert "仅在已有授权范围内执行当前决定" in trigger
-    assert [item["source_ref"] for item in updated.answer_payload["human_context"]] == [
-        "human:finish-existing",
-        "human:inspect-browser",
-    ]
-    assert scheduled[0][1]["visible_request"] == f"Owner 决定：{decision}"
-    assert scheduled[0][1]["request_origin"] == "project_owner"
-    assert scheduled[0][1]["parent_decision_id"] == parent.id
-    # No source projection, so publish the new outcome without editing an old card.
-    assert len(engine.feishu_bridge.cards) == 1
-    assert decision in str(engine.feishu_bridge.cards[0])
+    assert not scheduled
+    assert engine.feishu_bridge.cards == []
     assert engine.feishu_bridge.updates == []
-    assert updated.card_message_id == "om-owner"
 
 
 @pytest.mark.asyncio
@@ -6153,8 +5901,45 @@ async def test_native_nonblocking_question_auto_resolves(root_context):
     assert session.exec(select(RootAgentSession)).one().status == "running"
 
 
+async def _answer_as_human(session, engine, request_task, choice):
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        interaction = session.exec(select(QuestionInteraction)).one_or_none()
+        if interaction is not None and interaction.card_message_id:
+            break
+    assert interaction and interaction.card_message_id
+    assert interaction.requested_to == "user" and interaction.status == "pending"
+    assert not request_task.done()
+    assert session.exec(select(ProjectDecision)).all() == []
+    claim = "user:test"
+    assert engine.service.claim_question_interaction(
+        interaction.id, resolution_source=claim
+    )
+    question = engine.service.get_questions_for_interaction(interaction.id)[0]
+    await engine.service.submit_question_answer(
+        question.id,
+        choice,
+        choice,
+        False,
+        "test-user",
+        answer_source="user",
+        commit=False,
+    )
+    assert engine.service.complete_question_interaction_claim(
+        interaction.id,
+        claimed_by=claim,
+        resolution_source="user",
+        commit=False,
+    )
+    session.commit()
+    assert resolve_root_user_input(engine.service, interaction.id)
+    response = await asyncio.wait_for(request_task, timeout=2)
+    assert interaction.resolution_source == "user"
+    return response
+
+
 @pytest.mark.asyncio
-async def test_project_owner_answers_native_question_and_publishes_decision_card(
+async def test_project_owner_never_answers_native_question(
     root_context, monkeypatch
 ):
     session, engine = root_context
@@ -6195,23 +5980,7 @@ async def test_project_owner_answers_native_question_and_publishes_decision_card
         project_id=project.id,
     )
 
-    async def decide(_project, _questions):
-        return ProjectOwnerResult(
-            outcome="decide",
-            decision="继续沿用蓝色简洁风格",
-            rationale="上一轮结果已经明确采用该风格，延续它不会改变用户目标。",
-            impact="保持界面一致性。",
-            reversible=True,
-            confidence="high",
-            answers={"style": "现代简洁"},
-            context_refs=("notification-public",),
-            authority_refs=("policy-style",),
-            answer_source_refs={"style": ("policy-style",)},
-            model="gpt-owner-test",
-        )
-
-    monkeypatch.setattr(engine, "_project_owner_decide", decide)
-    response = await engine._request_user_input(
+    request_task = asyncio.create_task(engine._request_user_input(
         project.id,
         codex_request("item/tool/requestUserInput", {
             "itemId": "request-owner-style",
@@ -6227,31 +5996,11 @@ async def test_project_owner_answers_native_question_and_publishes_decision_card
                 ],
             }],
         }),
-    )
-
+    ))
+    response = await _answer_as_human(session, engine, request_task, "现代简洁")
     assert response == {"answers": {"style": {"answers": ["现代简洁"]}}}
-    reminder.assert_not_called()
-    decision = session.exec(select(ProjectDecision)).one()
-    assert decision.status == "applied"
-    assert decision.card_message_id == "om-3"
-    assert decision.answer_payload == response
-    assert decision.authority_refs == ["policy-style"]
-    answer = session.exec(select(QuestionAnswer)).one()
-    assert answer.source_refs == ["policy-style"]
-    interaction = session.exec(select(QuestionInteraction)).one()
-    assert interaction.card_message_id == "om-2"
-    assert interaction.requested_to == "user"
-    assert interaction.escalated_to_user is True
-    assert interaction.resolution_source == "project_owner"
-    original_question = str(bridge.cards[1][2])
-    assert "需要确认 1 个问题" in original_question
-    assert "继续用哪种风格" in original_question
-    rendered = str(bridge.cards[-1][2])
-    assert "AI 决策记录" in rendered
-    assert "继续沿用蓝色简洁风格" in rendered
-    assert "调整决定" in rendered
-    assert bridge.deleted == ["om-2"]
-    assert bridge.updates == []
+    reminder.assert_called_once()
+    assert engine.feishu_bridge.deleted == []
 
 
 @pytest.mark.asyncio
@@ -6267,7 +6016,7 @@ async def test_project_owner_answers_native_question_and_publishes_decision_card
         ("mcp", "取消本次请求", "cancel"),
     ],
 )
-async def test_project_owner_can_resolve_native_approvals(
+async def test_native_approvals_only_resolved_by_human_without_policy(
     root_context, monkeypatch, approval_kind, expected_choice, expected_decision,
 ):
     session, engine = root_context
@@ -6294,8 +6043,6 @@ async def test_project_owner_can_resolve_native_approvals(
     project.feishu_chat_id = "oc-chat"
     session.add(project)
     session.commit()
-    owner_started = asyncio.Event()
-    owner_continue = asyncio.Event()
     requested = {"fileSystem": {"write": ["/workspace/.git"]}, "network": {"enabled": True}}
     params = {
         "threadId": "thread-1", "turnId": "turn-1", "itemId": "exec-git-add",
@@ -6338,38 +6085,6 @@ async def test_project_owner_can_resolve_native_approvals(
         params["networkApprovalContext"] = {"host": "packages.example.test", "protocol": "https"}
     engine.feishu_bridge = RecordingBridge()
 
-    async def decide(_project, questions):
-        reason = questions[0]["reason"]
-        if approval_kind == "fileChange":
-            assert "新增：/private/tmp/dh-source-manifest.patch" in reason
-            assert "PRIVATE_SOURCE_CONTENT" not in str(questions)
-        elif approval_kind == "mcp":
-            assert "https://example.com" in reason
-            assert "new_page" in reason
-            assert questions[0]["question"] == params["message"]
-        else:
-            assert "/workspace/.git" in reason
-            assert '"network": {"enabled": true}' in reason
-            if approval_kind == "commandExecution":
-                assert "git add -A" in questions[0]["question"]
-                assert "packages.example.test" in reason
-        assert reason in str(engine.feishu_bridge.cards[0][2]).replace("\\n", "\n")
-        owner_started.set()
-        await owner_continue.wait()
-        return ProjectOwnerResult(
-            outcome="decide",
-            decision=expected_choice,
-            rationale="先核实申请需要的权限范围。" if expected_decision == "decline"
-            else "这是当前任务内可撤销的常规操作。",
-            impact="当前 Turn 可以继续处理用户任务。",
-            reversible=True,
-            confidence="high",
-            answers={"approval_decision": expected_choice},
-            context_refs=(),
-            model="gpt-owner-test",
-        )
-
-    monkeypatch.setattr(engine, "_project_owner_decide", decide)
     request_task = asyncio.create_task(
         engine._request_native_approval(
             project.id,
@@ -6378,38 +6093,16 @@ async def test_project_owner_can_resolve_native_approvals(
             params),
         )
     )
-    await asyncio.wait_for(owner_started.wait(), timeout=1)
-    session.expire_all()
-    assert session.get(Project, project.id).execution_status == "owner_reviewing"
-    assert session.exec(select(RootAgentSession)).one().status == "owner_reviewing"
-    assert session.exec(select(RootAgentSession)).one().active_turn_id == "turn-1"
-    reviewing = session.exec(select(QuestionInteraction)).one()
-    assert reviewing.requested_to == "project_owner"
-    assert reviewing.escalated_to_user is False
-    first_card = engine.feishu_bridge.cards[0][2]
-    assert first_card["header"]["title"]["content"] == "Owner 审阅中"
-    assert "提交答案" not in str(first_card)
-    owner_continue.set()
-    response = await asyncio.wait_for(request_task, timeout=1)
-
+    response = await _answer_as_human(session, engine, request_task, expected_choice)
     assert response == expected_response
-    # A native child approval must leave the caller's MCP binding intact.
-    assert session.exec(select(RootAgentSession)).one().active_turn_id == "turn-1"
-    decision = session.exec(select(ProjectDecision)).one()
-    assert decision.answer_payload == response
-    assert decision.status == "applied"
-    interaction = session.exec(select(QuestionInteraction)).one()
-    assert interaction.stage == "native_approval"
-    assert interaction.resolution_source == "project_owner"
-    assert interaction.escalated_to_user is False
-    assert session.get(Project, project.id).execution_status == "running"
-    assert len(engine.feishu_bridge.cards) == 2
-    owner_decision = str(engine.feishu_bridge.cards[-1][2])
-    assert "Project Owner" in owner_decision
-    assert expected_choice in owner_decision
-    assert engine.feishu_bridge.deleted == [interaction.card_message_id]
-    assert engine.feishu_bridge.updates == []
-    assert decision.card_message_id != interaction.card_message_id
+    card = str(engine.feishu_bridge.cards[0][2])
+    assert "Owner 审阅中" not in card and "提交答案" in card
+    if approval_kind == "fileChange":
+        assert "dh-source-manifest.patch" in card and "PRIVATE_SOURCE_CONTENT" not in card
+    elif approval_kind == "mcp":
+        assert "https://example.com" in card and "new_page" in card
+    elif approval_kind == "commandExecution":
+        assert "packages.example.test" in card and "git add -A" in card
 
 
 @pytest.mark.asyncio
@@ -6442,23 +6135,6 @@ async def test_native_approval_resumes_after_outbox_sends_initially_failed_card(
             self.deleted.append(message_id)
 
     engine.feishu_bridge = RecordingBridge()
-    owner_calls = []
-
-    async def decide(_project, _questions):
-        owner_calls.append(True)
-        return ProjectOwnerResult(
-            outcome="decide",
-            decision="允许只读检查",
-            rationale="只读取当前进程状态。",
-            impact="Codex 可以继续当前检查。",
-            reversible=True,
-            confidence="high",
-            answers={"approval_decision": "允许本次"},
-            context_refs=(),
-            model="gpt-owner-test",
-        )
-
-    monkeypatch.setattr(engine, "_project_owner_decide", decide)
     request_task = asyncio.create_task(
         engine._request_native_approval(
             project.id,
@@ -6474,7 +6150,6 @@ async def test_native_approval_resumes_after_outbox_sends_initially_failed_card(
         )
     )
     await asyncio.wait_for(first_send_failed.wait(), timeout=1)
-    assert owner_calls == []
     notification = session.exec(
         select(NotificationOutbox).where(NotificationOutbox.intent_type == "question")
     ).one()
@@ -6485,14 +6160,10 @@ async def test_native_approval_resumes_after_outbox_sends_initially_failed_card(
         notification.id, provider_message_id="om-outbox-retry"
     )
 
-    assert await asyncio.wait_for(request_task, timeout=2) == {
-        "decision": "accept"
-    }
+    assert await _answer_as_human(session, engine, request_task, "允许本次") == {"decision": "accept"}
     interaction = session.exec(select(QuestionInteraction)).one()
     assert interaction.card_message_id == "om-outbox-retry"
-    assert interaction.resolution_source == "project_owner"
-    assert owner_calls == [True]
-    assert len([card for card in engine.feishu_bridge.cards if card["header"]["title"]["content"] == "Owner 审阅中"]) == 1
+    assert len(engine.feishu_bridge.cards) == 1
 
 
 @pytest.mark.asyncio
@@ -6544,187 +6215,6 @@ async def test_native_approval_stops_if_outbox_marks_card_delivery_terminal(
 
 
 @pytest.mark.asyncio
-async def test_native_approval_becomes_user_task_only_after_owner_defers(
-    root_context, monkeypatch
-):
-    session, engine = root_context
-    from unittest.mock import Mock
-    reminder = Mock()
-    monkeypatch.setattr(root_agent_module, "queue_wechat_reminder", reminder)
-    card_updated = asyncio.Event()
-
-    class RecordingBridge:
-        def __init__(self):
-            self.cards = []
-            self.updates = []
-
-        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
-            self.cards.append((recipient, receive_id_type, card))
-            return f"om-{len(self.cards)}"
-
-        async def update_card(self, message_id, card):
-            self.updates.append((message_id, card))
-            card_updated.set()
-
-    project = session.get(Project, "proj-root")
-    project.feishu_chat_id = "oc-chat"
-    session.add(project)
-    session.commit()
-    engine.feishu_bridge = RecordingBridge()
-
-    async def defer(_project, _questions):
-        return ProjectOwnerResult(
-            outcome="defer",
-            decision="需要你确认是否允许定时外发项目日报",
-            rationale="当前任务只覆盖本地整理，缺少外发授权。",
-            impact="启用后第三方将定期收到项目日报。",
-            reversible=False,
-            confidence="low",
-            answers={},
-            context_refs=(),
-            model="gpt-owner-test",
-        )
-
-    monkeypatch.setattr(engine, "_project_owner_decide", defer)
-    request_task = asyncio.create_task(
-        engine._request_native_approval(
-            project.id,
-            codex_request("item/commandExecution/requestApproval",
-            {
-                "threadId": "thread-1",
-                "turnId": "turn-1",
-                "itemId": "exec-owner-defer",
-                "command": "python enable_daily_report_delivery.py",
-                "cwd": project.workspace_path,
-                "reason": "启用项目日报的定时外发",
-                "availableDecisions": ["accept", "cancel"],
-            }),
-        )
-    )
-    await asyncio.wait_for(card_updated.wait(), timeout=1)
-
-    interaction = session.exec(select(QuestionInteraction)).one()
-    assert interaction.requested_to == "user"
-    assert interaction.escalated_to_user is True
-    reminder.assert_called_once_with(
-        engine.service, event_key=f"interaction:{interaction.id}",
-        project_id=project.id, interaction_id=interaction.id,
-    )
-    assert engine.feishu_bridge.cards[0][2]["header"]["title"]["content"] == (
-        "Owner 审阅中"
-    )
-    user_card = engine.feishu_bridge.updates[-1][1]
-    assert user_card["header"]["title"]["content"] == "需要确认 1 个问题"
-    assert "需要你确认是否允许定时外发项目日报" in str(user_card)
-    assert "提交答案" in str(user_card)
-
-    claim = "user:test"
-    assert engine.service.claim_question_interaction(
-        interaction.id, resolution_source=claim
-    )
-    question = engine.service.get_questions_for_interaction(interaction.id)[0]
-    await engine.service.submit_question_answer(
-        question.id,
-        "允许本次",
-        "允许本次",
-        False,
-        "test-user",
-        answer_source="user",
-        commit=False,
-    )
-    assert engine.service.complete_question_interaction_claim(
-        interaction.id,
-        claimed_by=claim,
-        resolution_source="user",
-        commit=False,
-    )
-    session.commit()
-    assert resolve_root_user_input(engine.service, interaction.id)
-    assert await asyncio.wait_for(request_task, timeout=1) == {"decision": "accept"}
-
-
-@pytest.mark.asyncio
-async def test_project_owner_can_apply_native_execpolicy_amendment(
-    root_context, monkeypatch
-):
-    session, engine = root_context
-
-    class RecordingBridge:
-        def __init__(self):
-            self.cards = []
-            self.updates = []
-            self.deleted = []
-
-        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
-            self.cards.append((recipient, receive_id_type, card))
-            return f"om-{len(self.cards)}"
-
-        async def update_card(self, message_id, card):
-            self.updates.append((message_id, card))
-
-        async def delete_message(self, message_id):
-            self.deleted.append(message_id)
-
-    project = session.get(Project, "proj-root")
-    project.feishu_chat_id = "oc-chat"
-    session.add(project)
-    session.commit()
-    engine.feishu_bridge = RecordingBridge()
-    amendment = {
-        "acceptWithExecpolicyAmendment": {
-            "execpolicy_amendment": ["python", "-m", "pytest"],
-        }
-    }
-
-    async def decide(_project, questions):
-        prefix = '["python", "-m", "pytest"]'
-        assert prefix in questions[0]["reason"]
-        assert any(
-            prefix in element.get("content", "")
-            for element in engine.feishu_bridge.cards[0][2]["body"]["elements"]
-        )
-        assert any(
-            option["label"] == "允许规则：python -m pytest"
-            for option in questions[0]["options"]
-        )
-        return ProjectOwnerResult(
-            outcome="decide",
-            decision="本会话允许项目内同类测试命令",
-            rationale="这是当前任务中会重复执行的低风险验证命令。",
-            impact="后续匹配命令无需重复审批。",
-            reversible=True,
-            confidence="high",
-            answers={"approval_decision": "允许规则：python -m pytest"},
-            context_refs=(),
-            model="gpt-owner-test",
-        )
-
-    monkeypatch.setattr(engine, "_project_owner_decide", decide)
-    response = await engine._request_native_approval(
-        project.id,
-        codex_request("item/commandExecution/requestApproval",
-        {
-            "threadId": "thread-1",
-            "turnId": "turn-1",
-            "itemId": "exec-tests",
-            "command": "python -m pytest -q",
-            "cwd": project.workspace_path,
-            "reason": "运行项目回归测试",
-            "availableDecisions": ["accept", amendment, "cancel"],
-        }),
-    )
-
-    assert response == {"decision": amendment}
-    decision = session.exec(select(ProjectDecision)).one()
-    assert decision.answer_payload == response
-    interaction = session.exec(select(QuestionInteraction)).one()
-    assert interaction.resolution_source == "project_owner"
-    assert "本会话允许项目内同类测试命令" in str(
-        engine.feishu_bridge.cards[-1][2]
-    )
-
-
-@pytest.mark.asyncio
 async def test_resolved_approval_starts_new_progress_card_below_decision(
     root_context, monkeypatch
 ):
@@ -6763,26 +6253,12 @@ async def test_resolved_approval_starts_new_progress_card_below_decision(
     await engine._publish_progress_snapshot(project.id, event_identity="initial")
     original_key = root_agent_module._progress_projection_key(project.id, state)
 
-    async def decide(_project, _questions):
-        return ProjectOwnerResult(
-            outcome="decide",
-            decision="本会话允许同类测试命令",
-            rationale="当前持续任务会重复运行同类低风险检查。",
-            impact="后续匹配命令不再重复询问。",
-            reversible=True,
-            confidence="high",
-            answers={"approval_decision": "允许规则：python -m pytest"},
-            context_refs=(),
-            model="gpt-owner-test",
-        )
-
-    monkeypatch.setattr(engine, "_project_owner_decide", decide)
     amendment = {
         "acceptWithExecpolicyAmendment": {
             "execpolicy_amendment": ["python", "-m", "pytest"],
         }
     }
-    response = await engine._request_native_approval(
+    request_task = asyncio.create_task(engine._request_native_approval(
         project.id,
         codex_request("item/commandExecution/requestApproval",
         {
@@ -6794,24 +6270,18 @@ async def test_resolved_approval_starts_new_progress_card_below_decision(
             "reason": "运行回归测试",
             "availableDecisions": ["accept", amendment, "cancel"],
         }),
-    )
-
+    ))
+    response = await _answer_as_human(session, engine, request_task, "允许规则：python -m pytest")
     assert response == {"decision": amendment}
     assert state.projection_segment == 1
     assert state.projection_suspended is False
     assert engine.service.get_card_projection(original_key).lifecycle_status == (
         "archived_for_interaction"
     )
-    owner_decision = str(engine.feishu_bridge.cards[-1][2])
-    assert "AI 决策记录" in owner_decision
-    assert "本会话允许同类测试命令" in owner_decision
-    assert engine.feishu_bridge.deleted == ["om-2"]
+    assert not engine.feishu_bridge.deleted
     progress_title = f"[{engine._project_display_name(project)}] 项目进展"
-    assert [str(card[2]["header"]["title"]["content"]) for card in engine.feishu_bridge.cards] == [
-        progress_title,
-        "Owner 审阅中",
-        "AI 决策记录",
-    ]
+    assert "允许规则：python -m pytest" in str(engine.feishu_bridge.cards[-1][2])
+    approval_title = engine.feishu_bridge.cards[-1][2]["header"]["title"]["content"]
 
     await engine._project_native_activity(
         project.id,
@@ -6834,15 +6304,14 @@ async def test_resolved_approval_starts_new_progress_card_below_decision(
 
     assert [str(card[2]["header"]["title"]["content"]) for card in engine.feishu_bridge.cards] == [
         progress_title,
-        "Owner 审阅中",
-        "AI 决策记录",
+        approval_title,
         progress_title,
     ]
     assert engine.feishu_bridge.updates == []
 
 
 @pytest.mark.asyncio
-async def test_project_owner_defer_preserves_native_user_question(
+async def test_owner_enabled_preserves_native_user_question(
     root_context, monkeypatch
 ):
     session, engine = root_context
@@ -6878,20 +6347,6 @@ async def test_project_owner_defer_preserves_native_user_question(
         project_id=project.id,
     )
 
-    async def defer(_project, _questions):
-        return ProjectOwnerResult(
-            outcome="defer",
-            decision="需要用户选择发布位置",
-            rationale="这是外部发布授权。",
-            impact="会让项目公开可访问。",
-            reversible=False,
-            confidence="high",
-            answers={},
-            context_refs=(),
-            model="gpt-owner-test",
-        )
-
-    monkeypatch.setattr(engine, "_project_owner_decide", defer)
     response = await engine._request_user_input(
         project.id,
         codex_request("item/tool/requestUserInput", {
@@ -6917,88 +6372,6 @@ async def test_project_owner_defer_preserves_native_user_question(
     interaction = session.exec(select(QuestionInteraction)).one()
     assert interaction.requested_to == "user"
     assert interaction.escalated_to_user is True
-
-
-@pytest.mark.asyncio
-async def test_project_owner_card_is_marked_failed_when_native_answer_cannot_persist(
-    root_context, monkeypatch
-):
-    session, engine = root_context
-
-    class RecordingBridge:
-        def __init__(self):
-            self.cards = []
-            self.updates = []
-
-        async def _send_interactive(self, recipient, card, receive_id_type="open_id"):
-            self.cards.append((recipient, receive_id_type, card))
-            return "om-decision"
-
-        async def update_card(self, message_id, card):
-            self.updates.append((message_id, card))
-
-    project = session.get(Project, "proj-root")
-    project.feishu_chat_id = "oc-chat"
-    session.add(project)
-    session.commit()
-    engine.feishu_bridge = RecordingBridge()
-
-    interaction = await engine.service.create_question_interaction(
-        project.id,
-        None,
-        1,
-        "ACTIVE",
-        "root_agent",
-        "conversation",
-        "root:request-owner-failed-apply",
-        [{
-            "question_id": "style",
-            "question": "继续使用哪种风格？",
-            "options": [{"key": "现代简洁", "label": "现代简洁"}],
-            "sensitivity": "internal",
-        }],
-        request_item_id="request-owner-failed-apply",
-    )
-    interaction.card_message_id = "om-question"
-    session.add(interaction)
-    session.commit()
-
-    async def fail_answer(*_args, **_kwargs):
-        raise RuntimeError("persistence unavailable")
-
-    monkeypatch.setattr(
-        engine.service, "submit_question_answer", fail_answer
-    )
-    response = await engine._apply_project_owner_decision(
-        project,
-        "request-owner-failed-apply",
-        [{
-            "question_id": "style",
-            "question": "继续使用哪种风格？",
-            "options": [{"label": "现代简洁"}],
-            "sensitivity": "internal",
-        }],
-        ProjectOwnerResult(
-            outcome="decide",
-            decision="继续沿用现代简洁风格",
-            rationale="现有结果已经采用该风格。",
-            impact="保持一致。",
-            reversible=True,
-            confidence="high",
-            answers={"style": "现代简洁"},
-            context_refs=("visible-result",),
-            model="gpt-owner-test",
-        ),
-        interaction,
-    )
-
-    assert response is None
-    decision = session.exec(select(ProjectDecision)).one()
-    assert decision.status == "application_failed"
-    assert session.get(QuestionInteraction, interaction.id).status == "pending"
-    failed_card = engine.feishu_bridge.cards[-1][2]
-    assert failed_card["header"]["template"] == "red"
-    assert "已改为询问你" in str(failed_card)
 
 
 @pytest.mark.asyncio

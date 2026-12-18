@@ -458,8 +458,6 @@ def _outbox_accounts(session):
     )}
     for account_id, project_id, review_id in pending:
         accounts.setdefault(account_id, []).append((project_id, review_id))
-    for decision, review, notice in service.delivered_owner_turns():
-        accounts.setdefault(notice.bot_account_id, []).append((decision.project_id, review.id))
     return accounts
 
 
@@ -769,6 +767,7 @@ async def lifespan(app: FastAPI):
             recovery_session
         )
         recovery_service = ProjectService(recovery_session)
+        recovery_service.cancel_pending_owner_turns()
         recovery_service.expire_recalled_questions()
         recovery_service.supersede_report_advice()
         recovery_session.commit()
