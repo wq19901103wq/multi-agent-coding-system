@@ -23,6 +23,7 @@ def _mcp_tool_approval(params: dict[str, Any]) -> bool:
         params.get("mode") == "form"
         and isinstance(metadata, dict)
         and metadata.get("codex_approval_kind") == "mcp_tool_call"
+        and metadata.get("codex_requires_user_input", False) is False
         and isinstance(schema, dict)
         and schema.get("type") == "object"
         and schema.get("properties") == {}
@@ -43,7 +44,7 @@ def _one_time_computer_action(params: dict[str, Any]) -> bool:
         meta.get("connector_id") == "computer-use" and meta.get("riskLevel") == "low"
         and meta.get("codex_request_type", "approval_request") == "approval_request"
         and all(meta.get(key, False) is False for key in (
-            "codex_requires_user_input", "codex_sensitive_action", "codex_strict_auto_review",
+            "codex_sensitive_action", "codex_strict_auto_review",
         ))
         and set(params["requestedSchema"]) <= {"type", "properties", "required"}
     )

@@ -3177,6 +3177,11 @@ async def test_native_approval_transport_tracks_live_root_request(
             await super().drain()
 
     process = ApprovalProcess()
+    process.pid = None
+    from unittest.mock import Mock
+    bridge = Mock()
+    bridge.is_running.return_value = True
+    monkeypatch.setattr("mac_system.agents.codex_runtime._verified_computer_bridge", lambda pid: bridge)
     process.stdin = ApprovalStdin(process)
     root_calls = []
     ordinary_calls = []
@@ -3195,7 +3200,6 @@ async def test_native_approval_transport_tracks_live_root_request(
         root_calls.append((req.request_key, req.turn_id))
         assert reply.is_pending()
         if method == "mcpServer/elicitation/request":
-            from unittest.mock import Mock
             service = Mock()
             service.get_operation_approval_authorization.return_value = {"scope": "native_once"}
             assert req.authorization(service, "project") == {"scope": "native_once"}

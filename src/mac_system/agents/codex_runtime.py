@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import inspect
 import json
 import logging
@@ -22,6 +23,8 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+import psutil
 
 from mac_system.agents.codex_approvals import MCP_ELICITATION, codex_request
 from mac_system.agents.process_lifecycle import stop_process_tree
@@ -39,6 +42,32 @@ _NATIVE_APPROVAL_METHODS = frozenset({
     "item/fileChange/requestApproval",
     "item/permissions/requestApproval",
 })
+
+
+def _verified_computer_bridge(pid: int) -> psutil.Process | None:
+    """Bind the launched local plugin to this release's reviewed registration."""
+    try:
+        config = Path(os.environ["MAC_CUA_CONFIG"])
+        plugin_hash, config_hash, binary_hash = os.environ["MAC_CUA_SHA256"].split(":")
+        plugin = config.parent / ".codex-plugin/plugin.json"
+        raw = config.read_bytes()
+        if (hashlib.sha256(raw).hexdigest() != config_hash
+                or hashlib.sha256(plugin.read_bytes()).hexdigest() != plugin_hash):
+            return None
+        spec = json.loads(raw)["mcpServers"]["cua_repl"]
+        binary = Path(spec["command"])
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != binary_hash:
+            return None
+        modified = max(path.stat().st_mtime for path in (config, plugin, binary))
+        for child in psutil.Process(pid).children():
+            if (child.exe() == str(binary) and child.create_time() >= modified
+                    and child.cmdline() == [str(binary), *spec["args"]]):
+                env = child.environ()
+                if all(env.get(k) == v for k, v in spec["env"].items()):
+                    return child
+    except (KeyError, OSError, ValueError, TypeError, psutil.Error):
+        pass
+    return None
 
 
 @dataclass
@@ -1420,8 +1449,18 @@ class CodexAppServerThread(ProjectLeadRuntime):
         try:
             if not is_pending():
                 return
+            origin = approval.mcp_origin
+            if origin is not None:
+                bridge = await asyncio.to_thread(_verified_computer_bridge, process.pid)
+                if not is_pending():
+                    return
+                if bridge is None:
+                    origin = None
+                else:
+                    def origin():
+                        return approval.mcp_origin() and bridge.is_running()
             result = await handler.on_approval(
-                codex_request(approval.message["method"], params, mcp_origin=approval.mcp_origin),
+                codex_request(approval.message["method"], params, mcp_origin=origin),
                 NativeApprovalReply(is_pending, send),
             )
             if result is not None:

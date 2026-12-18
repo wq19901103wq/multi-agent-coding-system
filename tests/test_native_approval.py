@@ -1,5 +1,6 @@
 """Approval grants, delivery races and native request lifetimes."""
 import asyncio
+import hashlib
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ import mac_system.core.root_agent as root_agent_module
 from mac_system.agents.approval_adapter import operation_approval
 from mac_system.agents.claude_runtime import ClaudeCodeThread, PermissionResultAllow
 from mac_system.agents.codex_approvals import MCP_ELICITATION, codex_request
-from mac_system.agents.codex_runtime import CodexAppServerThread
+from mac_system.agents.codex_runtime import CodexAppServerThread, _verified_computer_bridge
 from mac_system.agents.dsh_runtime import DshACPThread
 from mac_system.agents.kimi_runtime import KimiWireThread
 from mac_system.agents.root_runtime import NativeApprovalHandler, NativeApprovalReply
@@ -790,9 +791,43 @@ def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized
     assert request.authorization(engine.service, pid) is None
 
 
+def test_approval_binds_running_bridge_to_reviewed_registration(tmp_path, monkeypatch):
+    binary = tmp_path / "bridge"
+    binary.write_bytes(b"verified")
+    plugin = tmp_path / ".codex-plugin/plugin.json"
+    plugin.parent.mkdir()
+    plugin.write_text('{"mcpServers":"./.mcp.json"}')
+    config = tmp_path / ".mcp.json"
+    spec = {"command": str(binary), "args": ["--mode"], "env": {"PROFILE": "local"}}
+    config.write_text(json.dumps({"mcpServers": {"cua_repl": spec}}))
+    hashes = ":".join(hashlib.sha256(p.read_bytes()).hexdigest() for p in (plugin, config, binary))
+    monkeypatch.setenv("MAC_CUA_CONFIG", str(config))
+    monkeypatch.setenv("MAC_CUA_SHA256", hashes)
+    child = Mock()
+    child.exe.return_value = str(binary)
+    child.cmdline.return_value = [str(binary), "--mode"]
+    child.create_time.return_value = binary.stat().st_mtime + 60
+    child.environ.return_value = {"PROFILE": "local"}
+    parent = Mock()
+    parent.children.return_value = [child]
+    monkeypatch.setattr("mac_system.agents.codex_runtime.psutil.Process", lambda pid: parent)
+    assert _verified_computer_bridge(42) is child
+    for method, changed in ((child.exe, "/other"), (child.create_time, 1),
+                            (child.cmdline, ["other"]), (child.environ, {"PROFILE": "other"})):
+        saved, method.return_value = method.return_value, changed
+        assert _verified_computer_bridge(42) is None
+        method.return_value = saved
+    for path in (binary, config, plugin):
+        saved = path.read_bytes()
+        path.write_bytes(saved + b" ")
+        assert _verified_computer_bridge(42) is None
+        path.write_bytes(saved)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode,choice,action", [
     ("url", "取消本次请求", "cancel"), ("form", "拒绝本次", "decline"),
+    ("explicit-input", "取消本次请求", "cancel"),
 ])
 async def test_mcp_data_or_url_waits_for_manual_resolution(
     root_context, authorized_native_approval, mode, choice, action,
@@ -807,6 +842,10 @@ async def test_mcp_data_or_url_waits_for_manual_resolution(
     if mode == "url":
         params.pop("requestedSchema")
         params["url"] = "https://example.invalid/?auth=private-test-value"
+    elif mode == "explicit-input":
+        params["mode"] = "form"
+        params["_meta"]["codex_requires_user_input"] = True
+        params["_meta"]["tool_params"]["value"] = "private-test-value"
     else:
         params["requestedSchema"]["properties"]["name"] = {"type": "string", "default": "private-test-value"}
     request = codex_request(MCP_ELICITATION, params, mcp_origin=lambda: True)
