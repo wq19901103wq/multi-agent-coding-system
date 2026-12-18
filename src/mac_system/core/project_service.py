@@ -1983,21 +1983,51 @@ class ProjectService:
         row = self.get_project_owner_state(project_id)
         return row is None or row.enabled is not False
 
+    @staticmethod
+    def task_binding(project: Project, root: RootAgentSession) -> list:
+        return [project.bot_account_id, project.feishu_chat_id, project.workspace_path,
+                root.provider, root.native_thread_id]
+
     def owner_turn_is_current(self, project, review, notice) -> bool:
         self.session.refresh(project)
         context = project.context or {}
-        return (
+        if not (
             project.status == "active" and project.id == notice.project_id == review.project_id
             and notice.bot_account_id == project.bot_account_id
             and notice.recipient_id == project.feishu_chat_id
             and not context.get("auto_recovery_paused") and not context.get("queued_user_request_ts")
             and (context.get("runtime_reset_at") or "") < review.created_at.isoformat()
             and self.is_project_owner_enabled(project.id)
-            and not self.session.exec(select(ProjectHistoryRound.id).where(
-                ProjectHistoryRound.project_id == project.id,
-                ProjectHistoryRound.started_at > review.created_at,
-            ).limit(1)).first()
+        ):
+            return False
+        newer = select(ProjectHistoryRound).where(
+            ProjectHistoryRound.project_id == project.id,
+            ProjectHistoryRound.started_at > review.created_at,
         )
+        if not (review.continue_execution and review.outcome == "advise"):
+            return not self.session.exec(newer.limit(1)).first()
+
+        # An assignment cannot supersede its own report notice. A new
+        # instruction (including a steer) or a different session still can.
+        claimed = review.input_payload.get("claimed_task")
+        task = claimed or review.input_payload.get("pending_task")
+        root = self.session.exec(select(RootAgentSession).where(
+            RootAgentSession.project_id == project.id,
+        ).execution_options(populate_existing=True)).first()
+        if (not task or not root or task["binding"] != self.task_binding(project, root)
+                or context.get("auto_recovery_cancelled_at", "") >= review.created_at.isoformat()):
+            return False
+        for row in self.session.exec(newer.order_by(ProjectHistoryRound.sequence)):
+            instructions = row.user_instructions
+            if (not claimed or row.native_thread_id != root.native_thread_id
+                    or any(i.get("origin", "").startswith("human") for i in instructions)):
+                return False
+            if row.request_origin == "system_recovery":
+                continue
+            if (row.request_origin != "task_continuation" or not instructions
+                    or instructions[0].get("reply_to", {}).get("subject_ref") != task["source_ref"]):
+                return False
+        return True
 
     def cancel_pending_owner_turns(self, project_id: str | None = None) -> int:
         """Startup retires legacy dispatches. An explicit stop also cancels queued remainders."""

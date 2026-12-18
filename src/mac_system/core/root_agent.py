@@ -666,11 +666,6 @@ def _owner_card_key(review, conclusion=None):
     return f"project-owner-source-status:{review.id}:{review.status}:{review.outcome}:{conclusion or ''}"
 
 
-def _task_binding(project: Project, root: RootAgentSession) -> list:
-    return [project.bot_account_id, project.feishu_chat_id, project.workspace_path,
-            root.provider, root.native_thread_id]
-
-
 def _task_notice(review: ProjectOwnerReview):
     return select(NotificationOutbox.id).where(
         NotificationOutbox.dedupe_key == _owner_card_key(review),
@@ -747,7 +742,7 @@ def schedule_project_owner_review(
                     pending = payload.get("pending_task")
                     if not pending or not project or not review.continue_execution:
                         return
-                    if (pending["binding"] == _task_binding(project, RootSessionStore(session).settings_view(project))
+                    if (pending["binding"] == service.task_binding(project, RootSessionStore(session).settings_view(project))
                             and service.is_project_owner_review_current(review_id)
                             and not session.exec(_task_notice(review)).first()):
                         await RootAgentEngine._deliver_owner_review_status(service, None, project, review)
@@ -1589,7 +1584,7 @@ class RootAgentEngine:
                 or project.status != "active" or context.get("auto_recovery_paused")
                 or root.restart_recovery_pending or root.active_history_round_id
                 or latest != review.input_payload.get("history_round_id")
-                or not root.native_thread_id or pending["binding"] != _task_binding(project, root)
+                or not root.native_thread_id or pending["binding"] != self.service.task_binding(project, root)
                 or self.service.get_pending_question_interaction(project.id)
                 or self.session.exec(select(ProjectDecision.id).where(
                     ProjectDecision.project_id == project.id, ProjectDecision.execution_status == "user_queued",
@@ -1603,6 +1598,8 @@ class RootAgentEngine:
                 or origin.native_thread_id != root.native_thread_id):
             self.session.commit()
             return None
+        # Keep the source for outbox retries without making it claimable again.
+        review.input_payload = {**review.input_payload, "claimed_task": pending}
         return (
             "[MAC 续办原任务] 仅完成下面真人明确交办、仍未交付的部分。先核对本会话已有结果和后续纠正。"
             "不重复执行，不扩展到未选择的建议，不增加授权。已完成、暂停、受阻或需要新决定时停止并说明。"
@@ -6142,7 +6139,7 @@ class RootAgentEngine:
             review.continue_execution = True
             review.input_payload = {**review.input_payload, "pending_task": {
                 "source_ref": ref,
-                "binding": _task_binding(project, root),
+                "binding": self.service.task_binding(project, root),
             }}
         elif outcome in {"advise", "require_user"} and needs_delivery:
             choice = self._stage_owner_choice(project, review, result, human_context, title, content)

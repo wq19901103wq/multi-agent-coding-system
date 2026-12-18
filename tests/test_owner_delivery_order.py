@@ -51,7 +51,8 @@ def test_unfinished_task_requires_current_assignment_and_no_user_decision():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interruption", [
     "restart", "before_card", "enqueue_failure", "after_claim", "pause", "disabled",
-    "new_input", "switch", "writer", "claude",
+    "new_input", "switch", "writer", "claude", "failed_delivery", "steer_after_claim",
+    "switch_after_claim", "pause_after_claim", "new_input_after_claim",
 ])
 async def test_unfinished_task_resumes_only_original_input_once(root_context, monkeypatch, interruption):
     session, engine = root_context
@@ -94,6 +95,13 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
             await report
         schedule.assert_not_called()
         assert engine._claim_unfinished_task(project, job.id) is None
+    elif interruption == "failed_delivery":
+        bridge = SimpleNamespace(update_card=AsyncMock(side_effect=httpx.ReadTimeout("offline")))
+        with monkeypatch.context() as offline:
+            offline.setattr(engine, "feishu_bridge", bridge)
+            await report
+        bridge.update_card.assert_awaited_once()
+        schedule.assert_called_once()
     else:
         await report
         schedule.assert_called_once()
@@ -176,7 +184,7 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
     runtime.create_thread.assert_not_awaited()
     reviewer.assert_awaited_once()
     assert not service.list_recoverable_project_owner_reviews()
-    if interruption in {"restart", "before_card", "enqueue_failure", "claude"}:
+    if interruption not in {"pause", "disabled", "switch", "new_input", "writer", "after_claim"}:
         run.assert_awaited_once()
         runtime.resume_thread.assert_awaited_once_with("thread")
         trigger = run.await_args.args[0]
@@ -184,8 +192,33 @@ async def test_unfinished_task_resumes_only_original_input_once(root_context, mo
         latest = service.get_project_history_rounds(project.id, newest_first=True, limit=1)[0]
         assert latest.request_origin == "task_continuation"
         assert latest.user_instructions[0]["reply_to"]["subject_ref"] == ref
+        if interruption == "steer_after_claim":
+            service.append_project_history_instruction(latest.id, "先停下")
+        elif interruption == "switch_after_claim":
+            engine.store.set_native_thread(project.id, "replacement")
+        elif interruption == "pause_after_claim":
+            await service.pause_project(project.id)
+        elif interruption == "new_input_after_claim":
+            service.begin_project_history_round(project.id, user_request="先做别的")
     else:
         run.assert_not_awaited()
+
+    # The drain may run in a different process after the turn has started.
+    with Session(session.get_bind()) as drain:
+        notice = drain.exec(root._task_notice(job)).one()
+        item = drain.get(NotificationOutbox, notice)
+        if interruption == "failed_delivery":
+            assert item.status == "failed"
+        bridge = SimpleNamespace(update_card=AsyncMock())
+        if interruption in {"pause", "disabled", "switch", "new_input", "steer_after_claim",
+                            "switch_after_claim", "pause_after_claim", "new_input_after_claim"}:
+            assert await retry_notification(ProjectService(drain), bridge, item) is None
+            bridge.update_card.assert_not_awaited()
+        else:
+            for _ in range(2):
+                assert await retry_notification(ProjectService(drain), bridge, item) == "original-report"
+            bridge.update_card.assert_awaited_once()
+            assert "已安排续做" in str(bridge.update_card.await_args.args[1])
 
 
 @pytest.mark.asyncio
