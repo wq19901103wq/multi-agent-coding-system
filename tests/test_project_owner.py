@@ -2085,6 +2085,16 @@ def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
     assert {"continue_execution", "wait_for", "followup_ref", "answers"}.isdisjoint(fields)
 
 
+def test_owner_distinguishes_a_completed_delivery_from_a_new_project_step():
+    instructions = project_owner_module._OWNER_INSTRUCTIONS
+    assert "交付完成后，再看项目目标" in instructions
+    assert "第一项必须是写明目标和范围的 execute" in instructions
+    assert "新建议的 unfinished_instruction_ref 必须留空" in instructions
+    assert "没有值得推进的下一步时" in instructions
+    assert "目标已达到就建议收尾" not in instructions
+    assert "已有证据足以支持本轮结果时立即收尾" not in instructions
+
+
 def test_owner_runtime_registry_is_provider_neutral(tmp_path):
     sentinel = object()
     registry = ProjectOwnerRuntimeRegistry({"test-provider": lambda _ctx: sentinel})

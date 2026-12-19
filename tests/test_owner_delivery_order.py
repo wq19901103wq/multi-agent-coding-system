@@ -449,8 +449,8 @@ async def test_stale_unqueued_remainders_cannot_hide_ordinary_reviews(root_conte
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("after_enqueue", [False, True])
-async def test_review_and_choice_are_atomic_without_dispatch(root_context, monkeypatch, after_enqueue):
+@pytest.mark.parametrize("after_enqueue,outcome", [(False, "decide"), (True, "decide"), (True, "advise")])
+async def test_review_and_choice_are_atomic_without_dispatch(root_context, monkeypatch, after_enqueue, outcome):
     session, engine = root_context
     service = engine.service
     project = session.get(Project, "proj-root")
@@ -462,8 +462,8 @@ async def test_review_and_choice_are_atomic_without_dispatch(root_context, monke
     ).id
     service.mark_project_owner_review_running(review_id)
     model = AsyncMock(return_value=root.ProjectOwnerResult(
-        outcome="decide", decision="建议校准标准", rationale="已有 10 份草稿", impact="统一口径",
-        reversible=True, confidence="high", answers={}, context_refs=(), continue_execution=True,
+        outcome=outcome, decision="建议校准标准", rationale="已有 10 份草稿", impact="统一口径",
+        reversible=True, confidence="high", answers={}, context_refs=(), continue_execution=outcome == "decide",
         user_options=({"label": "开始校准", "description": "仅校准现有样本", "action": "execute"},),
     ))
     monkeypatch.setattr(root.ProjectOwner, "review_report", model)
@@ -514,7 +514,7 @@ async def test_review_and_choice_are_atomic_without_dispatch(root_context, monke
         options = restarted.get(NotificationOutbox, choice.id)
         assert await retry_notification(recovered, bridge, options) == "options"
         assert await retry_notification(recovered, bridge, options) == "options"
-        assert "开始校准" in str(bridge._send_interactive.await_args.args[1])
+        assert "执行 · 开始校准" in str(bridge._send_interactive.await_args.args[1])
         assert bridge._send_interactive.await_count == 2
         assert list(delivered.values()) == ["options"]
         assert restarted.get(ProjectDecision, advice.id).card_message_id == "options"
