@@ -467,11 +467,14 @@ class ProjectService:
             RootAgentSession.status.in_(("running", "waiting_user", "owner_reviewing")),
         )).first() is not None
 
-    def get_operation_approval_authorization(self, project_id: str) -> dict[str, str] | None:
-        return self._bound_approval_grant(project_id, None, {})
+    def get_operation_approval_authorization(
+        self, project_id: str, *, low_risk_computer: bool = False,
+    ) -> dict[str, str] | None:
+        # Only the adapter can attest the origin, risk and live operation.
+        return self._bound_approval_grant(project_id, None, {}, low_risk_computer=low_risk_computer)
 
     def _bound_approval_grant(
-        self, project_id: str, method: str | None, params: dict[str, Any],
+        self, project_id: str, method: str | None, params: dict[str, Any], *, low_risk_computer: bool = False,
     ) -> dict[str, str] | None:
         rows = self.session.exec(
             select(Project, ProjectChat, ProjectUser, UserIdentityLink)
@@ -500,7 +503,10 @@ class ProjectService:
         ):
             return None
         policy = grant.get("scope", "commands")
-        if policy == "native_once":
+        if policy == "computer_use_once":
+            if low_risk_computer is not True or method is not None or "commands" in grant:
+                return None
+        elif policy == "native_once":
             if "commands" in grant:
                 return None
             if method == "item/commandExecution/requestApproval":

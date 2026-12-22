@@ -88,11 +88,11 @@ def authorized_native_approval(root_context):
     return project.id
 
 
-def enable_once(session, project_id):
+def enable_once(session, project_id, scope="native_once"):
     project = session.get(Project, project_id)
     grant = dict(project.approval_config["authorization"])
     del grant["commands"]
-    project.approval_config = {"mode": "auto", "authorization": {**grant, "scope": "native_once"}}
+    project.approval_config = {"mode": "auto", "authorization": {**grant, "scope": scope}}
     session.commit()
 
 
@@ -255,7 +255,7 @@ async def test_callback_never_approves_outside_grant_or_live_turn(
     "kind,decisions", [
         ("command", ["accept"]), ("command", ["acceptForSession", "accept"]),
         ("commandExecution", None), ("commandExecution", ["acceptForSession", "accept"]),
-        ("fileChange", None), ("permissions", None), ("mcp", None),
+        ("fileChange", None), ("permissions", None), ("mcp", None), ("computer_use_once", None),
     ],
 )
 async def test_automatic_native_approval_persists_answer_and_receipt(
@@ -263,12 +263,15 @@ async def test_automatic_native_approval_persists_answer_and_receipt(
 ):
     session, engine = root_context
     project_id = authorized_native_approval
+    scope = "computer_use_once" if kind == "computer_use_once" else "native_once"
+    if kind == "computer_use_once":
+        kind = "mcp"
     if kind == "mcp":
         engine.store.set_native_thread(project_id, "thread-1")
     engine.store.set_turn(project_id, turn_id="turn-1", status="running")
     permissions = {"network": {"enabled": True}}
     if kind != "command":
-        enable_once(session, project_id)
+        enable_once(session, project_id, scope)
     expected_response = ({"permissions": permissions, "scope": "turn"}
                          if kind == "permissions" else {"decision": "accept"})
     if kind == "mcp":
@@ -735,12 +738,42 @@ def test_native_once_excludes_other_scopes(root_context, authorized_native_appro
         ) is None
 
 
-def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized_native_approval, tmp_path):
+def test_computer_use_grant_excludes_other_approvals(root_context, authorized_native_approval):
     session, engine = root_context
     pid = authorized_native_approval
     engine.store.set_native_thread(pid, "thread-1")
     engine.store.set_turn(pid, turn_id="turn-1", status="running")
-    enable_once(session, pid)
+    enable_once(session, pid, "computer_use_once")
+    params = mcp_params()
+    params["_meta"]["tool_name"] = "press_key"
+    request = codex_request(MCP_ELICITATION, params, mcp_origin=lambda: True)
+    assert request.authorization(engine.service, pid)["scope"] == "computer_use_once"
+    assert request.authorization(engine.service, "other-project") is None
+    assert engine.service.get_operation_approval_authorization(pid) is None
+    for method, data in [
+        ("item/commandExecution/requestApproval", _AUTHORIZED_COMMAND),
+        ("item/fileChange/requestApproval", {}),
+        ("item/permissions/requestApproval", {"permissions": {"network": {"enabled": True}}}),
+    ]:
+        assert engine.service.get_native_approval_authorization(pid, method, data) is None
+    project = session.get(Project, pid)
+    grant = project.approval_config["authorization"]
+    for extra in ({"commands": [_AUTHORIZED_COMMAND]}, {"chat_id": "other"}, {"human_id": "other"}):
+        project.approval_config = {"mode": "auto", "authorization": {**grant, **extra}}
+        session.commit()
+        assert request.authorization(engine.service, pid) is None
+    project.approval_config = {"mode": "normal"}
+    session.commit()
+    assert request.authorization(engine.service, pid) is None
+
+
+@pytest.mark.parametrize("scope", ["native_once", "computer_use_once"])
+def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized_native_approval, tmp_path, scope):
+    session, engine = root_context
+    pid = authorized_native_approval
+    engine.store.set_native_thread(pid, "thread-1")
+    engine.store.set_turn(pid, turn_id="turn-1", status="running")
+    enable_once(session, pid, scope)
     params = mcp_params()
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     runtime.thread_id = "thread-1"
@@ -777,7 +810,7 @@ def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized
         other = codex_request(MCP_ELICITATION, same, mcp_origin=runtime._mcp_origin(same))
         assert other.authorization(engine.service, pid) is None
     request = codex_request(MCP_ELICITATION, params, mcp_origin=origin)
-    assert request.authorization(engine.service, pid)["scope"] == "native_once"
+    assert request.authorization(engine.service, pid)["scope"] == scope
     once = {"action": "accept", "content": {}, "_meta": None}
     session_choice = {**once, "_meta": {"persist": "session"}}
     assert request.automatic({"session": session_choice, "once": once}) == "once"

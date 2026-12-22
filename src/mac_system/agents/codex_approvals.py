@@ -117,7 +117,7 @@ def codex_request(
             project_id, "codex", params.get("threadId"), params.get("turnId"),
         ):
             return None
-        return service.get_operation_approval_authorization(project_id)
+        return service.get_operation_approval_authorization(project_id, low_risk_computer=True)
 
     def matches_grant(response):
         if method == MCP_ELICITATION:
