@@ -132,6 +132,11 @@ def choice_for(service, account, notice) -> Choice | None:
         lines.append(f"{n}. {label}{effect}" + (f"（{detail}）" if detail else ""))
     lines.append("长按这条消息，点「引用」后回复选项数字。只有这一题时，也可以直接回数字。")
     text = "\n".join(lines)
+    if decision_id and (hint := (decision.answer_payload or {}).get("jev_hint")):
+        prediction = f"JEV 偏好预测 · 第 {hint['option']} 项（偏好分 {hint['probability']:.1%}）"
+        with_hint = "\n".join([*lines[:2], prediction, *lines[2:]])
+        if len(with_hint.encode()) <= 1800:
+            text = with_hint
     if len(text.encode()) > 1800 or redact_text(text) != text:
         return None
     return Choice(digest, text, actor, message_id, keys, question_id)

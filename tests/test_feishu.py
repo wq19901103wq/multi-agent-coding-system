@@ -2058,7 +2058,7 @@ async def test_help_presents_short_mobile_commands(ctx):
         "/agents", "/a", "/agents history [页码]", "/agents stats",
         "/new", "/n", "/open", "/o", "/bind", "/b", "/unbind", "/u", "/pause", "/p",
         "/resume", "/r", "/stop", "/x", "/menu", "/m", "/help", "/h",
-        "/owner", "/ow",
+        "/owner", "/ow", "/jev",
     ):
         assert f"`{command}" in markdown
     assert "/newthread" not in markdown
@@ -2583,6 +2583,40 @@ async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch
     assert "原生策略 `native`" in await send("/multi native")
     assert "跟随全局默认" in await send("/multi default")
     assert "codex_multi_agent_mode" not in selected.context
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_jev_command_is_per_project_persistent_and_never_executes(ctx):
+    from mac_system.core import owner_jev
+
+    async def send(text):
+        await handle_text_message(ctx, message(text))
+        return str(ctx.bridge.cards[-1][2])
+
+    other, selected = [
+        await ctx.service.create_project(
+            name, "feature", "demo", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+        ) for name in ("other", "selected")
+    ]
+    assert "阈值 `1`" in await send("/jev")
+    assert "已关闭偏好提示" in await send("/jev threshold")
+    ctx.service.set_execution_status(selected.id, "running")
+    assert "暂无可用的个人模型" in await send("/jev 0.9")
+    ctx.service.session.expire_all()
+    assert owner_jev.threshold(selected) == 0.9
+    assert owner_jev.threshold(other) == 1
+    assert "阈值 `0.9`" in await send("/owner jev")
+    for invalid in ("nan", "inf", "-0.1", "1.1", "0.5 1", "auto"):
+        assert "未修改" in await send("/jev " + invalid)
+        assert owner_jev.threshold(selected) == 0.9
+    assert "阈值 `0.9999999`" in await send("/jev threshold 0.9999999")
+    assert "阈值 `0`" in await send("/jev 0")
+    assert "严格高于阈值" in await send("/jev status")
+    assert "已关闭偏好提示" in await send("/jev default")
+    assert owner_jev.THRESHOLD_KEY not in selected.context
+    assert selected.context["orchestration_mode"] == "root_agent"
+    assert selected.execution_status == "running"
     assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
 
 

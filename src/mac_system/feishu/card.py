@@ -203,6 +203,7 @@ def build_project_decision_card(
     execution_status: str = "not_applicable",
     execution_rounds: int = 0,
     via_wechat: bool = False,
+    jev_hint: dict | None = None,
 ) -> dict[str, Any]:
     """Render one durable, non-blocking AI Project Owner decision.
 
@@ -288,6 +289,13 @@ def build_project_decision_card(
 
     if status in {"requires_user", "advice"} and options:
         elements.append({"tag": "hr"})
+        if status == "advice" and jev_hint:
+            index = jev_hint["option"]
+            label = format_card_markdown(options[index - 1]["label"])
+            elements.append({
+                "tag": "markdown",
+                "content": f"**JEV 偏好预测** · 第 {index} 项 {label}（偏好分 {jev_hint['probability']:.1%}）",
+            })
         elements.append({"tag": "markdown", "content": "**请选择一项**"})
         _append_owner_options(elements, options, decision_id, chat_id, chat_type)
 

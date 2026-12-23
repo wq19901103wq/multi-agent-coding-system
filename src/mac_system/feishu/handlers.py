@@ -21,6 +21,7 @@ from typing import Any, Literal
 from sqlmodel import select
 
 from mac_system.config import get_allowed_bind_roots
+from mac_system.core import owner_jev
 from mac_system.core.notification_service import deliver_card
 from mac_system.core.agent_work_items import (
     build_delegation_instruction,
@@ -140,6 +141,7 @@ _KNOWN_COMMANDS = {
     "/agents",
     "/agent",
     "/owner",
+    "/jev",
     "/multi",
     "/newthread",
     "/model",
@@ -1357,6 +1359,7 @@ async def _handle_command(
                     "- 私聊发送 `/agents history [页码]` 查看当前项目的任务历史，`/agents stats` 查看各助手的回执统计\n"
                     "- `/agent`：查看项目执行助手；`/agent codex`、`/agent kimi` 切换后续消息\n"
                     "- `/owner` 或 `/ow`：查看 Owner；加 `on` / `off` 可启用或关闭\n"
+                    "- `/jev` 查看本项目偏好提示阈值，`/jev 0.9` 调整，`/jev default` 恢复默认 1（关闭）\n"
                     "- `/multi` 查看本项目派工模式，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式\n"
                     "- `/multi limit 16` 设置每批任务上限（含下级），`/multi limit off` 放开，`/multi limit default` 恢复默认\n"
                     "- 卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务\n"
@@ -1534,6 +1537,47 @@ async def _handle_command(
         )
         return
 
+    if command == "/owner" and argument.lower().split(maxsplit=1)[:1] == ["jev"]:
+        command, argument = "/jev", argument[3:].strip()
+    if command == "/jev":
+        project = _active_project(ctx, open_id)
+        if project is None:
+            await _send_card(ctx, open_id, "JEV 偏好提示", "请先创建或切换项目。", color="orange")
+            return
+        if (ctx.chat_type != "p2p" or project.feishu_chat_type != "p2p"
+                or project.bot_account_id != ctx.bot_account_id or project.feishu_chat_id != _chat_id(ctx, open_id)
+                or ctx.service.get_project_owner_open_id(project.id) != open_id):
+            await _send_card(ctx, open_id, "JEV 偏好提示", "仅项目本人可在原私聊中设置。", color="orange")
+            return
+        usage = "用 `/jev 0.9` 调整阈值（0 到 1），`/jev default` 恢复默认值 1。"
+        args = argument.lower().split()
+        if args[:1] == ["threshold"]:
+            args = args[1:]
+        changed = args not in ([], ["status"])
+        if changed:
+            try:
+                value = 1.0 if args == ["default"] else float(" ".join(args))
+                owner_jev.set_threshold(ctx.service.session, project, value)
+            except ValueError:
+                await _send_card(ctx, open_id, "JEV 阈值未修改", usage, color="orange")
+                return
+        value = owner_jev.threshold(project)
+        if value == 1:
+            status = "已关闭偏好提示（默认）"
+        elif not ctx.service.is_project_owner_enabled(project.id):
+            status = "Owner 已关闭，设置已保留"
+        elif not owner_jev.available(ctx.service.session, project):
+            status = "暂无可用的个人模型，设置已保留"
+        else:
+            status = "对后续新建议卡生效"
+        await _send_card(
+            ctx, open_id, "JEV 阈值已保存" if changed else "JEV 偏好提示",
+            f"**{project.name or project.id}** · 阈值 `{owner_jev.threshold_label(project)}` · {status}\n\n"
+            "至少两个可执行方案且最高偏好分唯一、严格高于阈值时才显示提示。仍由你选择，不自动执行。\n\n"
+            + usage,
+        )
+        return
+
     if command == "/owner":
         project = _active_project(ctx, open_id)
         if project is None:
@@ -1602,6 +1646,7 @@ async def _handle_command(
         lines = [
             f"**项目**：{project.name or project.id}",
             f"**Owner**：{'已启用（只提建议）' if owner_enabled else '已关闭'}",
+            f"**JEV 偏好提示阈值** `{owner_jev.threshold_label(project)}` · `/jev` 查看或调整",
             f"**当前执行**：{_EXECUTION_STATUS_LABELS.get(project.execution_status, project.execution_status)}",
         ]
 

@@ -83,6 +83,7 @@ from mac_system.core.demand_discovery import (
     propose_failed_round,
 )
 from mac_system.core.demand_mining import propose_user_demand
+from mac_system.core.owner_jev import preference_hint
 from mac_system.core.project_files import rewrite_project_file_links
 from mac_system.core.result_sanitize import sanitize_result_content
 from mac_system.core.wechat_notifications import queue_wechat_reminder
@@ -5816,6 +5817,7 @@ class RootAgentEngine:
         question = "本轮汇报后的建议" if advice else "本轮汇报后的项目决定"
         if self.service.get_project_decision_by_request_item_id(project.id, request_item_id):
             return None
+        hint = preference_hint(self.session, project, options) if advice else None
         decision = self.service.create_project_decision(
             project.id, request_item_id=request_item_id, native_turn_id=review.native_turn_id,
             question=question, options=options, decision=result.decision,
@@ -5823,6 +5825,7 @@ class RootAgentEngine:
             confidence=result.confidence or "low",
             answer_payload={
                 "requires_user": True,
+                **({"jev_hint": hint} if hint else {}),
                 **redact_secrets({"human_context": human_context,
                                   "source_report": {"title": title, "content": content}}),
             },
@@ -5842,6 +5845,7 @@ class RootAgentEngine:
             reversible=False,
             options=list(decision.options or []),
             status=presentation_status,
+            jev_hint=hint,
             actor_model=decision.actor_model,
             actor_usage=decision.actor_usage,
             actor_duration_seconds=decision.actor_duration_seconds,

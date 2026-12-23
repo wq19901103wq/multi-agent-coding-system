@@ -486,6 +486,8 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
         decision = owner_choice(service)
         decision.options = opts
         decision.card_message_id = "om-decision"
+        if kind == "advice":
+            decision.answer_payload = {"jev_hint": {"option": 1, "probability": 0.91, "threshold": 0.9}}
         if kind == "embedded":
             decision.answer_payload = {"embedded_report": True, "report_card": {
                 "projection_key": "report:turn", "subject_id": "turn", "content": "原始报告",
@@ -503,6 +505,8 @@ async def test_bound_wechat_number_uses_original_action_once(service, monkeypatc
         choice = queue_wechat_reminder(service, project_id="p", event_key="decision:choice", decision_id="choice")
         await retry_wechat_reminder(service, choice)
         assert "2. 继续" in requests[-1]
+        if kind == "advice":
+            assert "JEV 偏好预测 · 第 1 项" in requests[-1]
         if kind == "record_only":
             assert "2. 继续【仅记录】" in requests[-1]
     if kind == "changed":
