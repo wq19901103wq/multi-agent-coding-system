@@ -4741,18 +4741,12 @@ async def test_report_owner_decide_publishes_next_step_options(
         for node in options_card["body"]["elements"]
         if node.get("tag") == "button"
     ]
-    assert [button["text"]["content"] for button in buttons] == [
-        "采纳提速方案",
-        "暂不改造",
-    ]
+    assert [button["text"]["content"] for button in buttons] == ["执行 · 采纳提速方案"]
     decisions = session.exec(select(ProjectDecision)).all()
     advice = next(row for row in decisions if row.decision_type == "advice")
     assert advice.status == "requires_user"
     assert not advice.answer_payload.get("continue_execution")
-    assert [option["label"] for option in advice.options] == [
-        "采纳提速方案",
-        "暂不改造",
-    ]
+    assert [option["label"] for option in advice.options] == ["采纳提速方案"]
     assert all(row.execution_status != "active" for row in decisions)
     assert len(decisions) == 1 + int(has_parent)
     review = session.exec(select(ProjectOwnerReview)).one()
@@ -5321,8 +5315,9 @@ async def test_report_owner_no_action_is_audited_without_card_or_followup(
 
 
 @pytest.mark.asyncio
-async def test_report_owner_advice_appends_latest_actionable_choice_card(
-    root_context, monkeypatch
+@pytest.mark.parametrize("has_action", [True, False])
+async def test_report_owner_advice_only_sends_actionable_choices(
+    root_context, monkeypatch, has_action
 ):
     session, engine = root_context
 
@@ -5394,24 +5389,26 @@ async def test_report_owner_advice_appends_latest_actionable_choice_card(
     )
 
     async def advise(_owner, _project, **_kwargs):
+        check = {
+            "label": "明早核对",
+            "description": "在允许时段核对真实链路，不自动发送简历。",
+            "action": "execute",
+        }
+        keep = {
+            "label": "暂不核对",
+            "description": "保留目前修复结果，不启动后续验证。",
+            "action": "record_only",
+        }
         return ProjectOwnerResult(
             outcome="advise",
-            decision="明早首轮运行后核对浏览器导航和新增职位数",
+            decision="明早首轮运行后核对浏览器导航和新增职位数" if has_action else "收尾，保留目前修复结果。",
             rationale="修复尚未经过允许时段内的真实链路验证。",
             impact="只读核对，不自动发送简历。",
             reversible=False,
             confidence="medium",
             answers={},
             context_refs=("visible-report",),
-            user_options=({
-                "label": "明早核对",
-                "description": "在允许时段核对真实链路，不自动发送简历。",
-                "action": "execute",
-            }, {
-                "label": "暂不核对",
-                "description": "保留目前修复结果，不启动后续验证。",
-                "action": "record_only",
-            }),
+            user_options=(check, keep) if has_action else (keep,),
             model="gpt-owner-test",
             usage={"inputTokens": 60, "outputTokens": 20, "totalTokens": 80},
             duration_seconds=9.7,
@@ -5437,8 +5434,16 @@ async def test_report_owner_advice_appends_latest_actionable_choice_card(
         parent_decision_id=parent.id,
     )
 
-    assert len(bridge.cards) == 2
     assert len(bridge.updates) == 1
+    assert not scheduled
+    if not has_action:
+        assert len(bridge.cards) == 1
+        assert "收尾，保留目前修复结果。" in str(bridge.updates[0][1])
+        assert "select_owner_option" not in str(bridge.updates[0][1])
+        assert session.exec(select(ProjectDecision)).one().id == parent.id
+        assert session.exec(select(ProjectOwnerReview)).one().status == "completed"
+        return
+    assert len(bridge.cards) == 2
     card = bridge.cards[-1][2]
     assert card["header"]["title"]["content"] == "AI 建议"
     assert "明早首轮运行" in str(card)
@@ -5447,14 +5452,13 @@ async def test_report_owner_advice_appends_latest_actionable_choice_card(
         for node in card["body"]["elements"]
         if node.get("tag") == "button"
     ]
-    assert [button["text"]["content"] for button in buttons] == ["执行 · 明早核对", "仅记录 · 暂不核对"]
-    assert [button["behaviors"][0]["value"]["option_key"] for button in buttons] == [
-        "明早核对", "暂不核对",
-    ]
+    assert [button["text"]["content"] for button in buttons] == ["执行 · 明早核对"]
+    assert [button["behaviors"][0]["value"]["option_key"] for button in buttons] == ["明早核对"]
     decisions = session.exec(select(ProjectDecision)).all()
     decision = next(row for row in decisions if row.id != parent.id)
     assert decision.decision_type == "advice"
     assert decision.status == "requires_user"
+    assert [option["label"] for option in decision.options] == ["明早核对"]
     review = session.exec(select(ProjectOwnerReview)).one()
     assert review.outcome == "advise"
     assert review.card_message_id is None

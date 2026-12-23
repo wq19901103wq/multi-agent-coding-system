@@ -5804,9 +5804,13 @@ class RootAgentEngine:
 
     def _stage_owner_choice(self, project, review, result: ProjectOwnerResult, human_context, title, content):
         """Persist the buttons and their outbox row in the review's transaction."""
-        if not result.user_options:
-            return None
         advice = result.outcome != "require_user"
+        # Filter only at delivery, after checking the original continuation
+        # request. A real decision may still need an explicit refusal.
+        options = [option for option in result.user_options
+                   if not advice or option.get("action") == "execute"]
+        if not options:
+            return None
         presentation_status = "advice" if advice else "requires_user"
         request_item_id = review.request_item_id
         question = "本轮汇报后的建议" if advice else "本轮汇报后的项目决定"
@@ -5814,7 +5818,7 @@ class RootAgentEngine:
             return None
         decision = self.service.create_project_decision(
             project.id, request_item_id=request_item_id, native_turn_id=review.native_turn_id,
-            question=question, options=list(result.user_options), decision=result.decision,
+            question=question, options=options, decision=result.decision,
             rationale=result.rationale, impact=result.impact, reversible=False,
             confidence=result.confidence or "low",
             answer_payload={
