@@ -17,7 +17,7 @@
 
 - Orca 更适合参考本机交互。它的[飞书状态卡](https://github.com/stablyai/orca/blob/8b183e523934370d2f745e2c0aeb88df1c81cfda/src/main/lark/lark-status-card-patch.ts#L1-L61)还要协调撤回、补发和更新的所有权。MAC 已有持久投递记录，引入第二套在线状态会增加同步问题。
 - Multica 更适合以后需要团队任务分派和多机执行时整体评估。[自托管](https://github.com/multica-ai/multica/blob/b9df6ebbd45bb3f3a469806817809c198ebb51d2/SELF_HOSTING.md#L7-L16)需要 PostgreSQL 和本地 daemon，内部还有[执行名额的释放和再领取](https://github.com/multica-ai/multica/blob/b9df6ebbd45bb3f3a469806817809c198ebb51d2/server/internal/daemon/task_slot.go#L5-L47)。其 [Kimi 权限策略](https://github.com/multica-ai/multica/blob/b9df6ebbd45bb3f3a469806817809c198ebb51d2/server/pkg/agent/kimi.go#L65-L70)也需要重新对接 MAC 的原生审批卡。
-- MAC 原配置允许 Codex 在本地累计等待最多 2030 秒。开启接管时只保留一次短重试，明确并发拒绝直接结束本次尝试。保留同项目的主写入锁，防止两位助手同时修改一个项目。派工调用的参数条数和递归任务总数只做输入校验，超出立即拒绝，不占用资源等待。
+- MAC 允许 Codex 在本地累计退避最多 2030 秒。首次短重试后有可用且已授权的接管目标时，提前结束等待。否则保留原会话剩余的恢复机会。明确并发拒绝直接结束本次尝试。保留同项目的主写入锁，防止两位助手同时修改一个项目。派工调用的参数条数和递归任务总数只做输入校验，超出立即拒绝，不占用资源等待。
 - 仍可简化的地方是把 Root 和 Owner 对错误详情的提取归到同一个适配器，以及减少会话表和项目表中重复写入的运行状态。替换前需核实管理页、审批和重启流程的读取方。
 
 ## 许可

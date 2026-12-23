@@ -22,13 +22,51 @@ MAC 按需派工不设本地执行名额。主助手每次派工开启新的一�
 
 多项独立成果已经就绪时，优先按完整成果并行分配。派工方通过 `list_agents` 查看能力，需要运行命令时在 `requires` 中列出 `shell`。参考 [Claude Code 的验证建议](https://code.claude.com/docs/en/best-practices#give-claude-a-check-to-run)，接单者交回前按验收条件检查最终改动，在授权范围内修正问题并复跑受影响的检查。说明跳过或受阻的检查及原因。只读审阅仍只报告问题。
 
+**按项目试用 Harness RSI**
+
+试用默认关闭。选中项目后发送 `/multi rsi on` 开启，`/multi rsi` 查看状态，`/multi rsi off` 关闭。空闲时立即生效，运行中保存到下一轮。设置跟随项目保存，切换助手和重启后仍然有效。仅 MAC 按需派工使用这项功能，不改变派工模式。
+
+未开启的项目不运行新增探测，不读取历史或写入学习反馈。关闭试用保留已有记录，重新开启会重新参考有效窗口内的记录。服务端可通过 `MAC_ENVIRONMENT_LEARNING=false` 停用所有项目的学习，已开启试用的项目仍有固定诊断。该全局设置不能代替项目开启试用。
+
+试用时派工前查看 `list_agents.environment`。MAC 借鉴 [Orca 的环境检查](https://github.com/stablyai/orca/blob/d79403dedae6ee17b958047988d00097d151de15/src/main/environment-doctor/repo-tool-requirements.ts)，从根目录的常见清单和锁文件推测工具，分开列出离线验证路径和宿主启动路径上找不到的命令。助手原生 shell 的实际环境仍需确认。
+
+**随只读审阅提供工作区差异**
+
+私有副本不含 `.git`。借鉴 [Orca 的版本比较](https://github.com/stablyai/orca/blob/d79403dedae6ee17b958047988d00097d151de15/src/main/git/source-control/comparisons/branch-diff.ts)，主助手可给顶层 `read_only` 任务加上 `"requires":["read_files"], "review_paths":["src/example.py"]`。MAC 自动比较项目 HEAD 与隔离副本里的最终文本，覆盖已暂存、未暂存、新增和删除。只有列明的文件会附带差异，原有读文件权限不变。不传 `review_paths` 就不附带差异。
+
+项目目录须为 Git 工作树根目录。最多指定 32 个文件，单个输入和合计差异分别限 48 KiB。遇到受保护或被忽略的路径、链接、二进制、敏感内容、过期副本或无有效差异时停止该次审阅。回执的 `review` 只记录基准提交、路径和差异摘要。中断后恢复时重新核对，基准或差异变化须另行审阅。
+
+修改或声明了 `read_files`、`shell` 的任务会在启动助手前按实际工作目录重新检查。Python 项目启用 `verify_shell` 时，还会用其中的 `python3` 查找 pytest 模块，单次探测最多两秒。接单提示与任务结果的 `environment` 字段会注明检查结果。`unknown` 表示未能确认。诊断不会安装依赖或中止任务。命令可见和模块可发现都不能代替实际运行测试。
+
+**让开工检查从失败中学习**
+
+MAC 将 [Harness RSI 的持久更新机制](https://github.com/zgcagi/Harness-RSI#definition)用于离线检查清单。举例来说，这次直接执行 `ruff check` 时报找不到命令，下一次派工的 `environment.verify_shell.extra_checks` 会列出 `ruff`，按当时的验证路径重新检查。Python 缺失模块也按同样方式处理，用 `python:` 前缀标明。历史记录只用于选择检查项，当前是否缺失以新探测为准。
+
+每次只参考同项目、同目录近 7 天启动的最近 20 项已结束的离线诊断，其他目录或纯文本任务不占这个窗口。只有离线 `verify_shell` 直接调用的明确缺失错误才会提名内置清单中的项目。学习记录不保存命令、报错原文或任意包名。检查恢复后移除该项，未知结果不算恢复。原生 shell 不参与学习。设置 `MAC_ENVIRONMENT_LEARNING=false` 可停用学习和历史读取，保留固定检查。
+
+如果上次已预警仍因同一依赖缺失而失败，下一次开工重测确认仍缺时，`repeat_warnings` 会提示接单助手避免原样重复失败的检查，先执行可独立完成的验证，并说明缺口。重测未知时不追加提示。MAC 不拦截命令，不改派任务，也不安装依赖。
+
+任务回执的 `environment.verify_shell.feedback` 列出实际缺失、额外发现、未提前发现、提醒后仍失败和已恢复的项目。额外发现只说明固定清单原本没有覆盖该项。判断是否减少失败，还要对照后续同类任务的实际验证结果。
+
+运行 `python scripts/report_harness_rsi.py --db mac_system.db --project-id 项目ID --limit 100` 可只读汇总当前项目目录最近的终态诊断，加 `--json` 可供脚本读取。每项任务内重复缺失同一工具只计一次，跨任务分别计数。固定检查和扩展检查都按同一批实际缺失计算提前预警数，前者扣除新增检查的命中。没有完整反馈的任务单列为未知。显式重试数取自 `retry_of`，其中也可能有其他原因导致的重试。
+
+报告的 `repeat_warning_tasks` 只统计收到重复失败提示的任务。只要再次观察到所提示的缺失，即计入同类失败。其余任务依次区分验证工具异常、至少一条命令成功、仅有其他失败、没有返回验证结果和证据不足。助手超时或抛出异常时保留此前已收到的反馈。只统计助手主动调用的离线验证，不含启动探测。命令成功只代表退出码为零，不能证明原验证已完成，也不能由此推算节省的返工量。
+
 在支持隔离验证的主机上，写任务可用 `verify_shell` 检查当前副本。需要生成文件时，在同一次命令里写入并检查工具提供的 `$TMPDIR`，命令结束即清理。Claude Code、Kimi 和 DSH 的只读任务也可按需使用该工具。Kimi 和 DSH 接单时，派工方在 `requires` 里声明 `read_files` 后，接单者可用 `read_file` 分页读取副本中的文件。临时文件不进入交付补丁。
 
 修改任务即使正常退出，写入失败且没有有效改动、未交回改动或只新增空文件时也会标明原因，需核对是否符合预期。后台补丁可用 `action=result` 加 `summary_only=true` 先看文件列表和大小。超过 64 KiB 的补丁可由派工助手分段领取和审阅，无需重派。声明文件总量与完整文本补丁各限 16 MiB。审阅全部差异后用 `{"action":"apply","task_name":"原任务名","patch_id":"该结果中的完整 ID"}` 一次应用，免去将差异抄进命令。简短回执仅证明文件已匹配，仍须验证合并结果。
 
+**撤销单项补丁**
+
+借鉴 [Orca 的还原前核对](https://github.com/stablyai/orca/blob/d79403dedae6ee17b958047988d00097d151de15/src/main/native-chat/checkpoints/rewind-checkpoint-restore-transaction.ts)，用户明确要求撤销后，主助手先用 `{"action":"undo_preview","task_name":"原任务名"}` 核对实际改动的文件，再在本轮用 `{"action":"undo","task_name":"原任务名","patch_id":"预览返回的 ID"}`。支持原项目、原目录、原主助手会话跨轮次撤销。只接受 MAC 实际写入并核对过的新顶层补丁，手工应用和旧版回执不可用。
+
+撤销先在临时目录试运行，写入前再次核对内容和权限。文件有后续修改时返回冲突，保留现场。已经恢复原状时不重复写入。只恢复补丁改过的文件，不回退 Git 提交、暂存区或会话。已撤销的任务保留记录，重新领取时不再下发补丁。
+
 后台派工（`action=start`）后，派工方可以继续工作。返回的 `completion_delivery` 说明如何收到完工提醒。支持主动输入的 Codex、Claude Code 和 Kimi 项目会话在当前轮收到提醒（`active_turn`）。DSH 项目会话和接单进程在下次调用自己的派工工具时收到 `completion_notices`（`next_mcp_reply`）。同一批就绪的提醒可以合并，子任务只通知直接派工方。已在等结果、已收取或主动取消的任务不会另发提醒。
 
 提醒只含终态和简短任务名，特殊或过长的名称在主动提醒中显示为 `null`。提醒不新开会话、不自动应用补丁，也不另发飞书消息。结束本轮前用原任务名和 `action=result` 取回成果。提醒丢失时仍可直接收取。
+
+当下一步依赖同批所有结果时，借鉴 [Multica 的依赖解除通知](https://github.com/multica-ai/multica/blob/b7c7b9551e219858c0720299f22ea974dcb27276/server/internal/service/issue_wakeup_system.go)，可在 `action=start` 同级设置 `"notify_when":"all"`。该批全部结束后统一提醒，其他批次独立。失败和取消也会解除等待。已收取或取消的任务不重复提醒。主助手仍须逐项核实结果并决定下一步，不会自动开工。省略或使用 `"notify_when":"each"` 保留原有逐项提醒。
 
 多项就绪时可一次调用 `delegate_tasks`，例如 `{"action":"result","task_names":["a","b"]}`。一次限本轮自己派出的一个或多个不同任务，按传入顺序返回，不等慢任务。仍在运行的任务完成后再收取。确认补丁已应用时只返回简短回执，首次提供的补丁、只读结果、冲突原因和失败信息照常返回。遇到 `collection_error` 时按提示处理该项，其他成果可先用。需要详情、大补丁或等待时沿用单项 `task_name`，只有单项可加 `wait_seconds`。
 
@@ -104,7 +142,7 @@ flowchart TD
     Report -->|"Owner 已启用，每轮审阅一次"| Owner["独立审阅本轮汇报"]
     Reply -->|"原 turn 继续"| Lead
     Owner -->|"给出意见"| Review["在结果卡下方展示"]
-    Owner -->|"需要用户取舍"| Choice["MAC 发选择卡"]
+    Owner -->|"审阅成功且仍有效"| Choice["MAC 发选择卡，至少一个选项"]
     Choice -->|"用户选择执行"| Lead
     Choice -->|"仅记录"| Saved["保存选择"]
 ```

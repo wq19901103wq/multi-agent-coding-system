@@ -355,10 +355,11 @@ def _patch_target(dest: Path, base: dict) -> dict:
     return target
 
 
-def _trial_apply(dest: Path, patch: str, *, only=()) -> bool:
+def _trial_apply(dest: Path, patch: str, *, only=(), reverse=False) -> bool:
     try:
         result = subprocess.run(
             ["git", "apply", "--no-index", "--whitespace=nowarn",
+             *(["--reverse"] if reverse else []),
              *("--include=" + path for path in only), "-"],
             cwd=dest, input=patch.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=30, env={"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
@@ -457,6 +458,45 @@ def _apply_reviewed(source: Path, patch: str, base: dict, target: dict) -> bool:
 
 async def apply_reviewed(source: Path, patch: str, base: dict, target: dict) -> bool:
     return await _offload(_apply_reviewed, source, patch, base, target)
+
+
+def _undo_reviewed(source: Path, patch: str, base: dict, target: dict) -> dict:
+    """Only reverse changes still identical to the applied receipt. Leave other declared files alone."""
+    paths = normalize_write_paths(list(base))
+
+    def conflict(names):
+        return {"status": "conflict", "conflicts": sorted(names)}
+
+    if (not isinstance(target, dict) or not target or not target.keys() <= base.keys()
+            or not isinstance(patch, str) or len(patch.encode()) > _MAX_PATCH
+            or source.resolve(strict=True) != source):
+        return conflict(paths)
+    if any(set(Path(p.casefold()).parts) & {".agents", ".codex", ".aws"} for p in target):
+        return conflict(target)
+    original = {name: base[name] for name in target}
+    if any(original[p] == target[p] for p in target):
+        return conflict(target)
+    # Reuse the same no-follow reads, link checks, byte bounds and mode hashes as forward apply.
+    if changed := _stage_base(source, None, target):
+        if not _stage_base(source, None, original):
+            return {"status": "already_undone", "conflicts": []}
+        return conflict(changed)
+    with tempfile.TemporaryDirectory(prefix="mac-undo-") as temp:
+        trial = Path(temp).resolve()
+        if (_stage_base(source, trial, target) or not _trial_apply(trial, patch, only=target, reverse=True)
+                or _stage_base(trial, None, original)):
+            return conflict(target)
+    if changed := _stage_base(source, None, target):
+        return conflict(changed)
+    if not _trial_apply(source, patch, only=target, reverse=True):
+        return conflict(target)
+    if changed := _stage_base(source, None, original):
+        return conflict(changed)
+    return {"status": "undone", "conflicts": []}
+
+
+async def undo_reviewed(source: Path, patch: str, base: dict, target: dict) -> dict:
+    return await _offload(_undo_reviewed, source, patch, base, target)
 
 
 async def _offload(fn, *args):

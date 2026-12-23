@@ -207,11 +207,12 @@ async def test_return_to_codex_allows_new_cycle_without_replaying_old_handoff(ta
 
 
 @pytest.mark.asyncio
-async def test_completed_reverse_handoff_allows_takeover_and_preserves_progress(takeover):
+@pytest.mark.parametrize("source", ["kimi_code", "dsh", "claude_code"])
+async def test_completed_reverse_handoff_allows_takeover_and_preserves_progress(takeover, source):
     session, engine, calls, control = takeover
     row = engine.store.set_native_thread('proj-root', 'returned-codex-session')
-    old = {'id': 'return-handoff', 'from_provider': 'kimi_code',
-           'from_thread_id': 'previous-kimi-session', 'to_provider': 'codex',
+    old = {'id': 'return-handoff', 'from_provider': source,
+           'from_thread_id': 'previous-session', 'to_provider': 'codex',
            'status': 'completed', 'public_context': 'STALE_HANDOFF_CONTEXT'}
     row.provider_handoff = old
     session.add(row)
@@ -415,19 +416,19 @@ async def test_switch_alert_replay_is_scoped_to_round_and_target(takeover):
     bridge = engine.feishu_bridge
     engine.feishu_bridge = None
 
-    async def alert(target):
-        await engine._publish_ds_quota_alert(project, "claude_code", "weekly usage quota", target)
+    async def alert(provider):
+        await engine._publish_ds_quota_alert(project, provider, "weekly usage quota")
 
     engine.store.begin_turn(project.id, user_request="第一次")
-    await alert("deepseek-flash")
+    await alert("claude_code")
     pending = session.exec(select(NotificationOutbox)).one()
     assert pending.status == "pending"
     engine.feishu_bridge = bridge
-    await alert("deepseek-flash")
-    await alert("deepseek-flash")
-    await alert("volcengine-flash")
+    await alert("claude_code")
+    await alert("claude_code")
+    await alert("dsh")
     engine.store.begin_turn(project.id, user_request="第二次")
-    await alert("deepseek-flash")
+    await alert("claude_code")
     assert len(bridge.cards) == 3
     rows = session.exec(select(NotificationOutbox)).all()
     assert len(rows) == 3 and all(row.status == "sent" and row.attempt_count == 1 for row in rows)
@@ -454,18 +455,23 @@ async def test_kimi_quota_hands_off_to_codex_once(takeover, marked):
     runs = [c for c in calls if c[1] == "run"]
     assert [c[0] for c in runs] == (["codex"] if marked else ["kimi_code", "codex"])
     assert "继续未完成的对照" in runs[-1][2] and "不得重复" in runs[-1][2]
-    marker = project.context["quota_failover"]
-    assert (marker["original_provider"], marker["temporary_provider"]) == ("kimi_code", "codex")
+    assert "quota_failover" not in project.context
     assert engine.store.ensure(project.id).provider == project.context["execution_provider"] == "codex"
     notice = session.exec(select(NotificationOutbox).where(
         NotificationOutbox.dedupe_key.startswith("provider-handoff:"))).one()
     assert notice.status == "sent" and notice.attempt_count == 1
     assert session.exec(select(ProjectHistoryRound)).one().report_ref
-    if marked:
-        await engine.set_lead_provider(project.id, "codex")
-    else:
-        await engine.set_lead_model(project.id, "gpt-6.3-astra")
-    assert "quota_failover" not in project.context
+    assert "后续沿用" in str(notice.payload) and "临时" not in str(notice.payload)
+    record_backend_status(session, "kimi_code", None, "ok")
+    previous_thread = engine.store.ensure(project.id).native_thread_id
+    control["codex"] = TurnResult(previous_thread, "next-turn", "completed", "第二轮完成", ())
+    assert (await engine.run(project.id, "再核对一项")).status == "completed"
+    assert [c[0] for c in calls if c[1] == "run"][-1] == "codex"
+    assert engine.store.ensure(project.id).native_thread_id == previous_thread
+    assert len(session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key.startswith("provider-handoff:"))).all()) == 1
+    await engine.set_lead_provider(project.id, "kimi_code")
+    assert engine.store.ensure(project.id).provider == "kimi_code"
 
 
 @pytest.mark.asyncio
@@ -488,7 +494,7 @@ async def test_quota_target_failure_never_cycles(takeover, blocked):
 
 
 @pytest.mark.asyncio
-async def test_exhausted_ds_channel_can_reach_codex_and_keeps_original_choice(takeover):
+async def test_exhausted_ds_channel_can_reach_codex_without_scheduling_a_return(takeover):
     from mac_system.core.provider_status import record_backend_status
     from tests.test_ds_models import settings
 
@@ -501,8 +507,8 @@ async def test_exhausted_ds_channel_can_reach_codex_and_keeps_original_choice(ta
     observed = engine._backend_observation(project, "dsh")
     record_backend_status(session, *observed[:2], "quota_exhausted", model=observed[2])
     assert await engine._auto_switch_quota(project, "quota exceeded", observed)
-    marker = project.context["quota_failover"]
-    assert marker["original_choice"] == "deepseek-pro" and marker["temporary_provider"] == "codex"
+    assert "quota_failover" not in project.context
+    assert project.context["lead_channel_dsh"] == "deepseek" and project.context["lead_size_dsh"] == "pro"
     assert engine.store.ensure(project.id).provider == "codex"
 
 
@@ -523,7 +529,7 @@ async def test_quota_after_tool_does_not_replay_the_request(takeover):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["queued", "sent", "bound", "restoring", "stopped"])
+@pytest.mark.parametrize("boundary", ["queued", "sent", "bound", "stopped"])
 async def test_restart_during_quota_handoff_keeps_one_target_and_one_notice(takeover, boundary):
     from mac_system.core.provider_status import record_backend_status
 
@@ -536,15 +542,9 @@ async def test_restart_during_quota_handoff_keeps_one_target_and_one_notice(take
     row = engine.store.begin_turn(project.id, user_request="核对进度后继续")
     original_round = row.active_history_round_id
     control["codex"] = "completed"
-    if boundary == "restoring":
-        project.context = {**project.context, "quota_failover": {
-            "original_provider": "codex", "temporary_provider": "kimi_code"}}
-        session.commit()
-        await engine._maybe_restore_quota_failover(project)
-    else:
-        record_backend_status(session, "kimi_code", None, "quota_exhausted")
-        assert await engine._auto_switch_quota(
-            project, "quota exceeded", ("kimi_code", None, None), "接管前的公开请求")
+    record_backend_status(session, "kimi_code", None, "quota_exhausted")
+    assert await engine._auto_switch_quota(
+        project, "quota exceeded", ("kimi_code", None, None), "接管前的公开请求")
     pending = row.provider_handoff
     assert pending["to_provider"] == "codex" and row.native_thread_id is None
     assert pending["from_thread_id"] == "previous-kimi" and pending["round_id"] == original_round
@@ -581,7 +581,7 @@ async def test_restart_during_quota_handoff_keeps_one_target_and_one_notice(take
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["codex-to-kimi", "quota", "restore"])
+@pytest.mark.parametrize("path", ["codex-to-kimi", "quota"])
 async def test_first_committed_handoff_result_is_already_closed_and_deliverable(takeover, path):
     from sqlalchemy import event
     from sqlmodel import Session
@@ -592,10 +592,7 @@ async def test_first_committed_handoff_result_is_already_closed_and_deliverable(
     target = "kimi_code" if path == "codex-to-kimi" else "codex"
     if target == "codex":
         engine.store.ensure(project.id, provider="kimi_code")
-        context = {**project.context, "execution_provider": "kimi_code"}
-        if path == "restore":
-            context["quota_failover"] = {"original_provider": "codex", "temporary_provider": "kimi_code"}
-        project.context = context
+        project.context = {**project.context, "execution_provider": "kimi_code"}
         control.update(kimi_code=ProjectLeadRuntimeError("quota exceeded"), codex="completed")
         session.commit()
     snapshots = []
@@ -620,7 +617,7 @@ async def test_first_committed_handoff_result_is_already_closed_and_deliverable(
     finally:
         event.remove(session, "after_commit", first_result)
     assert snapshots == [("idle", None, "delivery_pending",
-                          None if path == "restore" else "completed", ["pending"], [])]
+                          "completed", ["pending"], [])]
 
 def _restart_case(takeover, provider="codex"):
     session, engine, calls, control = takeover
@@ -657,6 +654,7 @@ def _exhausted_turn(watchdog=False):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "original", "backup", "stop", "newer", "disabled", "new_session", "revoked", "rebound", "blocked",
+    "owner_off", "record_only", "legacy_owner_off",
 ])
 async def test_open_round_waits_for_new_evidence_before_recovery(takeover, monkeypatch, case):
     from mac_system.agents import orchestrator
@@ -668,18 +666,22 @@ async def test_open_round_waits_for_new_evidence_before_recovery(takeover, monke
     session, engine, calls, control = takeover
     project = session.get(Project, "proj-root")
     pid = project.id
-    parent = engine.service.create_project_decision(
-        pid, request_item_id="prior", native_turn_id="prior", question="继续", options=[],
-        decision="继续原任务", rationale="", impact="", reversible=True, confidence="high",
-        answer_payload={}, context_refs=[], actor_model=None, decision_type="governance",
-        execution_status="active", status="applied",
-    )
     engine.store.set_native_thread(pid, "saved-thread")
+    parent = engine.service.create_project_decision(
+        pid, request_item_id="report:prior", native_turn_id="prior", question="继续",
+        options=[{"label": "继续", "action": "execute"}], decision="继续原任务",
+        rationale="", impact="", reversible=True, confidence="high",
+        answer_payload={}, context_refs=[], actor_model=None, decision_type="advice", status="requires_user",
+    )
+    request = "只完成剩余部分"
+    assert engine.service.claim_owner_choice(parent.id, "继续", "user", "feishu", execution_request=request)
     record_backend_status(session, "kimi_code", None, "quota_exhausted")
     record_backend_status(session, "codex", None, "ok", model="gpt-6.2-sol")
     control["codex"] = _exhausted_turn(case == "backup")
-    result = await engine.run(pid, "只完成剩余部分", request_origin="project_owner", parent_decision_id=parent.id)
+    result = await engine.run(pid, request, parent_decision_id=parent.id, reply_context={"subject_ref": parent.id})
     assert result.status == project.execution_status == "waiting_external"
+    session.refresh(parent)
+    assert (parent.status, parent.execution_status) == ("resolved_by_user", "submitted")
     row = engine.store.ensure(pid)
     original = row.active_history_round_id
     assert original and row.status == "idle" and not row.active_turn_id
@@ -715,7 +717,13 @@ async def test_open_round_waits_for_new_evidence_before_recovery(takeover, monke
         engine.settings.project_lead_failover_provider = ""
     elif case == "new_session":
         await engine.start_new_thread(pid)
-    elif case == "revoked":
+    elif case in {"revoked", "record_only"}:
+        parent.execution_status = "cancelled" if case == "revoked" else "not_applicable"
+        session.commit()
+    elif case in {"owner_off", "legacy_owner_off"}:
+        if case == "legacy_owner_off":
+            parent.status, parent.execution_status = "applied", "active"
+            session.commit()
         engine.service.set_project_owner_enabled(pid, False)
     elif case == "rebound":
         project.feishu_chat_id = "other-chat"
@@ -724,7 +732,7 @@ async def test_open_round_waits_for_new_evidence_before_recovery(takeover, monke
         record_backend_status(session, "codex", None, "quota_exhausted", model="gpt-6.2-sol")
     control["codex"] = "completed"
     resumed = await engine.run(*args.args[3:], **args.kwargs)
-    if case not in {"backup", "original"}:
+    if case not in {"backup", "original", "owner_off"}:
         assert resumed is None
         assert [c for c in calls if c[1] == "run"] == [("codex", "run", "只完成剩余部分")]
         return
@@ -732,12 +740,13 @@ async def test_open_round_waits_for_new_evidence_before_recovery(takeover, monke
     assert await engine.run(*args.args[3:], **args.kwargs) is None
     history = session.exec(select(ProjectHistoryRound)).one()
     assert history.id == original and history.report_ref and history.parent_decision_id == parent.id
-    assert history.request_origin == "project_owner"
-    assert session.exec(select(ProjectOwnerReview)).one().parent_decision_id == parent.id
+    assert history.request_origin == "human"
+    if case != "owner_off":
+        assert session.exec(select(ProjectOwnerReview)).one().parent_decision_id == parent.id
     assert not list_disconnected_candidates(session, {})
     runs = [c for c in calls if c[1] == "run"]
     assert len(runs) == 2
-    if case == "original":
+    if case != "backup":
         assert runs[-1] == ("codex", "run", "")
         assert calls.count(("codex", "resume", "saved-thread")) == 2
     else:
@@ -926,7 +935,8 @@ async def test_restart_skips_blocked_kimi_and_channel_without_retrying_source(ta
     control["claude_code"] = "completed"
     assert (await engine.run(**kwargs)).status == "completed"
     assert [c[0] for c in calls if c[1] == "run"] == ["codex", "claude_code"]
-    assert session.get(Project, "proj-root").context["quota_failover"]["original_provider"] == "codex"
+    context = session.get(Project, "proj-root").context
+    assert context["execution_provider"] == "claude_code" and "quota_failover" not in context
 
 
 @pytest.mark.asyncio
@@ -955,3 +965,59 @@ async def test_restart_does_not_override_stop_policy_or_replay_failed_work(takeo
             await engine.run(**kwargs)
     assert [c[0] for c in calls if c[1] == "run"] == (
         ["codex", "kimi_code"] if blocked == "backup" else ["codex"])
+
+
+@pytest.mark.parametrize(
+    "handoff_status,old_round,active_round,expected",
+    [
+        ("failed", "same", "same", False),
+        ("interrupted", "same", "same", False),
+        ("completed", "same", "same", False),
+        ("pending", "old", "new", False),
+        ("failed", "old", None, False),
+        ("failed", None, "new", False),
+        ("interrupted", None, "new", False),
+        ("failed", "old", "new", True),
+        ("interrupted", "old", "new", True),
+    ],
+)
+def test_handoff_blocking_respects_round_identity_and_legacy_records(
+    takeover, handoff_status, old_round, active_round, expected,
+):
+    session, engine, _, _ = takeover
+    row = engine.store.ensure("proj-root")
+    row.active_history_round_id = active_round
+    row.provider_handoff = {
+        "id": "historical-handoff", "from_provider": "kimi_code",
+        "to_provider": "codex", "status": handoff_status,
+        **({"round_id": old_round} if old_round else {}),
+    }
+    session.add(row)
+    session.commit()
+
+    assert engine._can_failover("proj-root") is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_status", ["failed", "interrupted"])
+@pytest.mark.parametrize("old_source", ["dsh", "kimi_code", "claude_code"])
+async def test_new_round_can_take_over_after_historical_handoff_failure(takeover, old_status, old_source):
+    session, engine, calls, control = takeover
+    row = engine.store.ensure("proj-root")
+    row.provider_handoff = {
+        "id": "old-handoff", "from_provider": old_source,
+        "to_provider": "codex", "status": old_status,
+        "round_id": "closed-old-round", "reason": "prior failure",
+        "public_context": "old public progress",
+    }
+    session.add(row)
+    session.commit()
+    control.update(codex="failed", code="responseStreamDisconnected")
+
+    result = await engine.run("proj-root", "new authorized round")
+
+    assert result.status == "completed"
+    assert [call[0] for call in calls if call[1] == "run"] == ["codex", "kimi_code"]
+    assert row.provider_handoff["round_id"] == session.exec(select(ProjectHistoryRound)).one().id
+    assert "old public progress" not in str(calls)
+    assert row.provider_handoff["status"] == "completed"

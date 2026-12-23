@@ -33,6 +33,10 @@ _PROFILE = """
 """
 
 
+def search_path() -> str:
+    return f"{Path(sys.base_prefix).resolve()}/bin:/usr/bin:/bin"
+
+
 async def verify_shell(work: Path, command: str, timeout: float) -> dict:
     if not AVAILABLE or timeout <= 0:
         raise ValueError("Isolated verification unavailable or task expired")
@@ -41,7 +45,7 @@ async def verify_shell(work: Path, command: str, timeout: float) -> dict:
         raise ValueError("Invalid interpreter prefix")
     with tempfile.TemporaryDirectory(prefix="mac-check-") as temp:
         scratch = str(Path(temp).resolve())
-        env = {"HOME": scratch, "TMPDIR": scratch, "PATH": f"{python}/bin:/usr/bin:/bin",
+        env = {"HOME": scratch, "TMPDIR": scratch, "PATH": search_path(),
                "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
         output = bytearray()
         truncated = False

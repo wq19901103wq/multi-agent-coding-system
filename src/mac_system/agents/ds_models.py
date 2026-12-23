@@ -57,7 +57,7 @@ def read_ds_selection(context: dict | None, provider: str) -> tuple[str | None, 
     size = context.get(size_context_key(provider))
     if channel == "openrouter":
         if provider != "claude_code" or size not in openrouter.MODELS:
-            raise RuntimeError("无效的 OpenRouter 免费模型设置。")
+            raise RuntimeError("无效的 OpenRouter 模型设置。")
         return channel, size
     if channel in DS_CHANNELS:
         return channel, size if size in DS_SIZES else "flash"

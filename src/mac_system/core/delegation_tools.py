@@ -16,6 +16,7 @@ from uuid import uuid4
 import jsonschema
 from sqlmodel import Session
 
+from mac_system.agents import environment_doctor, verification_shell
 from mac_system.agents.billing import billing_cloud
 from mac_system.agents.delegation_workspace import normalize_write_paths
 from mac_system.agents.lead_adapters import worker_model
@@ -23,8 +24,9 @@ from mac_system.agents.openrouter import is_free_worker
 from mac_system.agents.root_runtime import DynamicTool, ToolContext
 from mac_system.core.delegation import (
     DispatchBudget, DispatchJob, DispatchRecovery, DispatchScope, claim_interruption, claim_writes,
-    delegation_batch_limit, finished_job, public_results, recovery_job_prompt, recovery_jobs,
-    reserve_jobs, restart_dispatch_budget, restartable, restored_call, worker_catalog,
+    RSI_KEY, delegation_batch_limit, finished_job, learned_checks, public_results, recovery_job_prompt, recovery_jobs,
+    rsi_enabled,
+    patch_identity, reserve_jobs, restart_dispatch_budget, restartable, restored_call, worker_catalog,
 )
 from mac_system.core.root_progress import _progress_text
 from mac_system.core.root_sessions import RootSessionStore
@@ -64,7 +66,8 @@ _DELEGATION_VALUE = (
     "Keep interdependent steps together. Run in parallel. Owners do routine steps and verify results. "
     "Reuse valid evidence. Check combined changes, gaps and required validations. Use the fewest agents needed. "
     "Check inputs and environment from available evidence. Reuse list_agents across a batch for access and "
-    "tools to finish and verify. No preflight chat. "
+    "tools to finish and verify. Check environment hints. For working tree reviews, give review_paths "
+    "to attach the HEAD diff to a read_only task. No preflight chat. "
     "Supply missing inputs first. If no qualified assignee is available, keep optional work local "
     "and report blocked required delegation. "
     "Declare all tools needed for execution and verification in requires. "
@@ -110,13 +113,24 @@ def delegation_schema(limit: int) -> dict:
         "description": "Required only for workspace_write. Exact relative Git file paths. "
                        "Writes run in isolated copies and return a patch for review.",
     }
+    fields["review_paths"] = {
+        "type": "array", "items": text, "minItems": 1, "maxItems": 32, "uniqueItems": True,
+        "description": "Top-level read_only with read_files. Exact project paths for the automatic HEAD "
+                       "vs private copy diff (48 KiB). Omit for reviews without a working tree diff.",
+    }
     return {
         "type": "object", "additionalProperties": False,
         "properties": {
-            "action": {"type": "string", "enum": ["start", "status", "result", "cancel", "apply"]},
+            "action": {"type": "string", "enum": ["start", "status", "result", "cancel", "apply",
+                                                  "undo_preview", "undo"]},
             "task_name": text,
+            "notify_when": {"type": "string", "enum": ["each", "all"],
+                            "description": "For start, use all when the next step needs every result. "
+                                           "Wait for all tasks in this batch to finish before notifying. "
+                                           "Default each. Does not launch follow-up work."},
             "patch_id": {"type": "string", "pattern": "^[a-f0-9]{64}$",
-                         "description": "With action=apply and task_name only, after reviewing that result."},
+                         "description": "With task_name only. For apply use the reviewed result ID. "
+                                        "For undo use the ID from undo_preview."},
             "patch_offset": {"type": "integer", "minimum": 1,
                              "description": "For a large diff, pass next_patch_offset with action=result "
                                             "and one task_name. Review all chunks before applying."},
@@ -140,7 +154,7 @@ def delegation_schema(limit: int) -> dict:
 def work_key(owner, call):
     # Preserve formatting inside the task (code, data) and independent reviewers.
     return (owner, call["provider"], call["access"], tuple(sorted(call["write_paths"])),
-            call["message"].strip())
+            tuple(sorted(call.get("review_paths", ()))), call["message"].strip())
 
 
 class DelegationTools:
@@ -156,6 +170,7 @@ class DelegationTools:
         self.project_path = Path(project.workspace_path).resolve()
         self.source = scope.snapshot.path if scope and scope.snapshot else self.project_path
         self.jobs: dict[tuple[str, str, str], DispatchJob] = {}
+        self.undo_previews: dict[tuple[str, str, str], str] = {}
         self.synchronous = {}
 
     def _recipient(self):
@@ -173,18 +188,35 @@ class DelegationTools:
             catalog = {}
         with Session(self.engine.bind) as session:
             profiles, metrics = worker_catalog(session, self.engine.settings, self.engine.runtime, catalog)
+        runtime = self.engine.runtime
+        agents = []
+        offline = native = False
+        pilot = (self.project.context or {}).get(RSI_KEY) is True
+        for name in sorted(profiles):
+            row = {"id": name, "access": catalog[name], "tools": list(runtime.delegation_tools_for(name)),
+                   "profile": profiles[name], "recent_metrics": metrics.get(name, {})}
+            if runtime.uses_mcp_reader(name):
+                row["read_files"] = "Require read_files to read UTF-8 files by path in a private Git snapshot."
+            if runtime.uses_verification_shell(name):
+                offline = True
+                row["shell"] = ("Require shell for offline checks in a private Git snapshot. "
+                                "Python 3 standard library, only $TMPDIR writable.")
+            elif pilot and "shell" in row["tools"]:
+                native = True
+                row["shell"] = "Native shell."
+                if verification_shell.AVAILABLE and "workspace_write" in catalog[name]:
+                    offline = True
+                    row["shell"] += " Also offline verify_shell for writes with shell required."
+            agents.append(row)
+        environment = {}
+        if pilot and (offline or native) and (not self.scope or self.scope.snapshot):
+            learned = (learned_checks(self.engine.bind, self.project.id, self.project_path)
+                       if offline and rsi_enabled(self.project.context, self.engine.settings) else ())
+            environment = environment_doctor.preview(self.source, offline=offline, native=native, learned=learned)
+            environment["private_copy"] = "No .git history. Use review_paths for a top-level HEAD diff."
         return {
-            "agents": [
-                {"id": name, "access": catalog[name], "tools": list(self.engine.runtime.delegation_tools_for(name)),
-                 "profile": profiles.get(name, {}),
-                 **({"read_files": "Require read_files to read UTF-8 files by path in a private Git snapshot."}
-                    if self.engine.runtime.uses_mcp_reader(name) else {}),
-                 **({"shell": "Require shell for offline checks in a private Git snapshot. "
-                              "Python 3 standard library, only $TMPDIR writable."}
-                    if self.engine.runtime.uses_verification_shell(name) else {}),
-                 "recent_metrics": metrics.get(name, {})}
-                for name in sorted(profiles)
-            ],
+            "agents": agents,
+            **({"environment": environment} if environment else {}),
             "configured_timeout_limit_seconds": self.limit,
             "parent_remaining_seconds": (None if current.deadline is None
                                          else max(0, int(current.deadline - monotonic()))),
@@ -198,9 +230,12 @@ class DelegationTools:
     def _notices(self, context):
         # Claim on this caller's event loop before any I/O. A direct
         # result waiter already receives the entire outcome.
+        owner = (context.thread_id, context.turn_id)
+        waiting = {job.call["notification_group"] for (thread, turn, _), job in self.jobs.items()
+                   if (thread, turn) == owner and job.call.get("notification_group") and not job.task.done()}
         ready = []
         for (thread, turn, name), job in self.jobs.items():
-            if ((thread, turn) == (context.thread_id, context.turn_id)
+            if ((thread, turn) == owner and job.call.get("notification_group") not in waiting
                     and not job.announced and not job.collectors and not job.cancelling
                     and job.task.done() and not job.task.cancelled()):
                 job.announced = True
@@ -209,7 +244,9 @@ class DelegationTools:
 
     async def _notify_when_ready(self, job, context, current, send):
         await asyncio.wait({job.task})
-        if (job.announced or job.collectors or job.cancelling or job.task.cancelled()
+        # A cancelled or already collected last member can release the others.
+        skip = job.announced or job.collectors or job.cancelling or job.task.cancelled()
+        if ((not job.call.get("notification_group") and skip)
                 or self._recipient() != send):
             return
         try:
@@ -230,7 +267,7 @@ class DelegationTools:
             # lost. Do not replay or change the underlying job's result.
             logger.warning("MAC completion notice unavailable (%s)", type(exc).__name__)
 
-    async def _checked(self, batch, *, collecting=True):
+    async def _checked(self, batch, *, collecting=True, applied_patch_id=None):
         # Keep the raw tool cache intact for a fresh base check at collection.
         results = public_results(batch)
         response = {"results": results}
@@ -246,6 +283,9 @@ class DelegationTools:
                     for item in patches:
                         data = store.get_agent(self.project.id, item["task_name"]).result
                         previous = data.get("integration")
+                        if previous == "undone":
+                            item.update(application="undone", patch=None)
+                            continue
                         if "patch_target" not in data:
                             if previous == "needs_validation":
                                 previous = "legacy"
@@ -253,8 +293,14 @@ class DelegationTools:
                                 previous = "unconfirmed"
                         item["_receipt"] = {"patch_target": data.get("patch_target"),
                                             "integration": previous, "conflicts": data.get("conflicts")}
-            response["integration"] = await check_patches(self.source, patches)
-            await self.engine._record_patch_checks(self.project.id, patches)
+            patches = [item for item in patches if item["patch"]]
+            if patches:
+                response["integration"] = await check_patches(self.source, patches)
+                if applied_patch_id and len(patches) == 1 and patches[0].get("application") == "applied":
+                    patches[0]["_applied_patch_id"] = applied_patch_id
+                await self.engine._record_patch_checks(self.project.id, patches)
+            else:
+                response["integration"] = {"status": "undone"}
         response["success"] = all(item["success"] for item in results)
         return response
 
@@ -370,6 +416,9 @@ class DelegationTools:
             raise ValueError("Invalid patch receipt")
         with claim_writes(self.project_path, [call], current):
             outcome.update(await self._checked(raw))
+            if outcome["integration"]["status"] == "undone":
+                return {"task_name": call["task_name"], "success": False, "application": "undone",
+                        "error": "This patch has been undone. Do not reapply it."}
             if outcome["integration"]["status"] == "needs_validation":
                 # Recheck active caller and persisted scope after the async trial.
                 catalog = self.engine._delegation_catalog(self.project.id, context, current)
@@ -390,7 +439,7 @@ class DelegationTools:
                 written = await apply_reviewed(self.source, item["patch"], item["patch_base"], target)
                 # Git exit alone cannot confirm delivery. This also handles a
                 # previously applied patch whose reply was lost.
-                outcome.update(await self._checked(raw))
+                outcome.update(await self._checked(raw, applied_patch_id=patch_id if written else None))
                 if not written and outcome["integration"]["status"] == "needs_validation":
                     return {"task_name": call["task_name"], "success": False,
                             "application": "not_applied", "error": "Git could not apply the reviewed patch. "
@@ -404,11 +453,67 @@ class DelegationTools:
                                            "error": result.get("error") or
                                            "Application not confirmed. Check files and result before manual integration."})}
 
+    async def _undo(self, arguments, context, current, catalog):
+        from mac_system.agents.delegation_workspace import undo_reviewed
+
+        preview = arguments["action"] == "undo_preview"
+        required = {"action", "task_name"} if preview else {"action", "task_name", "patch_id"}
+        if self.scope is not None or arguments.keys() != required:
+            raise ValueError("Only the project lead can preview or undo a single applied task")
+        name = arguments["task_name"]
+        with Session(self.engine.bind) as session:
+            row = RootSessionStore(session).get_agent(self.project.id, name)
+            active = session.get(Project, self.project.id)
+            data = row.result if row else {}
+            origin = data.get("resume") or {}
+            if (not row or not active or Path(active.workspace_path).resolve() != self.project_path
+                    or row.access != "workspace_write" or "workspace_write" not in catalog.get(row.provider, ())
+                    or data.get("parent_agent_id") or data.get("cancelled")
+                    or origin.get("thread") != context.thread_id or origin.get("workspace") != str(self.project_path)
+                    or data.get("integration") not in ("applied", "applied_changed", "undone")
+                    or not data.get("patch") or not data.get("patch_target") or not data.get("patch_base")
+                    or set(data["patch_base"]) != set(data.get("write_paths", ()))
+                    or data.get("applied_patch_id") != patch_identity(row.id, data)):
+                raise ValueError("No matching MAC-applied patch for this project, workspace and lead session")
+            receipt = {"task_name": name, "patch_id": data["applied_patch_id"],
+                       "changed_files": sorted(data["patch_target"])}
+            key = (context.thread_id, context.turn_id, name)
+            if preview:
+                self.undo_previews[key] = receipt["patch_id"]
+                return {**receipt, "application": data["integration"], "preview": True}
+            if arguments["patch_id"] != receipt["patch_id"]:
+                raise ValueError("Undo receipt mismatch")
+            if data["integration"] == "undone":
+                return {**receipt, "success": True, "application": "already_undone"}
+            if self.undo_previews.get(key) != receipt["patch_id"]:
+                raise ValueError("Use undo_preview in this turn before undo")
+            reservation = row.id
+        claim = {"write_paths": data["write_paths"], "claim_id": uuid4().hex}
+        with claim_writes(self.project_path, [claim], current):
+            outcome = await undo_reviewed(self.source, data["patch"], data["patch_base"], data["patch_target"])
+            if outcome["status"] not in ("undone", "already_undone"):
+                return {**receipt, "success": False, "application": "conflict",
+                        "conflicts": outcome["conflicts"], "error": "Undo not confirmed. Check current files."}
+            with Session(self.engine.bind) as session:
+                row = session.get(AgentSession, reservation)
+                if not row or row.result != data:
+                    raise ValueError("Files restored but receipt changed. Recheck before continuing.")
+                row.status = "completed"
+                row.latest_message = "已撤销该任务的补丁"
+                row.result = {**data, "integration": "undone", "success": True, "error": None,
+                              "conflicts": [], "conflict_reason": None, "undo_turn": context.turn_id}
+                session.commit()
+        return {**receipt, "success": True, "application": outcome["status"]}
+
     async def _dispatch(self, arguments, context):
         jsonschema.validate(arguments, self.schema)
         current = self._current_scope()
         catalog = self.engine._delegation_catalog(self.project.id, context, current)
         action = arguments.get("action")
+        if "notify_when" in arguments and action != "start":
+            raise ValueError("Only action=start accepts notify_when")
+        if action in ("undo_preview", "undo"):
+            return await self._undo(arguments, context, current, catalog)
         owner = (context.thread_id, context.turn_id)
         grouped = "task_names" in arguments
         if "patch_offset" in arguments and (
@@ -423,7 +528,7 @@ class DelegationTools:
                 raise ValueError("Unknown task_name for this caller and turn")
             return await self._apply_job(job, current, context, arguments["patch_id"])
         if "patch_id" in arguments or ("summary_only" in arguments and action != "result"):
-            raise ValueError("Only apply accepts patch_id and only result accepts summary_only")
+            raise ValueError("Only apply or undo accepts patch_id and only result accepts summary_only")
         if grouped and (action != "result" or arguments.keys() - {"action", "task_names", "summary_only"}):
             raise ValueError("Use task_names only with action=result and no other arguments.")
         if action in ("status", "result", "cancel"):
@@ -463,9 +568,10 @@ class DelegationTools:
                     job.collectors -= 1
         if "tasks" not in arguments or "task_name" in arguments or "wait_seconds" in arguments:
             raise ValueError("Supply tasks to start a batch")
-        return await self._start(arguments["tasks"], context, current, catalog, action)
+        return await self._start(arguments["tasks"], context, current, catalog, action,
+                                 arguments.get("notify_when", "each"))
 
-    async def _start(self, tasks, context, current, catalog, action):
+    async def _start(self, tasks, context, current, catalog, action, notify_when):
         owner = (context.thread_id, context.turn_id)
         names = [task["task_name"] for task in tasks]
         if len(set(names)) != len(names):
@@ -485,6 +591,11 @@ class DelegationTools:
         batch = self._check_batch(calls, owner, current)
         if action is None:
             return await self._run_synchronous(calls, context, current, batch, existing)
+        if notify_when == "all":
+            # Nested submissions share a budget, but not each other's completion condition.
+            group = uuid4().hex
+            for call in calls:
+                call["notification_group"] = group
         return self._start_background(calls, context, current)
 
     @staticmethod
@@ -511,6 +622,7 @@ class DelegationTools:
             raise ValueError("Cannot delegate an ancestor's task unchanged")
         paths = self._assigned_paths(task["assignee"], task["access"], task.get("write_paths", []), catalog, current)
         inherited_tools = []
+        review_paths = task.get("review_paths")
         requested_model = task.get("model")
         if previous := task.get("retry_of"):
             prior = self.jobs.get((*owner, previous))
@@ -520,9 +632,17 @@ class DelegationTools:
                     or (await self._inspect_job(prior, current, "status", 0))["status"] != "failed"):
                 raise ValueError("retry_of must reference your failed job with the same access and files")
             inherited_tools = prior.call["requires"]
+            if prior.call.get("review_paths"):
+                review_paths = review_paths or prior.call["review_paths"]
+                if set(review_paths) != set(prior.call["review_paths"]):
+                    raise ValueError("A retry must keep the same review paths")
             if requested_model is None and prior.call["provider"] == task["assignee"]:
                 requested_model = prior.call.get("model")
         requires = task.get("requires", inherited_tools)
+        if review_paths:
+            if self.scope or task["access"] != "read_only" or "read_files" not in requires:
+                raise ValueError("review_paths requires a top-level read_only task with read_files")
+            review_paths = normalize_write_paths(review_paths)
         model = self._checked_model(task["assignee"], requested_model, requires)
         if (previous and is_free_worker(prior.call["provider"], prior.call.get("model"))
                 and not is_free_worker(task["assignee"], model)):
@@ -532,6 +652,7 @@ class DelegationTools:
             **({"model": model} if model else {}),
             "write_paths": paths, "claim_id": uuid4().hex,
             "requires": requires,
+            **({"review_paths": review_paths} if review_paths else {}),
             **({"retry_of": previous} if previous else {}),
             **{k: task[k] for k in ("task_name", "message", "access", "timeout_seconds")},
         }
@@ -672,7 +793,8 @@ class DelegationTools:
         if recovery:
             self._bind_recovery(recovery)
         tools = [
-            DynamicTool("list_agents", "List teammates, access, local tools ([] means text only) and recent outcomes. "
+            DynamicTool("list_agents", "List teammates, access, local tools ([] means text only), environment hints "
+                        "and recent outcomes. PATH checks do not guarantee execution. "
                         "Use the user's specified assignee without substitution. Otherwise choose "
                         "an available assignee before calling delegate_tasks.",
                         {"type": "object", "properties": {}, "additionalProperties": False},
@@ -681,12 +803,16 @@ class DelegationTools:
                         "Each top-level batch shares its limit with descendants. Check list_agents for "
                         "remaining_tasks_in_batch (null means unlimited). Independent batches can overlap. "
                         "Completion notices arrive in the active turn or on the next MAC reply as indicated. "
+                        "Use notify_when=all for a shared dependency. Check individual results before continuing. "
                         "Work in parallel without polling. Group ready results with action=result and task_names. "
                         "Use action=status, result or cancel with one task_name from this caller. "
                         "For patch_chunk, read each next_patch_offset with action=result, task_name and "
                         "patch_offset until null. "
                         "After reviewing the complete diff, use action=apply with task_name and patch_id if provided. "
                         "It confirms application, not tests. Never echo the diff into a command. "
+                        "Only on explicit user request, the project lead may undo a MAC-applied patch in this "
+                        "session across turns. Use undo_preview with task_name, check changed_files, then undo "
+                        "with task_name and the returned patch_id. Stop on conflict. "
                         "When retrying a failed job, link the new task with retry_of. "
                         "Only result accepts wait_seconds (0–30, default 0). Collect before finishing "
                         "or outstanding tasks are cancelled. Omitting action waits for the whole batch. "
@@ -716,8 +842,18 @@ class DelegationTools:
             from mac_system.agents.verification_shell import verify_shell
 
             async def verify(arguments, context):
-                self.engine._delegation_catalog(self.project.id, context, scope)
-                result = await verify_shell(scope.snapshot.path, arguments["command"], scope.deadline - monotonic())
+                try:
+                    self.engine._delegation_catalog(self.project.id, context, scope)
+                    result = await verify_shell(scope.snapshot.path, arguments["command"], scope.deadline - monotonic())
+                except Exception:
+                    if scope.learn_environment:
+                        scope.verification_counts["errors"] += 1
+                    raise
+                if scope.learn_environment:
+                    scope.verification_counts["passed" if result["exit_code"] == 0 else "failed"] += 1
+                    missing = environment_doctor.missing_dependency(arguments["command"], result)
+                    if missing:
+                        scope.missing_dependencies.add(missing)
                 return {**result, **self._notices(context)}
 
             tools.append(DynamicTool(

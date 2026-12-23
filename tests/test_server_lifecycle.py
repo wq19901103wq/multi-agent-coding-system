@@ -428,7 +428,7 @@ def test_run_server_uses_selected_venv_and_host(tmp_path, venv_name, host):
     configuration = "MCS_PORT=18081\n" + (f"MCS_HOST={host}\n" if host else "")
     (tmp_path / ".env").write_text(configuration)
     env = {key: value for key, value in os.environ.items()
-           if key not in {"BASH_ENV", "MCS_HOST", "MCS_PORT"}}
+           if key not in {"BASH_ENV", "MCS_HOST", "MCS_PORT", "MAC_RELEASE_DIR"}}
     result = subprocess.run(["bash", str(scripts / source.name)], env=env,
                             capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stderr
@@ -436,3 +436,36 @@ def test_run_server_uses_selected_venv_and_host(tmp_path, venv_name, host):
     assert arguments[arguments.index("--host") + 1] == (host or "127.0.0.1")
     assert arguments[arguments.index("--port") + 1] == "18081"
     assert "--reload" not in arguments
+
+
+@pytest.mark.parametrize("missing", [None, "source", "config"])
+def test_run_server_explicit_release_keeps_sources_and_config_together(tmp_path, missing):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    script = scripts / "run_server.sh"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / script.name, script)
+    runtime = tmp_path / ".venv/bin"
+    runtime.mkdir(parents=True)
+    (runtime / "activate").touch()
+    uvicorn = runtime / "uvicorn"
+    uvicorn.write_text('#!/bin/bash\necho "$PYTHONPATH"\necho "$AGENT_CONFIG_PATH"\n')
+    uvicorn.chmod(0o755)
+    (tmp_path / ".env").write_text("AGENT_CONFIG_PATH=local.json\n")
+    (tmp_path / ".mac").mkdir()
+    (tmp_path / ".mac/server.env").write_text('MAC_RELEASE_DIR="$PROJECT_ROOT/test release"\n')
+    release = tmp_path / "test release"
+    main = release / "src/mac_system/api/main.py"
+    main.parent.mkdir(parents=True)
+    if missing != "source":
+        main.touch()
+    config = release / "agent_config.json"
+    if missing != "config":
+        config.write_text("{}")
+    result = subprocess.run(["bash", str(script)], text=True, capture_output=True, timeout=5,
+                            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "PYTHONPATH": "old"})
+    if missing:
+        assert result.returncode != 0 and not result.stdout
+        assert "Incomplete MAC release" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [f"{release}/src:old", str(config)]

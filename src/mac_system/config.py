@@ -47,7 +47,9 @@ class Settings(BaseSettings):
     mcs_port: int = Field(default=18080, alias="MCS_PORT")
     database_url: str = Field(default="sqlite:///./mac_system.db", alias="DATABASE_URL")
     projects_dir: Path = Field(default=Path("./projects"), alias="PROJECTS_DIR")
+    manifest_pilot_project: str = Field(default="", alias="MAC_MANIFEST_PILOT_PROJECT")
     agent_config_path: Path = Field(default=Path("./agent_config.json"), alias="AGENT_CONFIG_PATH")
+    environment_learning: bool = Field(default=True, alias="MAC_ENVIRONMENT_LEARNING")
     secret_store_path: Path = Field(
         default=Path("./.mac-secrets.json"), alias="MAC_SECRET_STORE_PATH"
     )

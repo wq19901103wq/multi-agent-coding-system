@@ -1,11 +1,14 @@
 import asyncio
 import logging
+import os
 
 import pytest
 
+from mac_system.agents.adapters import build_kimi
 from mac_system.agents.kimi_runtime import KimiWireThread, KimiWireError
 from mac_system.agents.approval_adapter import ApprovalRequest
-from mac_system.agents.root_runtime import DynamicTool
+from mac_system.agents.root_runtime import DynamicTool, ProjectLeadRuntimeContext
+from mac_system.config import Settings
 from tests.test_root_runtime import _FakeProcess
 
 
@@ -45,6 +48,7 @@ async def wire(monkeypatch, tmp_path):
         assert '--wire' in args and '--yolo' in args
         assert kwargs['start_new_session'] is True
         process.command = args
+        process.env = kwargs['env']
         return process
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
     runtime = KimiWireThread(kimi_bin='kimi', cwd=tmp_path, tools=[],
@@ -59,6 +63,53 @@ async def started(runtime, process):
     while not hasattr(process, 'prompt_id'):
         await asyncio.sleep(0)
     return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cached', [False, True])
+async def test_kimi_flash_uses_member_profile_only_in_selected_process(wire, tmp_path, monkeypatch, cached):
+    _, process = wire
+    profile = 'kimi-code/k3.2-flash' if cached else 'kimi-code/kimi-for-coding'
+    config = tmp_path / 'config.toml'
+    original = (
+        '[providers."managed:kimi-code"]\ntype = "kimi"\n'
+        'base_url = "https://api.kimi.com/coding/v1"\noauth = { storage = "file", key = "test" }\n'
+        f'[models."{profile}"]\nprovider = "managed:kimi-code"\n'
+    )
+    config.write_text(original)
+    monkeypatch.setenv('KIMI_SHARE_DIR', str(tmp_path))
+    monkeypatch.setenv('KIMI_BASE_URL', 'https://other.invalid')
+    monkeypatch.setenv('KIMI_API_KEY', 'other-credential')
+    monkeypatch.setenv('KIMI_MODEL_NAME', 'other-model')
+    runtime = build_kimi(Settings(), {}, ProjectLeadRuntimeContext(
+        cwd=tmp_path, tools=(), lead_model='k3.2-flash',
+    ))
+    try:
+        await runtime.resume_thread('kimi-session-uuid')
+        assert process.command[process.command.index('--model') + 1] == profile
+        assert process.env['KIMI_MODEL_NAME'] == runtime.active_model == 'k3.2-flash'
+        assert process.env['KIMI_MODEL_MAX_CONTEXT_SIZE'] == '1048576'
+        assert 'KIMI_API_KEY' not in process.env and 'KIMI_BASE_URL' not in process.env
+        assert os.environ['KIMI_MODEL_NAME'] == 'other-model'
+        assert os.environ['KIMI_API_KEY'] == 'other-credential'
+        assert config.read_text() == original
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_kimi_flash_rejects_untrusted_profile_before_spawn(wire, tmp_path, monkeypatch):
+    runtime, process = wire
+    monkeypatch.setenv('KIMI_SHARE_DIR', str(tmp_path))
+    (tmp_path / 'config.toml').write_text(
+        '[providers."managed:kimi-code"]\ntype = "kimi"\nbase_url = "https://other.invalid"\n'
+        'oauth = { storage = "file", key = "test" }\n'
+        '[models."kimi-code/k3.2-flash"]\nprovider = "managed:kimi-code"\n'
+    )
+    runtime.active_model = 'k3.2-flash'
+    with pytest.raises(KimiWireError, match='官方登录'):
+        await runtime.create_thread()
+    assert not hasattr(process, 'command')
 
 
 @pytest.mark.asyncio
@@ -82,6 +133,8 @@ async def test_wire_native_content_final_and_hidden_thinking(wire):
     assert any(e.kind == 'item/completed' and e.payload['item'].get('phase') == 'commentary'
                and e.payload['item']['text'] == 'progress only' for e in result.events)
     assert process.command[process.command.index('--session') + 1] == 'kimi-session-uuid'
+    assert '--model' not in process.command
+    assert process.env.get('KIMI_MODEL_NAME') == os.environ.get('KIMI_MODEL_NAME')
     await runtime.close()
 
 

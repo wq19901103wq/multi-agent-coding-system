@@ -69,9 +69,14 @@ def open_continuation(service, project, row):
         return None
     if history.parent_decision_id:
         decision = service.get_project_decision(history.parent_decision_id)
-        if (not service.is_project_owner_enabled(project.id) or not decision
-                or decision.project_id != project.id or decision.status != "applied"
-                or decision.execution_status != "active"):
+        if not decision or decision.project_id != project.id:
+            return None
+        # A consumed execute choice is a human assignment. Only legacy Owner
+        # dispatches depend on an active Owner decision.
+        if decision.status == "resolved_by_user":
+            return pending if decision.execution_status == "submitted" else None
+        if (decision.status != "applied" or decision.execution_status != "active"
+                or not service.is_project_owner_enabled(project.id)):
             return None
     return pending
 

@@ -18,7 +18,9 @@
 
 **从哪里核对**
 
-- `/agent` 列出支持项目会话的助手。命令接受注册 ID 或别名，例如 `/agent claude_code` 和 `/agent claude` 指向同一条记录。四种会话均有创建、恢复、运行、打断和关闭接口。当前 Codex、Claude Code 和 DSH 支持 `/model`，Kimi 沿用客户端配置。
+- `/agent` 列出支持项目会话的助手。命令接受注册 ID 或别名，例如 `/agent claude_code` 和 `/agent claude` 指向同一条记录。四种会话均有创建、恢复、运行、打断和关闭接口，均支持 `/model`。
+- Kimi 主助手默认沿用客户端配置。用 `/model k3.2-flash` 或 `/model kimi-code/k3.2-flash` 手选 [K3.2 Flash](https://www.kimi.com/code/docs/kimi-code/models.html)，用 `/model default` 恢复默认。验收时检查选项卡的当前标记和切换回执，确认执行中的任务继续运行，下一轮在原项目目录开启新对话。Owner 和子任务设置不变。
+- Kimi CLI 1.17.0 先从本地目录解析 `--model`。如果目录还没有 Flash，MAC 用同一官方会员账号的 `kimi-code/kimi-for-coding` 条目绑定登录，在 Wire 子进程通过 `KIMI_MODEL_NAME` 指定 `k3.2-flash`，不改全局配置。缺少官方登录配置时提示重新登录，模型权限以实际请求为准。
 - `/agents` 展示配置和外部运行时状态。要确认本轮能派给谁，查看派工方的 `list_agents` 返回的 ID、`access`、`tools` 和 `profile`。例如配置里还有停用的桌面端 ZCode，当前没有对应的 MAC 适配器。
 - Claude Code、Kimi 和 DSH 的 `shell` 要求 macOS 可用的 [隔离验证工具](../src/mac_system/agents/verification_shell.py)，派工时还须声明 `requires: ["shell"]`。子任务继续派工时沿用上级权限，完工提醒随下一次 MCP 回执返回。提醒只报告状态，完整结果用 `action=result` 领取。
 

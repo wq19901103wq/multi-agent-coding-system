@@ -183,22 +183,22 @@ class RootSessionStore:
         handoff = row.provider_handoff
         if not handoff:
             return True
-        return (
-            row.provider == HANDOFF_SOURCE
-            and provider == HANDOFF_TARGET
-            and (
-                handoff.get("to_provider") == HANDOFF_TARGET
-                or (
-                    handoff.get("from_provider") == HANDOFF_TARGET
-                    and handoff.get("to_provider") == HANDOFF_SOURCE
-                    and handoff.get("status") == "completed"
-                )
-            )
+        if row.provider != HANDOFF_SOURCE or provider != HANDOFF_TARGET:
+            return False
+        old_round = handoff.get("round_id")
+        if old_round and old_round == row.active_history_round_id:
+            return False
+        if handoff.get("to_provider") != row.provider:
+            return handoff.get("to_provider") == provider
+        # Only retire a failed transfer when both round IDs prove it is history.
+        return handoff.get("status") == "completed" or bool(
+            old_round and row.active_history_round_id
+            and handoff.get("status") in {"failed", "interrupted"}
         )
 
     def prepare_provider_handoff(
         self, project_id: str, *, provider: str, thread_id: str,
-        reason: str, public_context: str, quota_failover: dict | None = None,
+        reason: str, public_context: str,
     ) -> RootAgentSession:
         """Commit target identity + public handoff before starting its process.
 
@@ -222,6 +222,7 @@ class RootSessionStore:
             "from_thread_id": row.native_thread_id, "to_provider": provider,
             "to_thread_id": thread_id, "reason": reason,
             "public_context": public_context, "status": "pending",
+            "round_id": row.active_history_round_id,
         }
         row.provider = provider
         row.native_thread_id = thread_id
@@ -231,16 +232,9 @@ class RootSessionStore:
         project = self.session.get(Project, project_id)
         # Commit both provider fields with the target thread. A restart
         # between those writes used to leave the old provider pinned.
-        context = {**(project.context or {}), "project_lead_provider": provider}
-        if context.get("execution_provider") or quota_failover:
-            context["execution_provider"] = provider
-        if quota_failover:
-            context["quota_failover"] = quota_failover
-            self.session.add(EventLog(
-                project_id=project_id, level="WARNING", message="Temporary quota failover to Kimi",
-                meta={**quota_failover, "to_provider": provider},
-            ))
-        project.context = context
+        project.context = {
+            **(project.context or {}), "project_lead_provider": provider, "execution_provider": provider,
+        }
         project.execution_status = "running"
         if row.active_history_round_id:
             history = self.session.get(ProjectHistoryRound, row.active_history_round_id)
@@ -269,8 +263,6 @@ class RootSessionStore:
                     )
                     .values(status="cancelled", updated_at=_now())
                 )
-            if row.provider_handoff.get("restore"):
-                row.provider_handoff = None
             if commit:
                 self.session.commit()
 

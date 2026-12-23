@@ -30,6 +30,7 @@ def settings(**overrides):
         "ANTHROPIC_AUTH_TOKEN": "old-test-token",
         "ANTHROPIC_API_KEY": "old-test-key",
         "VOLCENGINE_API_KEY": "ark-test-key",
+        "OPENROUTER_KEY_FILE": None,
         **overrides,
     })
 
@@ -60,11 +61,11 @@ def test_dsh_automatic_handoff_requires_key_or_native_credentials(tmp_path):
 
     config = settings(DEEPSEEK_API_KEY=None, DSH_HOME=tmp_path, VOLCENGINE_API_KEY=None)
     def route():
-        return quota_fallback(config, "kimi_code", {"dsh"}, {}, lambda *_: False)
+        return quota_fallback(config, "kimi_code", {"dsh"}, lambda *_: False)
 
     assert route() is None
     (tmp_path / ".credentials.yaml").write_text("fixture: true")
-    assert route()[:2] == ("dsh", "deepseek")
+    assert route() == ("dsh", "deepseek-flash")
 
 
 def test_official_credentials_never_reuse_other_channel_key():
@@ -101,7 +102,7 @@ def test_channel_switch_does_not_forward_a_foreign_credential(root_context, over
         with pytest.raises(RuntimeError, match="独立的官方凭据"):
             ds_model_runtime(config, provider, "deepseek-flash")
         assert ds_model_runtime(config, provider, "volcengine-flash")[0] == "deepseek-v4-flash"
-    assert quota_fallback(config, "kimi_code", {"claude_code", "dsh"}, {}, unavailable) is None
+    assert quota_fallback(config, "kimi_code", {"claude_code", "dsh"}, unavailable) is None
     lines = [line for line in status_lines(session, config) if "（官方）" in line]
     assert len(lines) == 2 and all("暂不可用" in line and "test-key" not in line for line in lines)
 
@@ -308,8 +309,8 @@ async def test_kimi_quota_failure_auto_switches_provider_and_retries_turn(root_c
     context = session.get(Project, "proj-root").context
     assert context["execution_provider"] == "claude_code"
     assert read_ds_selection(context, "claude_code") == ("deepseek", "flash")
-    assert context["quota_failover"]["original_provider"] == "kimi_code"
-    assert any("Temporary quota takeover" in (row.message or "")
+    assert "quota_failover" not in context
+    assert any(row.message == "Quota takeover" and row.meta["from_provider"] == "kimi_code"
                for row in session.exec(select(EventLog).where(EventLog.project_id == "proj-root")))
 
 
@@ -432,10 +433,40 @@ async def test_quota_failure_auto_switches_channel_and_retries_turn(root_context
     assert result.status == "completed"
     assert runtime.run_turn.await_count == 2
     assert read_ds_selection(session.get(Project, "proj-root").context, "claude_code") == ("volcengine", "flash")
-    assert "lead_model_claude_code" not in session.get(Project, "proj-root").context
+    assert "lead_model_claude_code" not in project.context
+    assert "quota_failover" not in project.context
     assert engine.store.ensure("proj-root").native_thread_id is None
     assert any("quota" in (row.message or "").lower()
                for row in session.exec(select(EventLog).where(EventLog.project_id == "proj-root")))
+
+
+@pytest.mark.asyncio
+async def test_saved_channel_survives_legacy_return_marker_and_recovery(root_context, monkeypatch):
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine = root_context
+    engine.settings = settings()
+    project = session.get(Project, "proj-root")
+    project.context = write_ds_selection({
+        **project.context, "execution_provider": "claude_code",
+        "quota_failover": {
+            "original_provider": "claude_code", "temporary_provider": "claude_code",
+            "original_channel": "deepseek", "original_choice": "deepseek-pro",
+        },
+    }, "claude_code", "volcengine", "flash")
+    engine.store.ensure(project.id, provider="claude_code")
+    engine.store.set_native_thread(project.id, "working-thread")
+    record_backend_status(session, "claude_code", "deepseek", "ok")
+    session.expire_all()
+    runtime = AsyncMock(thread_id="working-thread", active_model="deepseek-v4-flash")
+    runtime.run_turn.return_value = TurnResult("working-thread", "turn-3", "completed", "完成", ())
+    monkeypatch.setattr(engine, "_root_thread", AsyncMock(return_value=runtime))
+    engine._turn_timings[project.id] = root._TurnTiming(scheduled=0.0, run_started=0.0)
+    progress = root._ProgressState(0.0, 0.0, project.updated_at, "")
+    await engine._run_with_failover(project, "继续", progress)
+    runtime.run_turn.assert_awaited_once()
+    assert read_ds_selection(project.context, "claude_code") == ("volcengine", "flash")
+    assert engine.store.ensure(project.id).native_thread_id == "working-thread"
 
 
 @pytest.mark.asyncio

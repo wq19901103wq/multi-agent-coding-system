@@ -80,7 +80,7 @@ from mac_system.models import (
     RootAgentSession,
 )
 
-from mac_system.api import admin_routes, feishu_routes, workflow_routes
+from mac_system.api import admin_routes, feishu_routes, manifest_routes, workflow_routes
 from mac_system.api.dependencies import (
     _build_orchestrator,
     get_orchestrator,
@@ -972,9 +972,21 @@ async def lifespan(app: FastAPI):
             "Scheduled %s interrupted Project Owner review(s) for continuation",
             len(owner_review_jobs),
         )
+    manifest_monitor = None
+    if settings.manifest_pilot_project:
+        from mac_system.core import manifest_jobs
+
+        path = manifest_jobs.database(settings.database_url)
+        manifest_jobs.initialize(path)
+        manifest_monitor = asyncio.create_task(
+            manifest_jobs.monitor(path, settings.manifest_pilot_project), name="manifest-monitor"
+        )
     try:
         yield
     finally:
+        if manifest_monitor:
+            manifest_monitor.cancel()
+            await asyncio.gather(manifest_monitor, return_exceptions=True)
         if inbox_task:
             inbox_task.cancel()
             await asyncio.gather(inbox_task, return_exceptions=True)
@@ -1018,6 +1030,7 @@ app = FastAPI(title="MAC System API", lifespan=lifespan)
 app.include_router(feishu_routes.router)
 app.include_router(admin_routes.router)
 app.include_router(workflow_routes.router)
+app.include_router(manifest_routes.router)
 
 
 @app.get("/health")

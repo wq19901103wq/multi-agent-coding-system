@@ -7,8 +7,10 @@ import hashlib
 import json
 import threading
 import unicodedata
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from math import ceil
 from pathlib import Path
 from time import monotonic, time
@@ -35,6 +37,12 @@ if TYPE_CHECKING:
 
 DEFAULT_BATCH_LIMIT = 8
 BATCH_LIMIT_KEY = "delegation_batch_limit"
+RSI_KEY = "harness_rsi"
+
+
+def rsi_enabled(context: dict | None, settings) -> bool:
+    """Opt in per project. The process setting can only restrict learning."""
+    return (context or {}).get(RSI_KEY) is True and settings.environment_learning
 
 
 def delegation_batch_limit(context: dict | None) -> int | None:
@@ -88,6 +96,47 @@ class DispatchScope:
     deadline: float | None = None
     verify_shell: bool = False
     read_files: bool = False
+    # Per execution, including nested jobs. Never share observations through the batch budget.
+    missing_dependencies: set[str] = field(default_factory=set, compare=False)
+    verification_counts: Counter[str] = field(default_factory=Counter, compare=False)
+    learn_environment: bool = False
+
+
+def environment_scope(workspace: Path) -> str:
+    return hashlib.sha256(str(workspace.resolve()).encode()).hexdigest()
+
+
+def recent_failures(bind, project_id: str, workspace: Path) -> dict[str, bool]:
+    """Active checks mapped to whether the latest observed failure followed a warning."""
+    scope = environment_scope(workspace)
+    # Other workspaces and text-only jobs must not displace this workspace's checks.
+    with Session(bind) as session:
+        rows = session.exec(select(
+            AgentSession.result[("environment", "verify_shell", "feedback")],
+        ).where(
+            AgentSession.project_id == project_id, AgentSession.status.in_(("completed", "failed", "conflict")),
+            AgentSession.created_at >= datetime.utcnow() - timedelta(days=7),
+            AgentSession.result["environment_scope"].as_string() == scope,
+            func.json_type(AgentSession.result, "$.environment.verify_shell") == "object",
+        ).order_by(AgentSession.created_at.desc(), AgentSession.id.desc()).limit(20)).all()
+    checks = {}
+    for event in rows:
+        if not isinstance(event, dict):
+            continue
+        repeated = event.get("repeated_after_warning")
+        if not isinstance(repeated, list):
+            repeated = []
+        for key in ("observed_missing", "resolved"):
+            names = event.get(key)
+            if isinstance(names, list):
+                for name in names:
+                    if isinstance(name, str):
+                        checks.setdefault(name, name in repeated if key == "observed_missing" else None)
+    return {name: warned for name, warned in checks.items() if warned is not None}
+
+
+def learned_checks(bind, project_id: str, workspace: Path) -> tuple[str, ...]:
+    return tuple(recent_failures(bind, project_id, workspace))
 
 
 def recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
@@ -99,7 +148,7 @@ def recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
         # A restarted worker lost its private copy. Its old receipts refer to that copy.
         if (not fresh_copy and row.access == "workspace_write" and data.get("patch_target")
                 and data.get("patch") and (row.status, state) in (
-                    ("completed", "applied"), ("conflict", "applied_changed"))):
+                    ("completed", "applied"), ("completed", "undone"), ("conflict", "applied_changed"))):
             confirmed.append((row.task_name, state))
         elif (not fresh_copy and row.access == "read_only" and row.status == "completed"
               and data.get("success") is True and data.get("message") and not data.get("error")):
@@ -117,7 +166,7 @@ def recovery_job_prompt(rows: list[AgentSession], *, fresh_copy: bool) -> str:
                    "action=result before proceeding. Never infer approval from completion: "
                    + json.dumps(available, ensure_ascii=False))
     if confirmed:
-        prompt += (" Previously applied patches (name, last check). Do not replay. "
+        prompt += (" Applied or undone patches (name, last check). Do not replay. "
                    "Review current files for applied_changed and verify combined changes. "
                    "Fetch details by name only if needed: " + json.dumps(confirmed, ensure_ascii=False))
     return prompt
@@ -144,6 +193,18 @@ def restart_dispatch_budget(saved: dict, requested: int, limit: int, parent_dead
     return renewed
 
 
+def patch_identity(reservation, item):
+    # Bind the exact bytes and file baseline to this caller's reservation.
+    payload = [reservation, item["patch_base"]]
+    data = item["patch"].encode()
+    if len(data) <= INLINE_PATCH_BYTES:
+        # Preserve existing receipt IDs, including across an upgrade.
+        return hashlib.sha256(json.dumps([*payload, item["patch"]], sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
+    digest.update(data)
+    return digest.hexdigest()
+
+
 @dataclass
 class DispatchJob:
     call_id: str
@@ -157,15 +218,7 @@ class DispatchJob:
     reviewed_chars: int = 0
 
     def patch_id(self, item):
-        # Bind the exact bytes and file baseline to this caller's reservation.
-        payload = [self.call["reservation"], item["patch_base"]]
-        data = item["patch"].encode()
-        if len(data) <= INLINE_PATCH_BYTES:
-            # Preserve existing receipt IDs, including across an upgrade.
-            return hashlib.sha256(json.dumps([*payload, item["patch"]], sort_keys=True).encode()).hexdigest()
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
-        digest.update(data)
-        return digest.hexdigest()
+        return patch_identity(self.call["reservation"], item)
 
     def offer_patch(self, item, *, summary_only=False):
         patch_id = self.patch_id(item)
@@ -281,6 +334,8 @@ def public_results(batch):
         {"assignee": item["provider"], **{k: item.get(k) for k in (
             "task_name", "success", "message", "message_truncated", "error", "patch")},
          **({"model": item["model"]} if item.get("model") else {}),
+         **({"environment": item["environment"]} if item.get("environment") else {}),
+         **({"review": item["review"]} if item.get("review") else {}),
          **({"delivery": item["delivery"], "execution_success": True,
              "empty_files": item.get("empty_files", [])} if item.get("delivery") else {}),
          **({"patch_base": item.get("patch_base")} if item.get("patch") else {})}
@@ -312,7 +367,8 @@ def reserve_jobs(session: Session, project_id: str, project_path: Path, context:
                 **({"retry_of": call["retry_of"]} if call.get("retry_of") else {}),
                 "resume": {"round": root.active_history_round_id, "thread": context.thread_id,
                            "workspace": str(project_path), "started": started, "expires": started + seconds,
-                           "attempt": 0, "requires": call["requires"]},
+                           "attempt": 0, "requires": call["requires"],
+                           **{k: call[k] for k in ("review_paths", "notification_group") if k in call}},
             }))
     session.commit()
 
@@ -347,6 +403,7 @@ def restored_call(row: AgentSession) -> dict:
                 message=row.objective, selection_reason=data["selection_reason"],
                 write_paths=data["write_paths"], timeout_seconds=data["timeout_seconds"],
                 requires=saved.get("requires", []), claim_id=uuid4().hex, reservation=row.id)
+    call.update({k: saved[k] for k in ("review_paths", "notification_group") if k in saved})
     if data.get("model"):
         call["model"] = data["model"]
     return call
@@ -394,7 +451,10 @@ def finished_job(row: AgentSession, call: dict, call_id: str, error: str | None)
            "task_name": row.task_name, "message": compact_text(message, limit=8000) or "",
            "message_truncated": len(message) > 8000, "error": None if success else error}]}
     outcome = {"success": success, "results": public_results(raw)}
-    if row.status == "conflict":
+    if data.get("integration") == "undone":
+        outcome["results"][0].update(patch=None, application="undone")
+        outcome["integration"] = {"status": "undone"}
+    elif row.status == "conflict":
         item = outcome["results"][0]
         item.update(patch=None, conflict_reason=data.get("conflict_reason"),
                     conflicts=data.get("conflicts", []))

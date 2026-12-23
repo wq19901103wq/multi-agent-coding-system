@@ -10,7 +10,7 @@ from mac_system.agents.ds_models import (
     parse_ds_choice, read_ds_selection, selection_to_choice, write_ds_selection,
 )
 from mac_system.agents.dsh_runtime import DshACPThread
-from mac_system.agents.kimi_runtime import KimiWireThread
+from mac_system.agents.kimi_runtime import KIMI_FLASH, KimiWireThread
 from mac_system.agents.codex_runtime import CodexAppServerThread
 
 
@@ -39,12 +39,19 @@ def selected_model(provider, context):
 
 
 async def lead_models(settings, provider, cwd):
+    if provider == KimiWireThread.provider_id:
+        return [{"model": KIMI_FLASH, "displayName": "Kimi K3.2 Flash",
+                 "description": "适合日常编程，支持 1M 上下文，使用 Kimi Code 会员额度。"}]
     if provider in DS_PROVIDERS:
         models = ds_model_catalog(settings)
         if provider == "claude_code" and openrouter.read_key(settings):
             models.extend({
                 "model": f"openrouter-{alias}", "displayName": f"OpenRouter · {name}",
-                "description": "免费入口，可能限流。主助手手动选择，不自动切到付费渠道。",
+                "description": (
+                    "免费入口，可能限流。主助手手动选择，不自动切到付费渠道。"
+                    if alias in openrouter.FREE_MODELS else
+                    "付费入口，按量计费。主助手手动选择，不自动切换渠道。"
+                ),
             } for alias, name in openrouter.MODELS.items())
         return models
     if provider == CodexAppServerThread.provider_id:
@@ -57,7 +64,7 @@ def changed_model_context(settings, provider, context, choice):
     old = selected_model(provider, context)
     updated = dict(context or {})
     if choice and choice.startswith("openrouter-") and provider != "claude_code":
-        raise RuntimeError("请先切换到 Claude Code 再选择 OpenRouter 免费模型。")
+        raise RuntimeError("请先切换到 Claude Code 再选择 OpenRouter 模型。")
     if provider in DS_PROVIDERS:
         selection = parse_ds_choice(choice) if choice else (None, None)
         if selection is None:
@@ -67,7 +74,10 @@ def changed_model_context(settings, provider, context, choice):
         if read_ds_selection(context, provider) == selection:
             return old, None
         return old, write_ds_selection(updated, provider, *selection)
-    if provider != CodexAppServerThread.provider_id:
+    if provider == KimiWireThread.provider_id:
+        if choice not in (None, KIMI_FLASH):
+            raise RuntimeError(f"Kimi 仅支持 /model {KIMI_FLASH} 或 /model default。")
+    elif provider != CodexAppServerThread.provider_id:
         raise RuntimeError("当前执行助手不支持 /model。")
     default = model_default(provider)
     if (old or default) == (choice or default):
@@ -96,16 +106,24 @@ def worker_profile(settings, provider, worker, config, agent_config):
         profile.update(model=worker.model, models=models)
     if (provider == ClaudeCodeThread.provider_id and config.get("prefer_openrouter_free")
             and worker.openrouter_key_file):
-        free = list(openrouter.MODELS.values()) if openrouter.read_key(worker) else []
+        free = list(openrouter.FREE_MODELS.values()) if openrouter.read_key(worker) else []
         # A configured but unreadable free key must not make paid execution implicit.
         profile.update(model=openrouter.MODELS["glm-5.3"] if free else None,
                        models=free + [m for m in profile.get("models", []) if m not in free])
+    if provider == ClaudeCodeThread.provider_id and "models" in profile:
+        # Paid OpenRouter routes are reserved for the project lead's explicit
+        # /model choice and must never enter delegated worker configuration.
+        profile["models"] = [m for m in profile["models"]
+                             if not openrouter.is_paid_model(provider, m)]
+        if openrouter.is_paid_model(provider, profile.get("model")):
+            profile["model"] = None
     return profile
 
 
 def worker_model(provider, profile, settings):
     configured = settings.claude_model if provider == ClaudeCodeThread.provider_id else None
-    return str(profile.get("model") or "").strip() or configured or None
+    model = str(profile.get("model") or "").strip() or configured or None
+    return None if openrouter.is_paid_model(provider, model) else model
 
 
 def worker_channel(settings, provider, model):
@@ -148,10 +166,10 @@ def alternate_model(settings, provider, context, unavailable):
         ds_model_runtime(settings, provider, choice)
     except RuntimeError:
         return None
-    return choice, write_ds_selection(context, provider, candidate, "flash")
+    return choice
 
 
-def quota_fallback(settings, provider, registered, context, unavailable):
+def quota_fallback(settings, provider, registered, unavailable):
     for candidate in QUOTA_FALLBACKS.get(provider, ()):
         if candidate not in registered:
             continue
@@ -162,13 +180,13 @@ def quota_fallback(settings, provider, registered, context, unavailable):
             if unavailable(candidate, channel):
                 continue
             try:
-                _, env = ds_model_runtime(settings, candidate, compose_ds_choice(channel, "flash"))
+                choice = compose_ds_choice(channel, "flash")
+                _, env = ds_model_runtime(settings, candidate, choice)
             except RuntimeError:
                 continue
             if (candidate == DshACPThread.provider_id and channel == "deepseek"
                     and not env.get("DEEPSEEK_API_KEY") and not dsh_credentials_path(settings).is_file()):
                 continue
             # Pin both fields even on the default channel. Its default model may be different.
-            updated = write_ds_selection(context, candidate, channel, "flash")
-            return candidate, channel, updated
+            return candidate, choice
     return None

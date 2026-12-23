@@ -92,6 +92,7 @@ _LABELS = {
     "checking": "待冲突检查", "needs_validation": "待应用和验证",
     "applied": "已确认应用，仍需验证", "unconfirmed": "应用情况待核对",
     "applied_changed": "曾确认已应用，现状待核对",
+    "undone": "补丁已撤销",
     "no_changes": "未交回改动", "empty_only": "仅新增空文件", "write_blocked": "写入失败，未交付",
     "check_interrupted": "检查中断，应用情况待核对", "missing_report": "缺少报告",
     "delivery_failed": "报告投递失败", "delivery_pending": "报告待投递",
@@ -179,7 +180,8 @@ def _details(session, project_id, r):
     outcome = None
     if r.integration == "unconfirmed" and "patch_target" not in result:
         outcome = "文件已变化，旧记录缺少应用凭据"
-    elif r.integration in ("conflict", "unconfirmed", "applied_changed", "no_changes", "empty_only", "write_blocked"):
+    elif r.integration in ("conflict", "unconfirmed", "applied_changed", "undone",
+                           "no_changes", "empty_only", "write_blocked"):
         outcome = row.latest_message
     elif r.integration == "interrupted":
         outcome = "冲突检查中断，请重新核对补丁"

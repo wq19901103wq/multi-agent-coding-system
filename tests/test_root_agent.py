@@ -2114,14 +2114,54 @@ async def test_set_lead_model_can_revert_pending_choice_without_detaching(root_c
 
 
 @pytest.mark.asyncio
-async def test_set_lead_model_rejects_unsupported_provider(root_context):
+@pytest.mark.parametrize("provider,error", [
+    ("unsupported", "不支持 /model"),
+    ("kimi_code", "Kimi 仅支持"),
+])
+async def test_set_lead_model_rejects_unsupported_provider_or_choice(root_context, provider, error):
     session, engine = root_context
-    engine.store.ensure("proj-root", provider="kimi_code")
+    engine.store.ensure("proj-root", provider=provider)
+    before = dict(session.get(Project, "proj-root").context)
 
-    with pytest.raises(RuntimeError, match="不支持 /model"):
+    with pytest.raises(RuntimeError, match=error):
         await engine.set_lead_model("proj-root", "gpt-6-astra")
 
-    assert "lead_model" not in (session.get(Project, "proj-root").context or {})
+    assert session.get(Project, "proj-root").context == before
+
+
+@pytest.mark.asyncio
+async def test_kimi_flash_is_project_scoped_and_switch_can_be_deferred(root_context):
+    session, engine = root_context
+    project = session.get(Project, "proj-root")
+    other = Project(id="other", name="other", task_type="feature", description="other",
+                    workspace_path=project.workspace_path, context={})
+    session.add(other)
+    session.commit()
+    engine.store.ensure(other.id, provider="kimi_code")
+    await engine.set_lead_model(project.id, "gpt-6-astra")
+    row = engine.store.set_native_thread(project.id, "codex-thread")
+    engine.store.set_turn(project.id, turn_id="active", status="running")
+
+    await engine.set_lead_provider(project.id, "kimi_code")
+    assert [m["model"] for m in await engine.list_lead_models(project.id)] == ["k3.2-flash"]
+    await engine.set_lead_model(project.id, "k3.2-flash", expected_provider="kimi_code")
+    assert row.active_turn_id == "active" and row.native_thread_id == "codex-thread"
+    assert row.next_context(project.context)["lead_model_kimi_code"] == "k3.2-flash"
+    assert "lead_model_kimi_code" not in project.context
+    engine.store.set_turn(project.id, turn_id=None, status="idle")
+    await engine._apply_turn_settings(project, row)
+    assert row.provider == "kimi_code" and row.native_thread_id is None
+    assert project.context["lead_model_kimi_code"] == "k3.2-flash"
+    assert project.context["lead_model"] == "gpt-6-astra"
+    assert other.context == {}
+
+    engine.store.set_native_thread(project.id, "kimi-thread")
+    await engine.set_lead_model(project.id, "k3.2-flash")
+    assert row.native_thread_id == "kimi-thread"
+    assert await engine.set_lead_model(project.id, None) == ("k3.2-flash", None)
+    assert row.native_thread_id is None
+    assert "lead_model_kimi_code" not in project.context
+    assert project.context["lead_model"] == "gpt-6-astra"
 
 
 @pytest.mark.asyncio
@@ -2387,7 +2427,7 @@ async def test_quota_failure_fails_over_despite_pinned_execution_provider(
     assert durable.provider_handoff["status"] == "completed"
     context = session.get(Project, "proj-root").context
     assert context["execution_provider"] == "kimi_code"
-    assert context["quota_failover"]["original_provider"] == "codex"
+    assert "quota_failover" not in context
     mark = session.get(BackendStatus, "codex:gpt-6.1-sol")
     assert mark is not None and mark.status == "quota_exhausted"
     assert result.status == "completed"
@@ -2421,7 +2461,7 @@ async def test_pinned_provider_hands_off_infrastructure_failure_once(root_contex
 
 
 @pytest.mark.asyncio
-async def test_unpinned_quota_failure_fails_over_and_marks_restore(
+async def test_unpinned_quota_failure_keeps_the_takeover_provider(
     root_context, monkeypatch
 ):
     session, engine = root_context
@@ -2441,180 +2481,54 @@ async def test_unpinned_quota_failure_fails_over_and_marks_restore(
 
     assert engine.store.ensure("proj-root").provider == "kimi_code"
     context = session.get(Project, "proj-root").context
-    assert context["quota_failover"]["original_provider"] == "codex"
+    assert "quota_failover" not in context
     assert result.status == "completed"
 
 
 @pytest.mark.asyncio
-async def test_quota_failover_stays_taken_over_while_original_marked(root_context, monkeypatch):
-    """An old quota mark never expires on its own. The takeover keeps running
-    on the failover provider until an explicit switch or a detected success
-    clears the original's mark (owner directive)."""
+@pytest.mark.parametrize("current,previous", [("codex", "kimi_code"), ("kimi_code", "codex")])
+@pytest.mark.parametrize("signal", ["none", "quota_exhausted", "ok", "manual"])
+async def test_legacy_takeover_ignores_other_backend_activity(
+    root_context, monkeypatch, current, previous, signal,
+):
+    from mac_system.core.provider_status import clear_backend_marks, record_backend_status
+
     session, engine = root_context
     project = session.get(Project, "proj-root")
+    project.feishu_chat_id = "oc-chat"
+    marker = {"original_provider": previous}
+    if current == "codex":
+        marker["temporary_provider"] = current
     project.context = {
-        **project.context,
-        "execution_provider": "kimi_code",
-        "project_lead_provider": "kimi_code",
-        "quota_failover": {"original_provider": "codex"},
+        **project.context, "execution_provider": current, "project_lead_provider": current,
+        "quota_failover": marker,
     }
-    session.commit()
     engine.settings = _quota_failover_settings(root_context)
-    durable = engine.store.ensure("proj-root")
-    durable.provider = "kimi_code"
-    durable.native_thread_id = "kimi-thread"
-    session.add(durable)
-    session.add(BackendStatus(
-        id="codex", status="quota_exhausted", detail="usage limit exceeded",
-        updated_at=datetime.utcnow() - timedelta(minutes=31),
-    ))
-    session.commit()
-    cards = []
-
-    class Bridge:
-        async def _send_interactive(self, recipient, card, *, receive_id_type):
-            cards.append((recipient, receive_id_type, card))
-            return "om-restore"
-
-    project.feishu_chat_id = "oc-chat"
-    session.commit()
-    engine.feishu_bridge = Bridge()
-
-    async def root_thread(_project, **_kwargs):
-        return _CompletedRoot()
-
-    monkeypatch.setattr(engine, "_root_thread", root_thread)
-    _seed_turn_state(engine)
-
-    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
-    _root, result = await engine._run_with_failover(project, "继续任务", progress)
-
-    durable = engine.store.ensure("proj-root")
-    assert durable.provider == "kimi_code"
-    assert durable.provider_handoff in ({}, None)
-    context = session.get(Project, "proj-root").context
-    assert context.get("quota_failover") is not None
-    assert result.status == "completed"
-    assert not any("已自动切回" in str(card) for _recipient, _kind, card in cards)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("recovered", [False, True])
-async def test_temporary_codex_respects_original_kimi_availability(root_context, recovered):
-    from mac_system.core.provider_status import record_backend_status
-
-    session, engine = root_context
-    project = session.get(Project, "proj-root")
-    project.feishu_chat_id = "oc-chat"
-    project.context = {
-        **project.context, "execution_provider": "codex", "project_lead_provider": "codex",
-        "quota_failover": {"original_provider": "kimi_code", "temporary_provider": "codex",
-                           "original_model": "kimi-code/k3.1-pro"},
-    }
-    session.commit()
-    engine.store.set_native_thread(project.id, "temporary-codex-thread")
-    record_backend_status(session, "kimi_code", None, "quota_exhausted", "concurrency")
-    if recovered:
-        record_backend_status(session, "kimi_code", None, "ok", model="kimi-code/k3.1-pro")
-    await engine._maybe_restore_quota_failover(project)
     row = engine.store.ensure(project.id)
-    assert row.provider == project.context["execution_provider"] == ("kimi_code" if recovered else "codex")
-    assert row.native_thread_id == (None if recovered else "temporary-codex-thread")
-    assert bool(project.context.get("quota_failover")) is not recovered
-    notices = session.exec(select(NotificationOutbox)).all()
-    if recovered:
-        assert len(notices) == 1 and notices[0].status == "pending"
-        assert "已自动切回 Kimi" in str(notices[0].payload)
-        assert "由 Codex 完成" in str(notices[0].payload)
-    else:
-        assert not notices
-
-
-@pytest.mark.asyncio
-async def test_quota_failover_restores_after_original_mark_cleared(root_context, monkeypatch):
-    """A cleared mark is a probe of recovery: the takeover reverts to the
-    original provider on the next turn with a fresh thread and a notice."""
-    session, engine = root_context
-    project = session.get(Project, "proj-root")
-    project.context = {
-        **project.context,
-        "execution_provider": "kimi_code",
-        "project_lead_provider": "kimi_code",
-        "quota_failover": {"original_provider": "codex"},
-    }
+    row.provider, row.native_thread_id = current, "active-session"
     session.commit()
-    engine.settings = _quota_failover_settings(root_context)
-    durable = engine.store.ensure("proj-root")
-    durable.provider = "kimi_code"
-    durable.native_thread_id = "kimi-thread"
-    session.add(durable)
-    session.commit()
-    cards = []
-
-    class Bridge:
-        async def _send_interactive(self, recipient, card, *, receive_id_type):
-            cards.append((recipient, receive_id_type, card))
-            return "om-restore"
-
-    project.feishu_chat_id = "oc-chat"
-    session.commit()
-    engine.feishu_bridge = Bridge()
+    if signal != "none":
+        record_backend_status(session, previous, None, "quota_exhausted")
+        if signal == "ok":
+            record_backend_status(session, previous, None, "ok")
+        elif signal == "manual":
+            clear_backend_marks(session, previous, None, None)
+    session.expire_all()
+    runtime = _CompletedRoot()
+    runtime.thread_id = "active-session"
 
     async def root_thread(_project, **_kwargs):
-        return _CompletedRoot()
+        assert row.provider == current and row.native_thread_id == runtime.thread_id
+        return runtime
 
     monkeypatch.setattr(engine, "_root_thread", root_thread)
     _seed_turn_state(engine)
-
     progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
-    _root, result = await engine._run_with_failover(project, "继续任务", progress)
-
-    durable = engine.store.ensure("proj-root")
-    assert durable.provider == "codex"
-    assert durable.native_thread_id is None
-    assert durable.provider_handoff is None
-    context = session.get(Project, "proj-root").context
-    assert context.get("quota_failover") is None
-    assert context["execution_provider"] == "codex"
+    _, result = await engine._run_with_failover(project, "继续任务", progress)
     assert result.status == "completed"
-    assert any("已自动切回" in str(card) for _recipient, _kind, card in cards)
-
-
-@pytest.mark.asyncio
-async def test_quota_failover_stays_while_mark_is_fresh(root_context, monkeypatch):
-    session, engine = root_context
-    project = session.get(Project, "proj-root")
-    project.context = {
-        **project.context,
-        "execution_provider": "kimi_code",
-        "project_lead_provider": "kimi_code",
-        "quota_failover": {"original_provider": "codex"},
-    }
-    session.commit()
-    engine.settings = _quota_failover_settings(root_context)
-    durable = engine.store.ensure("proj-root")
-    durable.provider = "kimi_code"
-    session.add(durable)
-    session.add(BackendStatus(
-        id="codex", status="quota_exhausted", detail="usage limit exceeded",
-        updated_at=datetime.utcnow(),
-    ))
-    session.commit()
-
-    async def root_thread(_project, **_kwargs):
-        return _CompletedRoot()
-
-    monkeypatch.setattr(engine, "_root_thread", root_thread)
-    _seed_turn_state(engine)
-
-    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
-    _root, result = await engine._run_with_failover(project, "继续任务", progress)
-
-    assert engine.store.ensure("proj-root").provider == "kimi_code"
-    assert session.get(Project, "proj-root").context.get("quota_failover") == {
-        "original_provider": "codex"
-    }
-    assert result.status == "completed"
+    assert row.provider == project.context["execution_provider"] == current
+    assert row.native_thread_id == runtime.thread_id and not row.provider_handoff
+    assert not session.exec(select(NotificationOutbox)).all()
 
 
 @pytest.mark.asyncio
@@ -5315,9 +5229,9 @@ async def test_report_owner_no_action_is_audited_without_card_or_followup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("has_action", [True, False])
+@pytest.mark.parametrize("action_count", [0, 1, 2])
 async def test_report_owner_advice_only_sends_actionable_choices(
-    root_context, monkeypatch, has_action
+    root_context, monkeypatch, action_count
 ):
     session, engine = root_context
 
@@ -5399,16 +5313,21 @@ async def test_report_owner_advice_only_sends_actionable_choices(
             "description": "保留目前修复结果，不启动后续验证。",
             "action": "record_only",
         }
+        replay = {
+            "label": "本地回放",
+            "description": "用现有记录复现故障，不访问真实站点。",
+            "action": "execute",
+        }
         return ProjectOwnerResult(
             outcome="advise",
-            decision="明早首轮运行后核对浏览器导航和新增职位数" if has_action else "收尾，保留目前修复结果。",
+            decision="明早首轮运行后核对浏览器导航和新增职位数" if action_count else "收尾，保留目前修复结果。",
             rationale="修复尚未经过允许时段内的真实链路验证。",
             impact="只读核对，不自动发送简历。",
             reversible=False,
-            confidence="medium",
+            confidence="high",
             answers={},
             context_refs=("visible-report",),
-            user_options=(check, keep) if has_action else (keep,),
+            user_options=(check, replay)[:action_count] + (keep,),
             model="gpt-owner-test",
             usage={"inputTokens": 60, "outputTokens": 20, "totalTokens": 80},
             duration_seconds=9.7,
@@ -5436,14 +5355,16 @@ async def test_report_owner_advice_only_sends_actionable_choices(
 
     assert len(bridge.updates) == 1
     assert not scheduled
-    if not has_action:
+    if not action_count:
         assert len(bridge.cards) == 1
+        assert "无需新选择" in str(bridge.updates[0][1])
         assert "收尾，保留目前修复结果。" in str(bridge.updates[0][1])
         assert "select_owner_option" not in str(bridge.updates[0][1])
         assert session.exec(select(ProjectDecision)).one().id == parent.id
         assert session.exec(select(ProjectOwnerReview)).one().status == "completed"
         return
     assert len(bridge.cards) == 2
+    assert f"有 {action_count} 个方案可选" in str(bridge.updates[0][1])
     card = bridge.cards[-1][2]
     assert card["header"]["title"]["content"] == "AI 建议"
     assert "明早首轮运行" in str(card)
@@ -5452,13 +5373,14 @@ async def test_report_owner_advice_only_sends_actionable_choices(
         for node in card["body"]["elements"]
         if node.get("tag") == "button"
     ]
-    assert [button["text"]["content"] for button in buttons] == ["执行 · 明早核对"]
-    assert [button["behaviors"][0]["value"]["option_key"] for button in buttons] == ["明早核对"]
+    labels = ["明早核对", "本地回放"][:action_count]
+    assert [button["text"]["content"] for button in buttons] == [f"执行 · {label}" for label in labels]
+    assert [button["behaviors"][0]["value"]["option_key"] for button in buttons] == labels
     decisions = session.exec(select(ProjectDecision)).all()
     decision = next(row for row in decisions if row.id != parent.id)
     assert decision.decision_type == "advice"
     assert decision.status == "requires_user"
-    assert [option["label"] for option in decision.options] == ["明早核对"]
+    assert [option["label"] for option in decision.options] == labels
     review = session.exec(select(ProjectOwnerReview)).one()
     assert review.outcome == "advise"
     assert review.card_message_id is None

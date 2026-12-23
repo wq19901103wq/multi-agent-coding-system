@@ -13,7 +13,7 @@
 | 常规编码、目标明确的修改 | OpenAI 订阅 | `gpt-6-luna` | 示例 0.1725 积分，适合容易验收的任务 |
 | 常规编码、批处理 | 火山方舟 | `deepseek-v4-1-flash-1214-261214` | 个人版限时 0.75 AFP 系数，取决于套餐余量 |
 | 常规编码、按量计费 | DeepSeek 官方 | `deepseek-v4-flash` | 示例低峰 $0.00777，高峰 $0.01554，需独立凭据 |
-| 主助手可选 | Kimi 会员 | `kimi-code/kimi-for-coding` | 暂停接收 MAC 子任务 |
+| 主助手可选 | Kimi 会员 | CLI 默认模型、`k3.2-flash`（1M 上下文） | Flash 仅手选，暂停接收 MAC 子任务 |
 | 需要电脑操作的视觉任务 | OpenAI 订阅 | `gpt-6.1-terra` | 示例 1.6125 积分，需要实际操作权限 |
 | 跨模块调试、复杂实现和审阅 | OpenAI 订阅 | `gpt-6.2-sol` | 示例 3.225 积分 |
 | 高难度竞态、架构取舍 | OpenAI 订阅 | `gpt-6.3-astra` | 示例 12.9 积分，按需使用 |
@@ -31,7 +31,7 @@
 | DSH | `deepseek-v4-1-flash-1214-261214` | 无 | 与 Claude Code 共用火山渠道时，渠道额度耗尽会同时受影响 |
 | Pi | `deepseek-v4-flash` | 无 | 独立外部 CLI，沿用 Pi 支持的本地型号，未接入主动派工 |
 
-主助手、Owner 和派工模型分开配置。Codex 主助手未指定模型时默认 `gpt-6.2-sol`，已指定的项目保留原选择。Codex Owner 使用 `gpt-6.2-sol`。已授权的本地按次审批不需要模型。Kimi 主助手沿用原生配置。Claude Code 和 DSH 主助手可选 `volcengine-flash`、`volcengine-pro`、`deepseek-flash`、`deepseek-pro`，需要对应渠道独立可用的凭据。主助手的 Flash 选项与火山派工固定的 1214 型号分开。
+主助手、Owner 和派工模型分开配置。Codex 主助手未指定模型时默认 `gpt-6.2-sol`，已指定的项目保留原选择。Codex Owner 使用 `gpt-6.2-sol`。已授权的本地按次审批不需要模型。Kimi 主助手用 `/model k3.2-flash` 选择 K3.2 Flash，用 `/model default` 恢复客户端默认配置。Claude Code 和 DSH 主助手可选 `volcengine-flash`、`volcengine-pro`、`deepseek-flash`、`deepseek-pro`，需要对应渠道独立可用的凭据。主助手的 Flash 选项与火山派工固定的 1214 型号分开。
 
 ## 价格和能力
 
@@ -65,6 +65,10 @@
 | `openrouter-glm-5.3` | `z-ai/glm-5.3:free` | 文本、代码和工具调用，还通过了空目录 Claude SDK 测试 |
 | `openrouter-nemotron` | `nvidia/nemotron-3.5-super-vl:free` | 目录支持图片、视频和文本，已测文本工具调用 |
 | `openrouter-free` | `openrouter/free` | 自动路由，本次命中上述 Nemotron。统计能力时按实际模型归类，要求固定型号时不用 |
+
+2026-12-20 新增按量付费的 DeepSeek 快捷选项（官方欠费且火山周额度受限期间，由用户明确要求作为备选）：
+`openrouter-deepseek-v4.1-flash`（`deepseek/deepseek-v4.1-flash`，输入 $0.05/M、输出 $0.48/M），
+不提供 Pro 选项。已实测 Messages 文本和工具调用；仅主助手手动选择，不进入默认派工或自动接管。
 
 账户目录共 14 个入口，含 11 个具体 ID、两个别名和一个自动路由。以下 11 个入口只在目录中，不出现在 MAC 快捷选项里。
 

@@ -15,6 +15,11 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
+try:
+    import tomllib
+except ImportError:  # Python 3.10
+    import tomli as tomllib
+
 from mac_system.agents.process_lifecycle import stop_process_tree
 from mac_system.agents.approval_adapter import UserInputRequest, operation_approval
 from mac_system.agents.local_mcp import MacMCP
@@ -30,6 +35,41 @@ logger = logging.getLogger(__name__)
 
 class KimiWireError(ProjectLeadRuntimeError):
     pass
+
+
+KIMI_FLASH = "k3.2-flash"
+KIMI_FLASH_KEY = f"kimi-code/{KIMI_FLASH}"
+
+
+def _flash_profile(env: dict[str, str]) -> str:
+    """Bind Flash to the CLI's own Kimi Code account, even with a stale model list."""
+    share_dir = Path(env.get("KIMI_SHARE_DIR") or Path.home() / ".kimi").absolute()
+    try:
+        with (share_dir / "config.toml").open("rb") as stream:
+            data = tomllib.load(stream)
+    except (OSError, ValueError) as exc:
+        raise KimiWireError("无法读取 Kimi Code 配置，请用 Kimi CLI 登录后重试。") from exc
+    provider = "managed:kimi-code"
+    providers = data.get("providers")
+    profile = providers.get(provider) if isinstance(providers, dict) else None
+    if (not isinstance(profile, dict) or profile.get("type") != "kimi"
+            or not profile.get("oauth")
+            or str(profile.get("base_url", "")).rstrip("/") != "https://api.kimi.com/coding/v1"):
+        raise KimiWireError("缺少 Kimi Code 官方登录配置，请用 Kimi CLI 登录后重试。")
+    # CLI 1.17 resolves --model against its local table *before* applying
+    # KIMI_MODEL_NAME. The older entry supplies only the same account binding.
+    models = data.get("models")
+    if not isinstance(models, dict):
+        models = {}
+    key = KIMI_FLASH_KEY if KIMI_FLASH_KEY in models else "kimi-code/kimi-for-coding"
+    model = models.get(key)
+    if not isinstance(model, dict) or model.get("provider") != provider:
+        raise KimiWireError("请在 Kimi CLI 中使用 /model 刷新 Kimi Code 模型目录。")
+    for name in ("KIMI_BASE_URL", "KIMI_API_KEY"):
+        env.pop(name, None)
+    env.update(KIMI_SHARE_DIR=str(share_dir), KIMI_MODEL_NAME=KIMI_FLASH, KIMI_MODEL_MAX_CONTEXT_SIZE="1048576",
+               KIMI_MODEL_CAPABILITIES="thinking,image_in,video_in")
+    return key
 
 
 def kimi_mcp_options(directory: Path, endpoint: dict, *, worker: bool) -> list[str]:
@@ -122,8 +162,10 @@ class KimiWireThread(ProjectLeadRuntime):
             command += ["--agent-file", str(self.agent_file)]
         if self.mcp_config_file is not None:
             command += ["--mcp-config-file", str(self.mcp_config_file)]
+        env = _isolated_project_process_env(os.environ)
         if self.active_model:
-            command += ["--model", self.active_model]
+            profile = _flash_profile(env) if self.active_model == KIMI_FLASH else self.active_model
+            command += ["--model", profile]
         try:
             if any(tool.mcp_only for tool in self.tools.values()):
                 if self.agent_file is not None or self.mcp_config_file is not None:
@@ -132,7 +174,7 @@ class KimiWireThread(ProjectLeadRuntime):
                 self._mcp = MacMCP(self, extensions_only=True)
                 command += kimi_mcp_options(Path(self._launch_dir.name), await self._mcp.start(), worker=False)
             self._process = await asyncio.create_subprocess_exec(
-                *command, cwd=str(self.cwd), env=_isolated_project_process_env(os.environ),
+                *command, cwd=str(self.cwd), env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, start_new_session=True,
                 limit=16 * 1024 * 1024,

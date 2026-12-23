@@ -48,8 +48,9 @@ class _LocalServer(uvicorn.Server):
 class MacMCP:
     """Private, per-runtime loopback endpoint using the official MCP server."""
 
-    def __init__(self, runtime, *, extensions_only=False):
+    def __init__(self, runtime, *, extensions_only=False, on_invalid_arguments=None):
         self.extensions_only = extensions_only
+        self.on_invalid_arguments = on_invalid_arguments
         self.runtime = runtime
         self.token = secrets.token_urlsafe(32)
         self.server = None
@@ -93,6 +94,8 @@ class MacMCP:
             try:
                 jsonschema.validate(arguments, schema)
             except jsonschema.ValidationError as exc:
+                if self.on_invalid_arguments is not None:
+                    self.on_invalid_arguments(params.name)
                 return types.CallToolResult(isError=True, content=[types.TextContent(
                     type="text", text=f"Invalid arguments for {params.name}: {exc.message}")])
             call_id = str(uuid4())
@@ -191,7 +194,7 @@ class MacMCP:
 
 
 @asynccontextmanager
-async def worker_mcp(tools, context, timeout_seconds):
+async def worker_mcp(tools, context, timeout_seconds, *, on_invalid_arguments=None):
     """A worker gets only its own scoped MCP tools for the lifetime of its task."""
     from types import SimpleNamespace
 
@@ -199,7 +202,7 @@ async def worker_mcp(tools, context, timeout_seconds):
         tools={tool.name: tool for tool in tools}, thread_id=context.thread_id,
         active_turn_id=context.turn_id, _requests=0,
     )
-    bridge = MacMCP(runtime, extensions_only=True)
+    bridge = MacMCP(runtime, extensions_only=True, on_invalid_arguments=on_invalid_arguments)
     try:
         yield {**await bridge.start(), "timeout_seconds": timeout_seconds}
     finally:

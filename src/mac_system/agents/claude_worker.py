@@ -249,6 +249,13 @@ class ClaudeCodeRuntime(_ProcessRuntime):
         if openrouter.is_free_worker("claude_code", self.model):
             # Override inherited endpoint, credentials and auxiliary models together.
             env.update(openrouter.model_env(self, self.model))
+        # Check both --model and the final CLI environment, including auxiliary models.
+        if openrouter.is_paid_model("claude_code", self.model) or any(
+            openrouter.is_paid_model("claude_code", value)
+            for key, value in env.items()
+            if key == "CLAUDE_CODE_SUBAGENT_MODEL" or (key.startswith("ANTHROPIC_") and key.endswith("_MODEL"))
+        ):
+            raise RuntimeError("付费 OpenRouter 模型仅限主助手通过 /model 手动选择。")
         return env
 
     def build_command(

@@ -1,4 +1,8 @@
-"""Free OpenRouter routes for Claude Code's native Messages client."""
+"""OpenRouter routes for Claude Code's native Messages client.
+
+Free models are the only default worker routes; paid DeepSeek routes are
+available only by explicit lead selection and never enter automatic failover.
+"""
 
 from pathlib import Path
 
@@ -6,14 +10,31 @@ import httpx
 
 
 BASE = "https://openrouter.ai/api"
-MODELS = {
+FREE_MODELS = {
     "glm-5.3": "z-ai/glm-5.3:free",
     "nemotron": "nvidia/nemotron-3.5-super-vl:free",
     "free": "openrouter/free",
 }
+PAID_MODELS = {
+    "deepseek-v4.1-flash": "deepseek/deepseek-v4.1-flash",
+}
+MODELS = {**FREE_MODELS, **PAID_MODELS}
 
 
 def is_free_worker(provider: str, model: str | None) -> bool:
+    return provider == "claude_code" and model in FREE_MODELS.values()
+
+
+def is_paid_model(provider: str, model: str | None) -> bool:
+    if provider != "claude_code" or not model:
+        return False
+    name = model.strip()
+    return name in PAID_MODELS.values() or (
+        name.startswith("openrouter-") and name.removeprefix("openrouter-") in PAID_MODELS
+    )
+
+
+def is_openrouter_model(provider: str, model: str | None) -> bool:
     return provider == "claude_code" and model in MODELS.values()
 
 
@@ -47,14 +68,14 @@ def free_models(key: str) -> list[str]:
 
 def runtime(settings, provider, alias):
     if provider != "claude_code" or alias not in MODELS:
-        raise RuntimeError("请在 Claude Code 的 /model 中选择 OpenRouter 免费模型。")
+        raise RuntimeError("请在 Claude Code 的 /model 中选择 OpenRouter 模型。")
     model = MODELS[alias]
     return model, model_env(settings, model)
 
 
 def model_env(settings, model: str) -> dict[str, str]:
     if model not in MODELS.values():
-        raise RuntimeError("无效的 OpenRouter 免费模型。")
+        raise RuntimeError("无效的 OpenRouter 模型。")
     key = read_key(settings)
     if not key:
         raise RuntimeError("OpenRouter 密钥文件不可用，请检查 OPENROUTER_KEY_FILE。")

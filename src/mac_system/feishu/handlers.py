@@ -32,7 +32,7 @@ from mac_system.core.agent_work_items import (
 from mac_system.core.provider_status import status_lines
 from mac_system.core.project_service import ProjectService, generate_id
 from mac_system.core.root_sessions import RootSessionStore
-from mac_system.core.delegation import BATCH_LIMIT_KEY, DEFAULT_BATCH_LIMIT, delegation_batch_limit
+from mac_system.core.delegation import BATCH_LIMIT_KEY, DEFAULT_BATCH_LIMIT, RSI_KEY, delegation_batch_limit
 from mac_system.core.root_agent import (
     BackgroundTerminalCleanupError,
     ProjectResetError,
@@ -40,6 +40,7 @@ from mac_system.core.root_agent import (
 )
 from mac_system.agents.ds_models import model_default
 from mac_system.agents.adapters import session_commands, short_display, worker_display
+from mac_system.agents.kimi_runtime import KIMI_FLASH, KIMI_FLASH_KEY
 from mac_system.agents.lead_adapters import lead_backend_model, selected_model
 from mac_system.core.workflow_links import build_mobile_workflow_url
 from mac_system.feishu.bridge import FeishuBridge, FeishuBridgeError
@@ -328,10 +329,18 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
         await _send_card(ctx, open_id, "模型选项已失效", "执行助手已变化，请重新发送 `/model`。", color="orange")
         return
     is_codex = provider == "codex"
+    is_kimi = provider == "kimi_code"
     assistant = short_display(provider)
     default_model = model_default(provider)
-    # model_default() is None for Claude/DSH: "no explicit choice" means the
-    # assistant's own interface default (.env), not a model named "default".
+    if is_codex:
+        catalog_note = "选项来自当前 Codex 模型目录"
+        default_label = f"恢复 MAC 默认（{default_model}）"
+    elif is_kimi:
+        catalog_note = "未指定模型时沿用 Kimi CLI 默认配置"
+        default_label = "恢复 Kimi CLI 默认模型" if current else "Kimi CLI 默认模型（当前）"
+    else:
+        catalog_note = "DS 渠道使用各自账户和额度；接口是否可用以实际请求为准"
+        default_label = "恢复助手默认接口和模型"
     current_label = current if current and current != "default" else "助手默认配置"
     catalog_names = {item["model"] for item in models}
     page = max(0, min(page, (len(models) - 1) // 10))
@@ -344,11 +353,10 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
         f"{active}**项目**：{project.name or project.id}\n**执行助手**：{assistant}\n**当前默认模型**：`{current_label}`\n\n"
         f"选择后立即保存。模型变更将在下一轮开启新的 {assistant} 对话，"
         "不携带旧对话上下文。项目文件和 Owner 模型不变，本轮继续执行。\n"
-        + ("选项来自当前 Codex 模型目录" if is_codex else "DS 渠道使用各自账户和额度；接口是否可用以实际请求为准")
-        + f"（第 {page + 1}/{(len(models) - 1) // 10 + 1} 页）。"
+        f"{catalog_note}（第 {page + 1}/{(len(models) - 1) // 10 + 1} 页）。"
     ))
     elements = card["body"]["elements"]
-    if current not in catalog_names:
+    if current is not None and current not in catalog_names:
         elements.append({"tag": "markdown", "content": "当前默认模型未出现在本次目录中；下方展示的是助手实际返回的选项。"})
 
     def button(label: str, action: str, **extra: Any) -> dict[str, Any]:
@@ -371,7 +379,6 @@ async def _show_model_picker(ctx: FeishuHandlerContext, open_id: str, project: P
         if item.get("description"):
             elements.append({"tag": "markdown", "content": str(item["description"])[:500]})
         elements.append(button(label, "select_lead_model", model=model))
-    default_label = f"恢复 MAC 默认（{default_model}）" if is_codex else "恢复助手默认接口和模型"
     if is_codex and default_model not in catalog_names:
         default_label += " · 本次目录未列出"
     elements.append(button(default_label, "select_lead_model", model="default"))
@@ -1492,6 +1499,7 @@ async def _handle_command(
             await _send_card(ctx, open_id, "项目派工模式", "请先创建或切换项目。", color="orange")
             return
         usage = (
+            "`/multi rsi on` 或 `/multi rsi off` 启停本项目的 Harness RSI 试用，默认关闭。\n"
             "`/multi limit 16` 设置每批上限，数字可换成其他正整数。\n"
             f"`/multi limit off` 放开上限，`/multi limit default` 恢复默认 {DEFAULT_BATCH_LIMIT} 个。\n"
             "`/multi native` 回退到助手原生策略，仍可使用子 Agent。\n"
@@ -1500,7 +1508,7 @@ async def _handle_command(
             "`/multi default` 恢复默认模式。"
         )
         action = argument.casefold() or "status"
-        if action == "limit":
+        if action in ("limit", "rsi"):
             action = "status"
         try:
             mode, inherited = await ctx.orchestrator.root_multi_agent_mode(project.id, action)
@@ -1516,10 +1524,24 @@ async def _handle_command(
         limit_label = _batch_limit_label(next_context)
         if BATCH_LIMIT_KEY in pending:
             limit_label = f"本轮 {_batch_limit_label(project.context)}，下一轮 {limit_label}"
+
+        def rsi_label(context):
+            if (context or {}).get(RSI_KEY) is not True:
+                return "关闭"
+            if not ctx.service.settings.environment_learning:
+                return "仅固定诊断（服务已停用学习）"
+            return "开启"
+
+        rsi = rsi_label(next_context)
+        if RSI_KEY in pending:
+            rsi = f"本轮 {rsi_label(project.context)}，下一轮 {rsi}"
+        if mode != "proactive":
+            rsi += "（仅在 MAC 按需派工模式下运行）"
         if (project.context or {}).get("runtime_reset_required"):
             source += "，清理未确认，请用 /reset 重试"
         title = "项目派工模式" if action == "status" else (
-            "派工设置已保存，下一轮生效" if deferred or BATCH_LIMIT_KEY in pending else "派工设置已生效"
+            "派工设置已保存，下一轮生效" if deferred or BATCH_LIMIT_KEY in pending or RSI_KEY in pending
+            else "派工设置已生效"
         )
         concurrency = (
             "MAC 不设本地并发上限。不同批次可以同时运行。云端限流记录见 `/agent`。"
@@ -1529,6 +1551,7 @@ async def _handle_command(
             ctx, open_id, title,
             f"**{project.name or project.id}** · {'下一轮使用' if deferred else ''}{label} `{mode}`（{source}）\n\n"
             f"{_lead_label(ctx.service.settings, row.next_provider, next_context)}\n\n"
+            f"**Harness RSI 试用** · {rsi}\n"
             f"**MAC 每批任务上限**：{limit_label}\n"
             "主助手每次派工单独计数，包含本批直接派出的任务和所有下级追加的任务。完成后不返还次数。\n\n"
             f"{concurrency}\n\n"
@@ -1864,6 +1887,8 @@ async def _handle_command(
             await _show_model_picker(ctx, open_id, project)
             return
         requested = argument.strip()
+        if provider == "kimi_code" and requested == KIMI_FLASH_KEY:
+            requested = KIMI_FLASH
         if requested.lower() in {"default", "reset"}:
             requested_model = None
             requested_label = default_model or "助手默认配置"

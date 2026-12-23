@@ -415,7 +415,7 @@ async def test_claude_free_worker_isolated_from_paid_quota_and_credentials(root_
     engine.settings.anthropic_base_url = ARK
     engine.runtime = router = build_agent_runtime(settings, config)
     provider = "claude_code"
-    glm, vision, free = openrouter.MODELS.values()
+    glm, vision, free = openrouter.FREE_MODELS.values()
     profile = router.provider_profiles()[provider]
     assert profile["model"] == glm and profile["models"] == [glm, vision, free, ARK_FLASH]
     assert billing_cloud(settings, provider, profile=profile) == "openrouter"

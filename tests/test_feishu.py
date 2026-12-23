@@ -2548,6 +2548,13 @@ async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch
     assert "MAC 不设本地并发上限" in status and "8 个（默认）" in status
     assert "下级" in status and "/multi limit off" in status and "/multi limit default" in status
     assert "Codex · gpt-6.2-sol" in status
+    assert "Harness RSI 试用** · 关闭" in status and "/multi rsi on" in status
+    assert "Harness RSI 试用** · 开启" in await send("/multi rsi on")
+    assert selected.context["harness_rsi"] is True and "harness_rsi" not in other.context
+    assert "设置未更改" in await send("/multi rsi invalid")
+    assert "Harness RSI 试用** · 开启" in await send("/multi rsi")
+    assert "Harness RSI 试用** · 关闭" in await send("/multi rsi off")
+    assert "harness_rsi" not in selected.context
     assert "上限**：16 个" in await send("/multi limit 16")
     assert "上限**：16 个" in await send("/multi")
     assert "delegation_batch_limit" not in other.context
@@ -2649,6 +2656,47 @@ async def test_model_command_shows_current_model_without_argument(ctx):
     assert "当前默认模型" in str(ctx.bridge.cards[-1][2])
     assert "gpt-6.2-sol" in str(ctx.bridge.cards[-1][2])
     assert ctx.orchestrator.models_set == []
+
+
+@pytest.mark.asyncio
+async def test_kimi_model_card_switches_flash_and_restores_cli_default(ctx):
+    from mac_system.core.root_agent import RootAgentEngine
+
+    project = await ctx.service.create_project(
+        "kimi-model", "feature", "项目模型", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    engine = RootAgentEngine(ctx.service.session, Mock(), ctx.service.settings)
+    await engine.set_lead_provider(project.id, "kimi_code")
+    ctx.orchestrator.list_root_models = engine.list_lead_models
+    ctx.orchestrator.set_root_model = engine.set_lead_model
+
+    async def picker_action(model):
+        await handle_text_message(ctx, message("/model"))
+        card = ctx.bridge.cards[-1][2]
+        assert "Kimi K3.2 Flash" in str(card) and "Kimi Code 会员额度" in str(card)
+        assert "DS 渠道" not in str(card) and "未出现在本次目录" not in str(card)
+        buttons = [n for n in _card_nodes(card) if n.get("tag") == "button"]
+        assert len(buttons) == 2
+        assert sum("（当前）" in b["text"]["content"] for b in buttons) == 1
+        value = next(b["behaviors"][0]["value"] for b in buttons
+                     if b["behaviors"][0]["value"]["model"] == model)
+        return ButtonAction(
+            open_id="ou-user", approval_id="", action=value["action"], state="",
+            decision_id=None, option_key=value["option_key"], extras=value,
+            chat_id="oc-chat", chat_type="p2p", message_id="om-model",
+        )
+
+    select_flash = await picker_action("k3.2-flash")
+    assert "lead_model_kimi_code" not in (project.context or {})
+    await handle_card_action(ctx, select_flash)
+    assert project.context["lead_model_kimi_code"] == "k3.2-flash"
+    assert "模型已切换" in str(ctx.bridge.cards[-1][2])
+    await handle_card_action(ctx, select_flash)
+    assert "模型选项已失效" in str(ctx.bridge.cards[-1][2])
+    await handle_card_action(ctx, await picker_action("default"))
+    assert "lead_model_kimi_code" not in project.context
+    await handle_text_message(ctx, message("/model kimi-code/k3.2-flash"))
+    assert project.context["lead_model_kimi_code"] == "k3.2-flash"
 
 
 @pytest.mark.asyncio

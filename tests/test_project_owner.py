@@ -2146,6 +2146,7 @@ def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
         "只有用户明确选中 execute", "record_only 只记录选择", "后续普通查询不能恢复已暂停的工作",
         "不要用 record_only 代替执行选项",
         "用户不点会怎样", "只有一个有用方案就只给一个", "不重复提问",
+        "优先给出 2–3 个可以独立选择的方案", "即使把握高也不能替用户", "避免再次发生",
         "选中项说明", "previous_delivery_check", "不足以证明已展示", "不得反复续办",
         "不能用它承诺会修改、回滚", "避免把查明情况与另需授权的操作捆绑",
         "至少两处不同真人消息或选择", "不得写入 project_policy_observations",
@@ -2160,6 +2161,7 @@ def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
     assert "用户偏好" in fields["rationale"]["description"]
     assert "用户会选择首项" in fields["confidence"]["description"]
     assert fields["user_options"]["minItems"] == 1
+    assert "2–3" in fields["user_options"]["description"]
     assert "user_options 留空" not in instructions
     assert {"continue_execution", "wait_for", "followup_ref", "answers"}.isdisjoint(fields)
 
