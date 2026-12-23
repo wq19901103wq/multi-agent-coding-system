@@ -90,6 +90,7 @@ from mac_system.core.wechat_notifications import queue_wechat_reminder
 from mac_system.core.project_owner import (
     ProjectOwner,
     ProjectOwnerResult,
+    continuation_has_progress,
 )
 from mac_system.core.project_service import (
     NOTIFICATION_RETRY_MAX_AGE_SECONDS, ProjectService, generate_id,
@@ -680,16 +681,17 @@ def _pending_task_session(service, project, review, pending) -> RootAgentSession
     if not project or not review.continue_execution or not service.is_project_owner_review_current(review.id):
         return None
     root = RootSessionStore(service.session).settings_view(project)
-    latest = service.session.exec(select(ProjectHistoryRound.id).where(
+    latest = service.session.exec(select(ProjectHistoryRound).where(
         ProjectHistoryRound.project_id == project.id,
     ).order_by(ProjectHistoryRound.sequence.desc()).limit(1)).first()
     if (not service.is_project_owner_enabled(project.id)
             or not service.owner_task_active(project, review.created_at)
             or root.restart_recovery_pending or root.active_history_round_id
-            or latest != review.input_payload.get("history_round_id")
+            or not latest or latest.id != review.input_payload.get("history_round_id")
             or not root.native_thread_id or pending["binding"] != service.task_binding(project, root)
             or service.get_pending_question_interaction(project.id)
-            or service.has_queued_user_choice(project.id)):
+            or service.has_queued_user_choice(project.id)
+            or not continuation_has_progress(service, latest, pending)):
         return None
     return root
 
@@ -1610,10 +1612,26 @@ class RootAgentEngine:
                 or origin.native_thread_id != root.native_thread_id):
             self.session.commit()
             return None
+        # Older choice replies stored only the label and recommendation. Recover
+        # the selected scope from that exact click, never from the new review.
+        reply = original[0].get("reply_to") or {}
+        if (origin.parent_decision_id and reply.get("subject_type") == "project_decision"
+                and reply.get("subject_ref") == origin.parent_decision_id):
+            decision = self.service.get_project_decision(origin.parent_decision_id)
+            if (decision and decision.project_id == project.id and decision.status == "resolved_by_user"
+                    and decision.user_override):
+                description = next((str(option.get("description") or "").strip()
+                                    for option in decision.options or []
+                                    if option.get("label") == decision.user_override
+                                    and option.get("action", "execute") == "execute"), "")
+                summary = str(reply.get("summary") or "")
+                if description and description not in summary:
+                    reply["summary"] = f"{summary}\n选中项说明：{description}"
         # Keep the source for outbox retries without making it claimable again.
         review.input_payload = {**review.input_payload, "claimed_task": pending}
         return (
             "[MAC 续办原任务] 仅完成下面真人明确交办、仍未交付的部分。先核对本会话已有结果和后续纠正。"
+            "逐项对照原话和选中项说明。用户要求查看的内容要实际展示或给出可访问的交付凭据。"
             "不重复执行，不扩展到未选择的建议，不增加授权。已完成、暂停、受阻或需要新决定时停止并说明。"
             "\n用户原指令（新到旧）\n" + _render_owner_human_context(original),
             {"kind": "continuation", "subject_type": "human_instruction", "subject_ref": ref},
@@ -6129,11 +6147,19 @@ class RootAgentEngine:
                 and authority_round.native_thread_id and authority_round.id == history_round_id
                 and authority_round.native_thread_id == root.native_thread_id
                 and self.service.owner_task_active(project, min(review.created_at, authority_round.started_at))):
-            review.continue_execution = True
-            review.input_payload = {**review.input_payload, "pending_task": {
+            pending = {
                 "source_ref": ref,
                 "binding": self.service.task_binding(project, root),
-            }}
+                "remaining_deliverables": list(result.remaining_deliverables),
+                "delivery_evidence": result.delivery_evidence,
+            }
+            if continuation_has_progress(self.service, authority_round, pending):
+                review.continue_execution = True
+                review.input_payload = {**review.input_payload, "pending_task": pending}
+            else:
+                # A rejected repeat is neither a new proposal nor a reason to
+                # ask the user to approve the original assignment again.
+                review.input_payload = {**review.input_payload, "continuation_stopped": True}
         elif outcome in {"advise", "require_user"} and needs_delivery:
             choice = self._stage_owner_choice(project, review, result, human_context, title, content)
         self.session.commit()
@@ -6258,6 +6284,8 @@ class RootAgentEngine:
             }.get(str(review.outcome or ""), "审阅完成")
             if wait_for:
                 outcome_text = "等待新情况"
+            elif source.get("continuation_stopped"):
+                outcome_text = "未确认新增交付，已停止自动续做"
             elif getattr(review, "continue_execution", False) and review.outcome == "advise":
                 outcome_text = "已安排续做原任务未完成部分"
             visible_status = (

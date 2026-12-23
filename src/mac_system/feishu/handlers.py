@@ -2467,17 +2467,29 @@ async def handle_card_action(
             return None
         # Legacy cards omitted action on executable options.
         record_only = selected_option.get("action", "execute") != "execute"
+        # The recommendation may describe a different option. Keep the
+        # selected scope on both the queued request and its public reply target.
+        description = str(selected_option.get("description") or "").strip()
+        choice_text = f"用户选择：{selected}"
+        if description:
+            choice_text += f"\n选中项说明：{description}"
+        alignment = decision.decision_type == "alignment"
+        subject = decision.decision if alignment or len(decision.options) == 1 else decision.question
+        reply_summary = f"事项：{subject}\n{choice_text}"
+        if alignment:
+            reply_summary = (
+                f"事项：{decision.question}；Owner 方案：{decision.decision}；"
+                f"{choice_text}"
+            )
         request = (
             "[用户已在 AI Project Owner 的选择卡中作出明确选择。"
             "把它视为新的用户指令，继续当前项目；不要再次询问同一事项。]\n"
             + (
                 f"原请求：{decision.answer_payload.get('source_request')}\n"
-                if decision.decision_type == "alignment"
-                and decision.answer_payload.get("source_request")
+                if alignment and decision.answer_payload.get("source_request")
                 else ""
             )
-            + f"事项：{decision.decision}\n"
-            f"用户选择：{selected}"
+            + f"事项：{subject}\n{choice_text}"
         )
         if not record_only:
             RootSessionStore(
@@ -2497,24 +2509,16 @@ async def handle_card_action(
                 actor_open_id=action.open_id,
                 visible_request=(
                     str(decision.answer_payload.get("source_request"))
-                    if decision.decision_type == "alignment"
-                    and decision.answer_payload.get("source_request")
+                    if alignment and decision.answer_payload.get("source_request")
                     else f"我选择：{selected}"
                 ),
-                request_origin=(
-                    "human_aligned"
-                    if decision.decision_type == "alignment"
-                    else "human"
-                ),
+                request_origin="human_aligned" if alignment else "human",
                 parent_decision_id=decision.id,
                 reply_context={
                     "kind": "decision",
                     "subject_type": "project_decision",
                     "subject_ref": decision.id,
-                    "summary": (
-                        f"事项：{decision.question}；Owner 方案：{decision.decision}；"
-                        f"用户选择：{selected}"
-                    ),
+                    "summary": reply_summary,
                 },
             )
         if ctx.choice_channel == "feishu":

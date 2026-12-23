@@ -3258,8 +3258,8 @@ async def test_owner_choice_button_updates_card_and_continues_root(ctx):
         "owner-choice", "feature", "完善网站", creator_open_id="ou-user", feishu_chat_id="oc-chat"
     )
     options = [
-        {"label": "优先稳定性", "description": "先修复已知故障"},
         {"label": "优先视觉效果", "description": "先完善页面体验"},
+        {"label": "优先稳定性", "description": "修复已知故障并给出前后对照，仅本地查看"},
     ]
     decision = ctx.service.create_project_decision(
         project.id,
@@ -3267,7 +3267,7 @@ async def test_owner_choice_button_updates_card_and_continues_root(ctx):
         native_turn_id="turn-owner-choice",
         question="下一步优先做什么？",
         options=options,
-        decision="下一步优先稳定性还是视觉效果？",
+        decision="建议优先视觉效果，先完善页面体验",
         rationale="两项都合理，需要你的偏好。",
         impact="只影响下一步顺序。",
         reversible=False,
@@ -3343,6 +3343,12 @@ async def test_owner_choice_button_updates_card_and_continues_root(ctx):
     assert "已提交执行" in ctx.bridge.cards[-1][2]["config"]["summary"]["content"]
     assert ctx.orchestrator.scheduled[-1][0] == project.id
     assert ctx.orchestrator.visible_requests[-1] == "我选择：优先稳定性"
+    request = ctx.orchestrator.scheduled[-1][1]
+    assert stored.answer_payload["queued_user_input"]["text"] == request
+    for text in (request, ctx.orchestrator.reply_contexts[-1]["summary"]):
+        assert "用户选择：优先稳定性" in text
+        assert "选中项说明：修复已知故障并给出前后对照，仅本地查看" in text
+        assert "视觉效果" not in text and "先完善页面体验" not in text
 
 
 @pytest.mark.asyncio
@@ -3549,6 +3555,8 @@ async def test_owner_alignment_choice_resumes_original_request(ctx):
     assert ctx.orchestrator.scheduled[-1][0] == project.id
     assert "原请求：把个人网站继续完善一下" in ctx.orchestrator.scheduled[-1][1]
     assert "用户选择：长期稳定" in ctx.orchestrator.scheduled[-1][1]
+    assert "选中项说明：先保证稳定可用。" in ctx.orchestrator.scheduled[-1][1]
+    assert "先交付明显变化" not in ctx.orchestrator.scheduled[-1][1]
     assert ctx.orchestrator.visible_requests[-1] == "把个人网站继续完善一下"
     assert ctx.orchestrator.request_origins[-1] == "human_aligned"
     assert ctx.orchestrator.parent_decision_ids[-1] == decision.id
@@ -3558,7 +3566,7 @@ async def test_owner_alignment_choice_resumes_original_request(ctx):
         "subject_ref": decision.id,
         "summary": (
             "事项：开始执行前需要确认；Owner 方案："
-            "这次更看重快速看到效果，还是长期稳定？；用户选择：长期稳定"
+            "这次更看重快速看到效果，还是长期稳定？；用户选择：长期稳定\n选中项说明：先保证稳定可用。"
         ),
     }
 

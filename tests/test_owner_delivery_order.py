@@ -50,6 +50,99 @@ def test_unfinished_task_requires_current_assignment_and_no_user_decision():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "same_gap", "repeat", "renamed", "old_quote", "invented", "legacy", "progress", "steer",
+])
+async def test_same_assignment_needs_fewer_missing_items_and_new_delivery(root_context, monkeypatch, case):
+    session, engine = root_context
+    service = engine.service
+    project = service.require_project("proj-root")
+    project.feishu_chat_id = "chat"
+    engine.store.set_native_thread(project.id, "thread")
+    engine.feishu_bridge = SimpleNamespace(update_card=AsyncMock(return_value="report"))
+    schedule = Mock()
+    monkeypatch.setattr(root, "schedule_root_turn", schedule)
+    reviewer = AsyncMock()
+    monkeypatch.setattr(root.ProjectOwner, "review_report", reviewer)
+    scope = "增加手动选项，试用一次并给出耗时记录"
+    choice = service.create_project_decision(
+        project.id, request_item_id="report:choose", native_turn_id="choose", question="怎么试用？",
+        options=[{"label": "添加选项", "description": scope, "action": "execute"},
+                 {"label": "另一个", "description": "直接发布", "action": "execute"}],
+        decision="手动选择", rationale="", impact="", reversible=True, confidence="high",
+        answer_payload={}, context_refs=[], actor_model="owner", status="requires_user", decision_type="advice",
+    )
+    service.claim_owner_choice(choice.id, "添加选项", "user", "feishu", execution_request="添加选项")
+    row = engine.store.begin_turn(
+        project.id, user_request="我选择：添加选项", parent_decision_id=choice.id,
+        reply_context={"kind": "decision", "subject_type": "project_decision",
+                       "subject_ref": choice.id, "summary": "用户选择：添加选项"},
+    )
+    ref = f"{row.active_history_round_id}:instruction:1"
+
+    async def review(turn, content, remaining, quote=""):
+        job = service.ensure_project_owner_review_job(
+            project.id, request_item_id=f"report:{turn}", native_turn_id=turn,
+            title="进展", content=content, user_request=row.last_user_request,
+            report_card={"projection_key": turn, "message_id": f"original-{turn}"},
+        )
+        engine.store.set_turn(project.id, turn_id=None, status="idle")
+        service.mark_project_owner_review_running(job.id)
+        reviewer.return_value = root.ProjectOwner._validated_result(
+            dict(outcome="advise", decision="继续", rationale="仍缺交付", impact="补齐结果",
+                 confidence="high", authority_refs=[ref], unfinished_instruction_ref=ref,
+                 user_options=[{"label": "补齐", "description": "额外建议", "action": "execute"}],
+                 remaining_deliverables=remaining, delivery_evidence=quote),
+            [], context_refs=(), model="test", current_human_source_refs=(ref,),
+        )
+        await engine._review_delivered_report(
+            project, turn_id=turn, title="进展", content=content, request_origin=job.request_origin,
+            history_round_id=job.input_payload["history_round_id"], review_id=job.id,
+        )
+        return job
+
+    gaps = ["试用一次"] if case == "same_gap" else ["试用一次", "耗时记录"]
+    first = await review("first", "已添加选项，11 项测试通过", [] if case == "legacy" else gaps)
+    schedule.assert_called_once()
+    trigger, reply, *_ = engine._claim_unfinished_task(project, first.id)
+    assert trigger.count(scope) == 1 and "直接发布" not in trigger and "额外建议" not in trigger
+    engine.store.begin_turn(project.id, user_request="续做原任务未完成的部分",
+                            request_origin="task_continuation", reply_context=reply)
+    if case == "steer":
+        engine.store.append_history_instruction(project.id, "另外给出日志")
+        ref = f"{row.active_history_round_id}:instruction:2"
+    schedule.reset_mock()
+    quote = {"old_quote": "11 项测试通过", "invented": "已经部署"}.get(case, "试用结果为 42")
+    remaining = {"repeat": gaps, "renamed": ["记录耗时"], "steer": ["日志"]}.get(case, ["耗时记录"])
+    if case == "same_gap":
+        second = await review("second", "本地测试已完成，未重复执行。", gaps)
+    else:
+        second = await review("second", "11 项测试通过。试用结果为 42。", remaining, quote)
+    assert not service.get_project_decision_by_request_item_id(project.id, "report:second")
+    if case in {"progress", "steer"}:
+        schedule.assert_called_once()
+        assert second.input_payload["pending_task"]["source_ref"] == ref
+        assert engine._claim_unfinished_task(project, second.id)
+        assert not engine._claim_unfinished_task(project, second.id)
+    else:
+        schedule.assert_not_called()
+        assert not second.continue_execution and "pending_task" not in second.input_payload
+        assert not service.list_recoverable_project_owner_reviews()
+        card = str(engine.feishu_bridge.update_card.await_args.args[1])
+        assert "已停止自动续做" in card and "已安排续做" not in card
+        # An older service could have persisted this repeat just before restart.
+        pending = {"source_ref": ref, "binding": service.task_binding(project, row)}
+        second.continue_execution = True
+        second.input_payload = {**second.input_payload, "pending_task": pending}
+        session.commit()
+        with Session(session.get_bind()) as recovered:
+            saved = recovered.get(ProjectOwnerReview, second.id)
+            assert not root._pending_task_session(
+                ProjectService(recovered), recovered.get(Project, project.id), saved, pending,
+            )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("interruption", [
     "restart", "before_card", "enqueue_failure", "after_claim", "pause", "disabled",
     "new_input", "switch", "writer", "claude", "failed_delivery", "steer_after_claim",

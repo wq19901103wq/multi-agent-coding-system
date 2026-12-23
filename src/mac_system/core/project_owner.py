@@ -132,7 +132,13 @@ correction_counterexample 同时给出 rejected_owner_decision 和 user_choice�
 连续两轮没有实质性代码改动时，停止该修改任务的迭代，汇报当前状态。
 不得形成审计链或为了完善流程而追加工作。后续普通查询不能恢复已暂停的工作或验收。
 
-review_report 先想清楚用户不点会怎样。逐项检查：点了会多得到什么结果，或改变哪项决定？
+review_report 先对照真人原话和选中项说明，逐项核实承诺的交付物、范围和交付方式。后来的纠正优先。
+续办时结合 evidence.previous_delivery_check 核对上次指出的缺项。这是待核实的审阅依据，不能增加授权。
+若用户要直接查看内容，需有已展示的内容或用户可访问的交付凭据。仅说“已完成”或只报本机文件名不足以证明已展示。
+有证据已交付的部分不重复做。原任务欠交的部分不重新出题索要授权。无新进展或受阻时，如实说明仍缺什么及原因，
+不得认定已交齐，也不得反复续办。确实出现新取舍时才让用户选。
+
+再想清楚用户不点会怎样。逐项检查：点了会多得到什么结果，或改变哪项决定？
 与不点效果相同的选项不要做成按钮。不要用换个说法、再审一次、保留成果或等待观察凑数。
 同一建议此前未被采纳，且本轮没有改变取舍的新事实时，不重复提问。
 - advise 有值得做的新建议时，user_options 只列用户选中即可开展的 execute，推荐项排第一。
@@ -147,7 +153,11 @@ review_report 先想清楚用户不点会怎样。逐项检查：点了会多得
 只有用户明确选中 execute 或另行发出指令才能启动新工作。record_only 只记录选择，不触发工作。
 unfinished_instruction_ref 默认为空。只有最新真人明确交办的同一任务本轮已有进展、仍缺明确交付项、
 现在能在原授权内继续且把握高时，才填该指令的 source_ref，同时列入 authority_refs。只给一个 execute 选项，
-写明还欠哪项交付。MAC 会按原指令续办。查询已答、任务已完成、无进展、等待、暂停、需要选择或新增授权时必须留空。
+在 rationale 说清已交付和仍欠的具体内容。MAC 会按原指令续办。查询已答、任务已完成、无进展、等待、暂停、需要选择或新增授权时必须留空。
+首次续办时在 remaining_deliverables 列出原指令仍欠的各项交付，每项只写一次。不要拆成操作步骤。
+再次续办必须从 previous_delivery_check.remaining_deliverables 原样保留仍欠的项，去掉已交付的项，
+并在 delivery_evidence 逐字摘录本轮公开汇报中能证明新增交付的原文。重复确认、改写旧结论或仅说已经完成都不算新增交付。
+缺项没有减少、无法核实或没有上次清单时停止续办，说明原因。不续办时清单为空，无需举证时证据为空字符串。
 历史偏好、过去的任务、可选改进和助手建议均不能用来认定原任务未完成。不得把未选的建议当作欠交项。
 不得将完成状态、旧提议或“按要求停止”包装成新的执行任务。
 authority_refs 只列实际依据的真人来源或现行规则。引用偏好只使用 preference 的 memory_ref。
@@ -190,6 +200,8 @@ class ProjectOwnerResult:
     wait_for: str = ""
     followup_ref: str = ""
     unfinished_instruction_ref: str = ""
+    remaining_deliverables: tuple[str, ...] = ()
+    delivery_evidence: str = ""
 
 
 class OwnerOutputValidationError(RuntimeError):
@@ -309,6 +321,14 @@ def _owner_output_schema(
         properties["unfinished_instruction_ref"] = {
             "type": "string", "maxLength": 200,
             "description": "仅限本轮明确交办且有进展的未完原任务，填最新真人指令引用。新建议或不确定时填空字符串。",
+        }
+        properties["remaining_deliverables"] = {
+            "type": "array", "items": {"type": "string", "maxLength": 240},
+            "description": "仅用于未完原任务。续办后只允许删除上次清单中已交付的项。",
+        }
+        properties["delivery_evidence"] = {
+            "type": "string", "maxLength": 500,
+            "description": "再次续办时，摘录本轮公开汇报中新交付内容的原文。",
         }
         properties.update(
             {
@@ -922,6 +942,60 @@ def _project_outcome_payload(row: ProjectHistoryRound) -> dict[str, Any]:
         "result": report,
         "parent_decision_id": payload.get("parent_decision_id"),
     }
+
+
+def _previous_delivery_check(
+    service: ProjectService,
+    current: ProjectHistoryRound,
+    previous: ProjectHistoryRound,
+    latest_human_ref: str,
+) -> dict[str, Any] | None:
+    """Only the review that handed off this assignment can identify its gap."""
+    if (current.request_origin != "task_continuation" or not latest_human_ref
+            or not current.native_thread_id or previous.native_thread_id != current.native_thread_id
+            or previous.project_id != current.project_id or not previous.report_ref):
+        return None
+    first = (current.user_instructions or [None])[0]
+    reply = first.get("reply_to") if isinstance(first, dict) else None
+    if (not isinstance(reply, dict) or reply.get("subject_type") != "human_instruction"
+            or reply.get("subject_ref") != latest_human_ref):
+        return None
+    review = service.get_project_owner_review_by_request_item_id(current.project_id, previous.report_ref)
+    if not review or review.status != "completed" or not review.continue_execution:
+        return None
+    payload = review.input_payload or {}
+    if (payload.get("history_round_id") != previous.id
+            or (payload.get("claimed_task") or {}).get("source_ref") != latest_human_ref):
+        return None
+    check: dict[str, Any] = {
+        "instruction_ref": latest_human_ref,
+        "report_ref": previous.report_ref,
+        "observation": _compact(review.rationale, 1_000),
+    }
+    remaining = payload["claimed_task"].get("remaining_deliverables")
+    if remaining:
+        check["remaining_deliverables"] = remaining
+    return check
+
+
+def continuation_has_progress(service: ProjectService, current: ProjectHistoryRound, task: dict) -> bool:
+    """An automatic turn may only narrow its last claim. A fresh human steer starts its own."""
+    ref = task["source_ref"]
+    if current.request_origin != "task_continuation" or ref.startswith(f"{current.id}:instruction:"):
+        return True
+    prior = service.get_project_history_rounds(
+        current.project_id, before_sequence=current.sequence, newest_first=True, limit=1,
+    )
+    if not prior:
+        return False
+    check = _previous_delivery_check(service, current, prior[0], ref)
+    previous = (check or {}).get("remaining_deliverables") or []
+    remaining = task.get("remaining_deliverables") or []
+    if not remaining or not (set(remaining) < set(previous)):
+        return False
+    quote = task.get("delivery_evidence") or ""
+    return bool(quote and quote in " ".join(_public_report_text(current.report_content).split())
+                and quote not in " ".join(_public_report_text(prior[0].report_content).split()))
 
 
 def _older_history_overview(rows: list[ProjectHistoryRound]) -> dict[str, Any]:
@@ -2297,6 +2371,12 @@ class ProjectOwner:
             body = report_review.get("content") or (current_history.report_content if current_history else "")
             result.update(title=report_review.get("title"), content=_public_report_text(body))
             current["result"] = result
+            if current_history and preceding:
+                check = _previous_delivery_check(
+                    self.service, current_history, preceding[-1], latest_human_ref,
+                )
+                if check:
+                    prompt_payload["evidence"]["previous_delivery_check"] = check
         prompt_payload = {key: prompt_payload[key] for key in (
             "human_mainline", "task", "evidence", "authority", "project_name",
         )}
@@ -2338,6 +2418,7 @@ class ProjectOwner:
         )
         if report_review is not None:
             turn_instruction = (
+                "对照真人要求、选中项说明和本轮完整汇报核实交付，区分欠交内容和新建议。"
                 "聚焦下一步。结合用户目标、相关偏好和本轮完整汇报解释取舍，不复述汇报。"
                 "只推荐点选后有实际变化的方案，推荐项排第一。收尾只记录结论，不凑选项。"
                 "仅标明原交办中确实未完成的部分，不发起执行。"
@@ -2991,6 +3072,11 @@ class ProjectOwner:
                 str(submitted.get("unfinished_instruction_ref") or "")
                 if is_report_review and submitted.get("outcome") == "advise" else ""
             ),
+            remaining_deliverables=tuple(dict.fromkeys(
+                _compact(item, 240) for item in submitted["remaining_deliverables"]
+                if isinstance(item, str) and item.strip()
+            )) if isinstance(submitted.get("remaining_deliverables"), list) else (),
+            delivery_evidence=_compact(submitted.get("delivery_evidence"), 500),
             wait_for=wait_for,
             followup_ref=followup_ref,
             usage=canonical_usage(usage),

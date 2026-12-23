@@ -22,7 +22,7 @@ from mac_system.core.project_owner import (
 )
 from mac_system.core.project_service import ProjectService
 from mac_system.core.root_sessions import RootSessionStore
-from mac_system.models import EventLog, Project, ProjectUser
+from mac_system.models import EventLog, Project, ProjectOwnerReview, ProjectUser
 
 
 @pytest.fixture
@@ -1350,6 +1350,82 @@ async def test_owner_continuation_keeps_parent_human_context_for_approval_scope(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["continued", "compact", "corrected", "different_claim"])
+async def test_continued_review_checks_only_the_claimed_delivery_against_the_selected_scope(
+    owner_context, monkeypatch, tmp_path, case
+):
+    from unittest.mock import AsyncMock
+
+    service, project, _ = owner_context
+    store = RootSessionStore(service.session)
+    store.set_native_thread(project.id, "thread")
+    scope = "选中项说明：直接展示两版对照和各自依据，仅供查看"
+    store.begin_turn(
+        project.id, user_request="我选择：看对照",
+        reply_context={"kind": "decision", "subject_type": "project_decision",
+                       "subject_ref": "choice", "summary": scope},
+    )
+    original = service.record_project_history_report(
+        project.id, native_turn_id="first", title="对照", content="只列了新版依据",
+        report_ref="report:first",
+    )
+    ref = f"{original.id}:instruction:1"
+    observation = "两版均已展示，仍缺原版依据。"
+    service.session.add(ProjectOwnerReview(
+        id="check", project_id=project.id, request_item_id=original.report_ref,
+        native_turn_id="first", outcome="advise", continue_execution=True,
+        decision="补齐依据", rationale=observation,
+        input_payload={"history_round_id": original.id, "claimed_task": {
+            "source_ref": "other:instruction:1" if case == "different_claim" else ref,
+            "remaining_deliverables": ["原版依据"],
+        }},
+    ))
+    service.session.commit()
+    store.begin_turn(
+        project.id, user_request="续做原任务未完成的部分", request_origin="task_continuation",
+        reply_context={"kind": "continuation", "subject_type": "human_instruction", "subject_ref": ref},
+    )
+    if case == "corrected":
+        store.append_history_instruction(project.id, "不用补了", actor_open_id="ou-user")
+    report = "之前已完成，见本机文件。"
+    current = service.record_project_history_report(
+        project.id, native_turn_id="second", title="结果", content=report, report_ref="report:second",
+    )
+    runtime = AsyncMock(active_model="owner-test")
+    runtime.run_turn.return_value = TurnResult(
+        thread_id="owner", turn_id="review", status="completed", events=(),
+        final_message=project_owner_module.json.dumps(_submission(
+            outcome="advise", answers=[], decision="本轮未补交", rationale="没有新增展示",
+            user_options=[{"label": "记录", "description": "不继续执行", "action": "record_only"}],
+        )),
+    )
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", lambda **kwargs: runtime)
+    result = await ProjectOwner(service, Settings(
+        PROJECTS_DIR=tmp_path / "projects",
+        PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id if case == "compact" else "",
+    )).review_report(
+        project, title="结果", content=report, history_round_id=current.id,
+        native_turn_id="second", request_origin="task_continuation",
+    )
+    payload = project_owner_module.json.loads(runtime.run_turn.await_args.args[0].split("数据：\n", 1)[1])
+    latest = payload["human_mainline"]["latest_instruction"]
+    if case == "corrected":
+        assert latest["text"] == "不用补了"
+    else:
+        assert latest["source_ref"] == ref and latest["reply_to"]["summary"] == scope
+    if case in {"continued", "compact"}:
+        assert payload["evidence"]["previous_delivery_check"] == {
+            "instruction_ref": ref, "report_ref": original.report_ref, "observation": observation,
+            "remaining_deliverables": ["原版依据"],
+        }
+    else:
+        assert "previous_delivery_check" not in payload["evidence"]
+    assert observation not in str(payload["authority"]["current_human_instructions"])
+    assert payload["evidence"]["current_project_outcome"]["result"]["content"] == report
+    assert not result.unfinished_instruction_ref
+
+
+@pytest.mark.asyncio
 async def test_owner_review_treats_same_turn_human_steer_as_current_authority(
     owner_context, monkeypatch, tmp_path
 ):
@@ -2070,6 +2146,7 @@ def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
         "只有用户明确选中 execute", "record_only 只记录选择", "后续普通查询不能恢复已暂停的工作",
         "不要用 record_only 代替执行选项",
         "用户不点会怎样", "只有一个有用方案就只给一个", "不重复提问",
+        "选中项说明", "previous_delivery_check", "不足以证明已展示", "不得反复续办",
         "不能用它承诺会修改、回滚", "避免把查明情况与另需授权的操作捆绑",
         "至少两处不同真人消息或选择", "不得写入 project_policy_observations",
         "即使正确原则已存在也要指明替换关系", "不要为了显得考虑全面而批量重读旧汇报",
