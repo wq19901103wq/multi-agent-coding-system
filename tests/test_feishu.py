@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -27,6 +28,7 @@ from mac_system.feishu.ws_client import FeishuWebSocketClient, _run_account_proc
 from mac_system.models import (
     ASYNC_USER_INPUT_STAGE,
     Approval,
+    EventLog,
     Project,
     ProjectDecision,
     QuestionInteraction,
@@ -2058,7 +2060,7 @@ async def test_help_presents_short_mobile_commands(ctx):
         "/agents", "/a", "/agents history [页码]", "/agents stats",
         "/new", "/n", "/open", "/o", "/bind", "/b", "/unbind", "/u", "/pause", "/p",
         "/resume", "/r", "/stop", "/x", "/menu", "/m", "/help", "/h",
-        "/owner", "/ow", "/jev",
+        "/owner", "/ow", "/jev", "/approval", "/approval low", "/approval off",
     ):
         assert f"`{command}" in markdown
     assert "/newthread" not in markdown
@@ -2590,6 +2592,144 @@ async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch
     assert "原生策略 `native`" in await send("/multi native")
     assert "跟随全局默认" in await send("/multi default")
     assert "codex_multi_agent_mode" not in selected.context
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_approval_switch_is_scoped_persistent_and_does_not_answer_or_steer(ctx):
+    service = ctx.service
+    service.bot_account_id = ctx.bot_account_id = "home"
+    service.register_user_identity("ou-user", union_id="union-1")
+
+    async def send(text, **fields):
+        msg = message(text)
+        msg.message_id = f"om-{len(ctx.bridge.cards)}"
+        msg.created_at = datetime.utcnow()
+        for key, value in fields.items():
+            setattr(msg, key, value)
+        await handle_text_message(ctx, msg)
+        return str(ctx.bridge.cards[-1][2])
+
+    assert "请先创建或切换" in await send("/approval low")
+    other, project = [
+        await service.create_project(name, "feature", "demo", creator_open_id="ou-user", feishu_chat_id="oc-chat")
+        for name in ("other", "selected")
+    ]
+    service.set_execution_status(project.id, "running")
+    pending = QuestionInteraction(id="pending", project_id=project.id, stage="native_approval", batch_key="op")
+    service.session.add(pending)
+    service.session.commit()
+    assert "低风险自动审批已关闭" in await send("/approval")
+    delayed = datetime.utcnow()
+    card = await send("/approval low", message_id="om-enable")
+    assert "selected" in card and "低风险自动审批已开启" in card and "终端命令" in card
+    service.session.expire_all()
+    grant = service.get_operation_approval_authorization(project.id, low_risk_computer=True)
+    assert grant["scope"] == "computer_use_once"
+    assert grant["authority_ref"] == "feishu:home:message:om-enable"
+    assert grant["authority_text"] == "/approval low"
+    assert service.get_operation_approval_authorization(project.id) is None
+    assert service.get_operation_approval_authorization(other.id, low_risk_computer=True) is None
+    assert service.get_native_approval_authorization(
+        project.id, "item/commandExecution/requestApproval", {"command": "ps -p 1"},
+    ) is None
+    assert "已开启" in await send("/approval low")
+    assert project.approval_config["authorization"] == grant
+    assert "已开启" in await send("/approval")
+    assert "未修改" in await send("/approval off", parent_id="om-old")
+    assert "已关闭" in await send("/approval off")
+    assert "过期" in await send("/approval low", created_at=delayed)
+    assert service.get_operation_approval_authorization(project.id, low_risk_computer=True) is None
+    assert project.approval_config == other.approval_config == {"mode": "normal"}
+    events = service.session.exec(select(EventLog).where(
+        EventLog.message == "Project approval policy changed",
+    ).order_by(EventLog.id)).all()
+    assert [(row.project_id, row.meta["authority_text"]) for row in events] == [
+        (project.id, "/approval low"), (project.id, "/approval off"),
+    ]
+    assert project.execution_status == "running"
+    assert pending.status == "pending" and pending.answered_at is None
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_approval_requires_direct_owner_and_current_verified_private_chat(ctx):
+    service = ctx.service
+    project = await service.create_project("private", "feature", "demo", creator_open_id="ou-user",
+                                           feishu_chat_id="oc-chat")
+    service.set_chat_user_context("oc-chat", "ou-other", project.id)
+    service.set_chat_user_context("oc-other", "ou-user", project.id)
+
+    async def rejected(text="/approval low", **fields):
+        msg = message(text)
+        msg.created_at = datetime.utcnow()
+        for key, value in fields.items():
+            setattr(msg, key, value)
+        await handle_text_message(ctx, msg)
+        assert "未修改" in str(ctx.bridge.cards[-1][2])
+        assert project.approval_config == {"mode": "normal"}
+
+    await rejected()  # no verified identity
+    service.register_user_identity("ou-user", user_id="user-1")
+    await rejected(open_id="ou-other")
+    await rejected(chat_id="oc-other")
+    await rejected(chat_type="group")
+    await rejected(sender_type="app")
+    await rejected(message_type="post")
+    await rejected(parent_id="om-old")
+    await rejected(attachments=[MessageAttachment("image", "image", "image")])
+    await rejected(message_id="")
+    await rejected(created_at=None)
+    await rejected(created_at=datetime.utcnow() - timedelta(days=1))
+    other = await service.create_project("another", "feature", "demo", creator_open_id="ou-user",
+                                         feishu_chat_id="oc-chat")
+    await rejected(created_at=project.created_at)
+    assert other.approval_config == {"mode": "normal"}
+    service.set_chat_user_context("oc-chat", "ou-user", project.id)
+    ctx.bot_account_id = "other"
+    await rejected()
+    ctx.bot_account_id = "default"
+    for text in ("/approval auto", "/approval low extra", "/approval low\n/approval off", "/approval on"):
+        await rejected(text)
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_approval_preserves_other_grants_and_reports_paused_state(ctx):
+    service = ctx.service
+    service.register_user_identity("ou-user", user_id="user-1")
+    project = await service.create_project("test", "feature", "demo", creator_open_id="ou-user",
+                                           feishu_chat_id="oc-chat")
+    project.status = "paused"
+    service.session.commit()
+
+    async def send(text):
+        msg = message(text)
+        msg.created_at = datetime.utcnow()
+        msg.message_id = f"om-{len(ctx.bridge.cards)}"
+        await handle_text_message(ctx, msg)
+        return str(ctx.bridge.cards[-1][2])
+
+    assert "项目暂停中" in await send("/approval low")
+    assert service.get_operation_approval_authorization(project.id, low_risk_computer=True) is None
+    project.status = "active"
+    service.session.commit()
+    grant = service.get_operation_approval_authorization(project.id, low_risk_computer=True)
+    assert grant["scope"] == "computer_use_once"
+    for overrides, label in (
+        ({"scope": "native_once"}, "原生按次自动审批"),
+        ({"scope": "commands", "commands": [
+            {"command": "git status", "cwd": "/repo", "environmentId": "local"},
+        ]}, "清单"),
+        ({"human_id": "other"}, "原授权无效"),
+    ):
+        original = {"mode": "auto", "authorization": {**grant, **overrides}}
+        project.approval_config = original
+        service.session.commit()
+        assert label in await send("/approval")
+        for cmd in ("/approval low", "/approval off"):
+            assert "未修改" in await send(cmd)
+            assert project.approval_config == original
     assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
 
 

@@ -443,7 +443,7 @@ class ProjectService:
     def get_native_approval_authorization(
         self, project_id: str, method: str, params: dict[str, Any],
     ) -> dict[str, str] | None:
-        """Resolve an operator-installed grant for the bound private chat."""
+        """Resolve a project grant for the bound private chat."""
         if params.get("provider", "Codex") != "Codex":
             return None
         if method == "item/commandExecution/requestApproval":
@@ -473,9 +473,8 @@ class ProjectService:
         # Only the adapter can attest the origin, risk and live operation.
         return self._bound_approval_grant(project_id, None, {}, low_risk_computer=low_risk_computer)
 
-    def _bound_approval_grant(
-        self, project_id: str, method: str | None, params: dict[str, Any], *, low_risk_computer: bool = False,
-    ) -> dict[str, str] | None:
+    def _approval_binding(self, project_id: str) -> tuple[Project, dict[str, str]] | None:
+        """Use the same private-chat and identity checks when issuing and using a grant."""
         rows = self.session.exec(
             select(Project, ProjectChat, ProjectUser, UserIdentityLink)
             .join(ProjectChat, ProjectChat.project_id == Project.id)
@@ -493,22 +492,119 @@ class ProjectService:
         if len(rows) != 1:
             return None
         project, binding, member, identity = rows[0]
-        config = project.approval_config
-        if project.status != "active" or not isinstance(config, dict) or config.get("mode") != "auto":
+        if (
+            project.feishu_chat_type != "p2p"
+            or binding.chat_type != "p2p"
+            or binding.relation != "origin"
+            or not binding.chat_id
+            or binding.chat_id != project.feishu_chat_id
+            or binding.bot_account_id != project.bot_account_id
+            or member.role != "owner"
+            or identity is None
+            or not identity.human_id
+            or not (identity.feishu_user_id or identity.feishu_union_id)
+        ):
             return None
+        return project, {
+            "project_id": project.id,
+            "chat_binding_id": binding.id,
+            "chat_id": binding.chat_id,
+            "bot_account_id": project.bot_account_id,
+            "owner_open_id": member.open_id,
+            "identity_link_id": identity.id,
+            "human_id": identity.human_id,
+        }
+
+    @staticmethod
+    def _approval_policy(project: Project, scope: dict[str, str]) -> str:
+        config = project.approval_config
+        if config in ({}, {"mode": "normal"}):
+            return "normal"
+        if not isinstance(config, dict) or config.get("mode") != "auto":
+            return "invalid"
         grant = config.get("authorization")
         if not isinstance(grant, dict) or not all(
             isinstance(grant.get(field), str) and grant[field].strip()
             for field in ("authority_ref", "authority_text")
         ):
-            return None
+            return "invalid"
+        if any(grant.get(key) != value for key, value in scope.items()):
+            return "invalid"
         policy = grant.get("scope", "commands")
+        if policy in ("computer_use_once", "native_once") and "commands" not in grant:
+            return policy
+        if policy == "commands" and isinstance(grant.get("commands"), list) and grant["commands"]:
+            return policy
+        return "invalid"
+
+    def project_approval_policy(
+        self, project_id: str, *, chat_id: str, open_id: str, command: str,
+        message_id: str, created_at: datetime | None,
+    ) -> str:
+        """Read or toggle only the standalone Computer Use grant."""
+        requested = {"/approval": None, "/approval low": "computer_use_once", "/approval off": "normal"}
+        if command.lower() not in requested:
+            raise ValueError("请用 `/approval` 查看，`/approval low` 开启，`/approval off` 关闭。")
+        target = requested[command.lower()]
+        if target:
+            if not message_id.strip() or created_at is None:
+                raise ValueError("缺少原始消息标识或时间，请在项目原私聊中重新发送。")
+            # Serialize with project switches and later commands before resolving the binding.
+            selected = self.session.exec(
+                update(ChatUserContext).where(
+                    ChatUserContext.chat_id == self._scoped_chat_id(chat_id),
+                    ChatUserContext.open_id == open_id,
+                    ChatUserContext.active_project_id == project_id,
+                    ChatUserContext.selected_at <= created_at,
+                    or_(ChatUserContext.last_event_at.is_(None), ChatUserContext.last_event_at < created_at),
+                ).values(last_event_at=created_at).execution_options(synchronize_session=False)
+            )
+            if selected.rowcount != 1:
+                self.session.rollback()
+                raise ValueError("项目已切换或命令已过期，请确认当前项目后重新发送。")
+
+        binding = self._approval_binding(project_id)
+        if (binding is None or binding[1]["bot_account_id"] != self.bot_account_id
+                or binding[1]["chat_id"] != chat_id or binding[1]["owner_open_id"] != open_id
+                or binding[0].status not in ("active", "paused")):
+            self.session.rollback()
+            raise ValueError("仅项目本人可在身份已核实的原私聊中查看或修改审批策略。")
+        project, scope = binding
+        current = self._approval_policy(project, scope)
+        if not target:
+            return current
+        if current not in ("normal", "computer_use_once"):
+            self.session.rollback()
+            raise ValueError("已有其他策略或授权已失效。请用 `/approval` 查看，低风险开关不会覆盖它。")
+        if current != target:
+            source = {"authority_ref": f"feishu:{self.bot_account_id}:message:{message_id}",
+                      "authority_text": command}
+            project.approval_config = (
+                {"mode": "auto", "authorization": {**scope, **source, "scope": target}}
+                if target == "computer_use_once" else {"mode": "normal"}
+            )
+            self.session.add(EventLog(
+                project_id=project_id, level="INFO", message="Project approval policy changed",
+                meta={**source, "previous": current, "policy": target, "actor_open_id": open_id},
+            ))
+        self.session.commit()
+        return target
+
+    def _bound_approval_grant(
+        self, project_id: str, method: str | None, params: dict[str, Any], *, low_risk_computer: bool = False,
+    ) -> dict[str, str] | None:
+        binding = self._approval_binding(project_id)
+        if binding is None or binding[0].status != "active":
+            return None
+        project, scope = binding
+        policy = self._approval_policy(project, scope)
+        if policy in ("normal", "invalid"):
+            return None
+        grant = project.approval_config["authorization"]
         if policy == "computer_use_once":
-            if low_risk_computer is not True or method is not None or "commands" in grant:
+            if low_risk_computer is not True or method is not None:
                 return None
         elif policy == "native_once":
-            if "commands" in grant:
-                return None
             if method == "item/commandExecution/requestApproval":
                 choices = params.get("availableDecisions")
                 command = params.get("command")
@@ -549,30 +645,6 @@ class ProjectService:
             if not isinstance(commands, list) or command_scope not in commands:
                 return None
         else:
-            return None
-        if (
-            project.feishu_chat_type != "p2p"
-            or binding.chat_type != "p2p"
-            or binding.relation != "origin"
-            or not binding.chat_id
-            or binding.chat_id != project.feishu_chat_id
-            or binding.bot_account_id != project.bot_account_id
-            or member.role != "owner"
-            or identity is None
-            or not identity.human_id
-            or not (identity.feishu_user_id or identity.feishu_union_id)
-        ):
-            return None
-        scope = {
-            "project_id": project.id,
-            "chat_binding_id": binding.id,
-            "chat_id": binding.chat_id,
-            "bot_account_id": project.bot_account_id,
-            "owner_open_id": member.open_id,
-            "identity_link_id": identity.id,
-            "human_id": identity.human_id,
-        }
-        if any(grant.get(key) != value for key, value in scope.items()):
             return None
         return {**scope, "scope": policy, "authority_ref": grant["authority_ref"], "authority_text": grant["authority_text"]}
 

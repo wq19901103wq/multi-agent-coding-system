@@ -466,6 +466,7 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 | `/multi limit 16` | — | 设置本项目每批任务上限，数字可换成任意正整数。默认 8 项，含全部下级派工。不同批次可以同时运行。`/multi limit off` 放开，`/multi limit default` 恢复默认 |
 | `/multi emergency` | — | 卡住时单独发送，停用当前项目的 MAC 派工并取消当前执行和排队任务。保留文件和会话，清理未确认时用 `/reset` 重试 |
 | `/owner [on或off]` | `/ow` | 查看、开启或关闭当前项目 Owner |
+| `/approval` | — | 查看当前项目审批策略。在原私聊中单独发送 `/approval low` 开启低风险电脑操作自动审批，`/approval off` 关闭。仅限 Codex 内置电脑操作，不放行终端命令、文件修改或额外权限。 |
 | `/jev` | `/owner jev` | 查看当前私聊项目的 [JEV 偏好提示](docs/owner-choice-jev.md)。用 `/jev 0.9` 调整阈值，`/jev default` 恢复默认 1。只有分数严格高于阈值才提示，始终由你选。 |
 | `/new` | `/n` | 保留项目文件，开始新对话；不清空项目管理历史 |
 | `/pause` | `/p` | 将项目标为暂停，保留会话；要中断当前执行请用 `/stop` |

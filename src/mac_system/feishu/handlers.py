@@ -143,6 +143,7 @@ _KNOWN_COMMANDS = {
     "/agent",
     "/owner",
     "/jev",
+    "/approval",
     "/multi",
     "/newthread",
     "/model",
@@ -1057,6 +1058,41 @@ def _is_emergency_request(text: str) -> bool:
     return text.casefold().split(maxsplit=2)[:2] == ["/multi", "emergency"]
 
 
+async def _handle_approval_command(ctx: FeishuHandlerContext, msg: TextMessage) -> None:
+    if (msg.sender_type != "user" or msg.message_type != "text" or not msg.is_command
+            or msg.parent_id or msg.attachments or msg.mentions or not msg.chat_id
+            or msg.chat_type != "p2p" or ctx.bot_account_id != ctx.service.bot_account_id):
+        await _send_card(ctx, msg.open_id, "审批设置未修改",
+                         "请在项目原私聊里单独发送 `/approval`，勿引用消息或带附件。", color="orange")
+        return
+    project = _active_project(ctx, msg.open_id)
+    if project is None:
+        await _send_card(ctx, msg.open_id, "项目审批", "请先创建或切换项目。", color="orange")
+        return
+    try:
+        policy = ctx.service.project_approval_policy(
+            project.id, chat_id=msg.chat_id, open_id=msg.open_id, command=msg.text.strip(),
+            message_id=msg.message_id, created_at=msg.created_at,
+        )
+    except ValueError as exc:
+        await _send_card(ctx, msg.open_id, "审批设置未修改", str(exc), color="orange")
+        return
+
+    status = {
+        "normal": "低风险自动审批已关闭。用 `/approval low` 开启。",
+        "computer_use_once": "低风险自动审批已开启。用 `/approval off` 关闭。",
+        "native_once": "已启用原生按次自动审批，可覆盖命令、文件修改、本轮权限和低风险电脑操作。低风险开关不覆盖此策略。",
+        "commands": "仅自动批准清单中完全匹配的命令。低风险开关不覆盖此策略。",
+        "invalid": "原授权无效，当前不会自动批准。低风险开关不覆盖原设置。",
+    }[policy]
+    if policy in ("normal", "computer_use_once"):
+        status += ("\n\n仅限 Codex 内置电脑操作的低风险请求，每次只允许本次。"
+                   "终端命令、文件修改和额外权限仍需确认。已有待审批卡片仍需手动处理。")
+    if project.status == "paused":
+        status += "\n\n项目暂停中，恢复后按以上设置处理新请求。"
+    await _send_card(ctx, msg.open_id, "项目审批", f"**{project.name or project.id}**\n\n{status}")
+
+
 async def _handle_emergency_native(ctx: FeishuHandlerContext, msg: TextMessage) -> None:
     if (msg.sender_type != "user" or msg.message_type != "text" or msg.parent_id
             or msg.attachments or len(msg.text.split()) != 2):
@@ -1101,6 +1137,10 @@ async def handle_text_message(
             await _send_card(ctx, msg.open_id, "合并转发未读取", str(exc), color="orange")
             return
     text = msg.text.strip()
+    # Never let a quoted approval command select another project or answer a pending question.
+    if text and text.split(maxsplit=1)[0].lower() == "/approval":
+        await _handle_approval_command(ctx, msg)
+        return
     if _is_emergency_request(text):
         await _handle_emergency_native(ctx, msg)
         return
@@ -1367,6 +1407,7 @@ async def _handle_command(
                     "- `/agent`：查看项目执行助手；`/agent codex`、`/agent kimi` 切换后续消息\n"
                     "- `/owner` 或 `/ow`：查看 Owner；加 `on` / `off` 可启用或关闭\n"
                     "- `/jev` 查看本项目偏好提示阈值，`/jev 0.9` 调整，`/jev default` 恢复默认 1（关闭）\n"
+                    "- `/approval` 查看本项目审批策略，`/approval low` 开启低风险电脑操作自动审批，`/approval off` 关闭\n"
                     "- `/multi` 查看本项目派工模式，`/multi native` 回退，`/multi proactive` 恢复按需派工，`/multi default` 恢复默认模式\n"
                     "- `/multi limit 16` 设置每批任务上限（含下级），`/multi limit off` 放开，`/multi limit default` 恢复默认\n"
                     "- 卡住时单独发送 `/multi emergency` 强制回退，取消当前执行和排队任务\n"
