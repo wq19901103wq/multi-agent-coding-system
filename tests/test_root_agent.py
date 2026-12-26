@@ -388,6 +388,8 @@ def root_context(tmp_path, request):
         db = create_engine(
             f"sqlite:///{tmp_path / 'pool.db'}", pool_size=6, max_overflow=0, pool_timeout=0.2
         )
+    elif getattr(request, "param", None) == "file":
+        db = create_engine(f"sqlite:///{tmp_path / 'root.db'}")
     else:
         db = create_engine("sqlite:///:memory:")
     SQLModel.metadata.create_all(db)
@@ -2320,9 +2322,20 @@ async def test_async_answer_never_runs_in_replacement_runtime(root_context, monk
         )
 
 
+def _installed_cli(workspace, name):
+    # The registry checks for an executable even when the runtime itself is a fake.
+    binary = workspace / name
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    binary.chmod(0o700)
+    return binary
+
+
 def _quota_failover_settings(root_context):
     workspace = Path(root_context[0].get(Project, "proj-root").workspace_path).parent
     return Settings(
+        _env_file=None,
+        KIMI_BIN=_installed_cli(workspace, "kimi"),
+        CODEX_BIN=_installed_cli(workspace, "codex"),
         PROJECTS_DIR=workspace,
         PROJECT_LEAD_FAILOVER_PROVIDER="kimi_code",
         AGENT_CONFIG_PATH=workspace / "agent_config.json",
@@ -3789,6 +3802,7 @@ async def test_completed_report_is_published_before_owner_review(
         "total": 1,
         "color": "blue",
         "footer": [],
+        "context_hint": None,
         "projection_key": "root-result:turn-report-review:1",
         "message_id": "om-1",
     }

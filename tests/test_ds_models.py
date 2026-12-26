@@ -18,7 +18,7 @@ from mac_system.agents.root_runtime import (
 )
 from mac_system.config import Settings
 from mac_system.models import Project
-from tests.test_root_agent import root_context
+from tests.test_root_agent import _installed_cli, root_context
 
 
 def settings(**overrides):
@@ -377,10 +377,10 @@ async def test_proactive_switch_avoids_turn_on_fresh_quota_mark(root_context):
 
 
 @pytest.mark.asyncio
-async def test_kimi_switch_skips_channels_marked_quota_exhausted(root_context):
+async def test_kimi_switch_skips_channels_marked_quota_exhausted(root_context, tmp_path):
     from mac_system.core.provider_status import record_backend_status
     session, engine = root_context
-    engine.settings = settings()  # default base URL is not a known DS channel
+    engine.settings = settings(CLAUDE_BIN=_installed_cli(tmp_path, "claude"))
     engine.store.ensure("proj-root", provider="kimi_code")
     engine.store.set_native_thread("proj-root", "old-kimi-thread")
     project = session.get(Project, "proj-root")
@@ -507,12 +507,13 @@ def test_provider_usage_window_exhaustion():
 
 
 @pytest.mark.asyncio
-async def test_saved_ds_choice_cannot_redirect_kimi_handoff_to_exhausted_channel(root_context):
+async def test_saved_ds_choice_cannot_redirect_kimi_handoff_to_exhausted_channel(root_context, tmp_path):
     from mac_system.core.provider_status import record_backend_status, unusable_backend
 
     session, engine = root_context
     engine.settings = settings(ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic",
-                               CLAUDE_MODEL="deepseek-v4-pro")
+                               CLAUDE_MODEL="deepseek-v4-pro",
+                               CLAUDE_BIN=_installed_cli(tmp_path, "claude"))
     engine.store.ensure("proj-root", provider="kimi_code")
     project = session.get(Project, "proj-root")
     project.context = write_ds_selection(project.context, "claude_code", "volcengine", "flash")

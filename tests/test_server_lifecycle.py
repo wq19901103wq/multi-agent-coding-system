@@ -16,12 +16,21 @@ def run_stop_script(tmp_path, disabled_state, venv_name, extra_env=None):
     source = Path(__file__).resolve().parents[1] / "scripts" / "stop_server.sh"
     script = scripts / source.name
     shutil.copyfile(source, script)
+    # "exec sudo" bypasses shell functions. Never invoke a host privilege prompt.
+    sudo = scripts / "sudo"
+    sudo.write_text("#!/bin/sh\necho 'unexpected sudo invocation' >&2\nexit 1\n")
+    sudo.chmod(0o700)
     shim = tmp_path / "commands.sh"
     shim.write_text(r'''
 state="$TEST_DISABLED"
+id() {
+    if [ "$#" = 1 ] && [ "$TEST_DOMAIN" = system ]; then echo 0; else echo 501; fi
+}
 launchctl() {
     case "$1" in
-        print) echo 'pid = 42';;
+        print)
+            [[ "$2" == "$TEST_DOMAIN/"* ]] || return 1
+            echo 'pid = 42';;
         print-disabled)
             echo "\"com.mac-system.dev\" => $state";;
         disable)
@@ -52,6 +61,7 @@ sleep() {
     return subprocess.run(
         ["bash", str(script)], capture_output=True, text=True,
         env={**os.environ, "BASH_ENV": str(shim), "TEST_ROOT": str(tmp_path),
+             "PATH": f"{scripts}:/usr/bin:/bin", "TEST_DOMAIN": "gui",
              "TEST_DISABLED": disabled_state, "TEST_VENV_NAME": venv_name,
              **(extra_env or {})},
         timeout=10,
@@ -60,8 +70,9 @@ sleep() {
 
 @pytest.mark.parametrize("disabled_state", ["enabled", "disabled", "true"])
 @pytest.mark.parametrize("venv_name", [".venv", ".worktrees/feat-core/.venv"])
-def test_stop_waits_for_process_after_port_closes(tmp_path, disabled_state, venv_name):
-    result = run_stop_script(tmp_path, disabled_state, venv_name)
+@pytest.mark.parametrize("domain", ["gui", "system"])
+def test_stop_waits_for_process_after_port_closes(tmp_path, disabled_state, venv_name, domain):
+    result = run_stop_script(tmp_path, disabled_state, venv_name, {"TEST_DOMAIN": domain})
     assert result.returncode == 0, result.stderr
     actions = (tmp_path / "actions").read_text().splitlines()
     expected = ["TERM", "wait", "wait", "bootout"]

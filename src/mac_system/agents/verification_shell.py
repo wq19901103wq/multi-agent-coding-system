@@ -20,7 +20,9 @@ _PROFILE = """
 (allow process-exec process-fork sysctl-read)
 (allow file-read-metadata (path-ancestors (param "WORK"))
     (path-ancestors (param "BIN")) (path-ancestors (param "SCRATCH")))
+(allow file-read-metadata (path-ancestors (param "PYTHON_LIBRARY")))
 (allow file-read* file-map-executable
+    (literal (param "PYTHON_LIBRARY"))
     (subpath (param "BIN")) (subpath (param "LIB"))
     (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib")
     (subpath "/System/Library") (subpath "/Library/Developer/CommandLineTools")
@@ -35,6 +37,16 @@ _PROFILE = """
 
 def search_path() -> str:
     return f"{Path(sys.base_prefix).resolve()}/bin:/usr/bin:/bin"
+
+
+def _framework_library(prefix: Path) -> Path:
+    if prefix.parent.name == "Versions" and prefix.parent.parent.name == "Python.framework":
+        library = prefix / "Python"
+        # Reject symlinks that leave the interpreter's existing read boundary.
+        if library.is_file() and library.resolve() == library:
+            return library
+    # An inert literal within a directory the profile already permits.
+    return prefix / "lib"
 
 
 async def verify_shell(work: Path, command: str, timeout: float) -> dict:
@@ -53,6 +65,7 @@ async def verify_shell(work: Path, command: str, timeout: float) -> dict:
             proc = await asyncio.create_subprocess_exec(
                 _SEATBELT, "-D", f"WORK={work}", "-D", f"SCRATCH={scratch}",
                 "-D", f"BIN={python}/bin", "-D", f"LIB={python}/lib",
+                "-D", f"PYTHON_LIBRARY={_framework_library(python)}",
                 "-p", _PROFILE, "/bin/sh", "-c", command,
                 env=env, cwd=work, start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)

@@ -164,15 +164,22 @@ async def test_engine_catalog_always_closes_connection(root_context, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_engine_model_picker_keeps_unsupported_provider_and_session(root_context):
+@pytest.mark.parametrize("provider", ["kimi_code", "unsupported"])
+async def test_engine_model_picker_preserves_provider_and_session(root_context, provider):
     session, engine = root_context
-    row = engine.store.ensure("proj-root", provider="kimi_code")
-    row.native_thread_id = "kimi-session"
+    row = engine.store.ensure("proj-root", provider=provider)
+    row.native_thread_id = "existing-session"
     session.commit()
-    with pytest.raises(RuntimeError, match="不支持 /model"):
-        await engine.list_lead_models("proj-root")
+    if provider == "kimi_code":
+        models = await engine.list_lead_models("proj-root")
+        assert [(item["model"], item["displayName"]) for item in models] == [
+            ("k3.2-flash", "Kimi K3.2 Flash")
+        ]
+    else:
+        with pytest.raises(RuntimeError, match="不支持 /model"):
+            await engine.list_lead_models("proj-root")
     session.refresh(row)
-    assert (row.provider, row.native_thread_id) == ("kimi_code", "kimi-session")
+    assert (row.provider, row.native_thread_id) == (provider, "existing-session")
 
 
 @pytest.mark.asyncio

@@ -356,6 +356,66 @@ async def test_verification_shell_bounds_and_unavailable(tmp_path, monkeypatch):
     assert not (tmp_path / "bad").exists()
 
 
+def test_verification_shell_framework_library(tmp_path):
+    from mac_system.agents import verification_shell as shell
+
+    versions = tmp_path.resolve() / "Python.framework" / "Versions"
+    prefix = versions / "3.10"
+    prefix.mkdir(parents=True)
+    current = versions / "Current"
+    current.symlink_to(prefix, target_is_directory=True)
+    library = prefix / "Python"
+    library.touch()
+    assert shell._framework_library(current.resolve()) == library
+
+    regular = tmp_path.resolve() / "regular"
+    regular.mkdir()
+    outside = regular / "Python"
+    outside.touch()
+    assert shell._framework_library(regular) == regular / "lib"
+    library.unlink()
+    library.symlink_to(outside)
+    assert shell._framework_library(prefix) == prefix / "lib"
+
+
+@pytest.mark.asyncio
+async def test_verification_shell_interpreter_isolation(tmp_path, monkeypatch):
+    import shlex
+
+    from mac_system.agents import verification_shell as shell
+
+    if not shell.AVAILABLE:
+        pytest.skip("macOS sandbox-exec required")
+    work = tmp_path.resolve() / "work"
+    work.mkdir()
+    (work / "input").write_text("ok")
+    outside = work.parent / "outside"
+    outside.write_text("private")
+    monkeypatch.setenv("PYTHONPATH", str(outside.parent))
+    code = f"""
+import errno
+import os
+from pathlib import Path
+import socket
+
+assert "PYTHONPATH" not in os.environ
+assert Path("input").read_text() == "ok"
+Path(os.environ["TMPDIR"], "output").write_text("ok")
+for path, mode in [({str(outside)!r}, "r"), ("output", "w")]:
+    try:
+        with open(path, mode):
+            raise AssertionError((path, mode))
+    except PermissionError:
+        pass
+with socket.socket() as sock:
+    assert sock.connect_ex(("127.0.0.1", 1)) in (errno.EACCES, errno.EPERM)
+print("isolated")
+"""
+    data = await shell.verify_shell(work, f"python3 -c {shlex.quote(code)}", 10)
+    assert data == {"exit_code": 0, "output": "isolated\n", "truncated": False}
+    assert not (work / "output").exists()
+
+
 @pytest.mark.parametrize(("module", "name"), [
     ("codex_worker", "CodexRuntime"),
     ("claude_worker", "ClaudeCodeRuntime"),

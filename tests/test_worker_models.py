@@ -408,7 +408,9 @@ async def test_claude_free_worker_isolated_from_paid_quota_and_credentials(root_
     key = tmp_path / "router.key"
     key.write_text("sk-or-test-only")
     config = load_agent_config(Path(__file__).resolve().parents[1] / "agent_config.json")
-    settings = Settings(_env_file=None, OPENROUTER_KEY_FILE=key, CLAUDE_BIN=key,
+    binary = tmp_path / "cli"
+    binary.touch()
+    settings = Settings(_env_file=None, OPENROUTER_KEY_FILE=key, CLAUDE_BIN=binary, CODEX_BIN=binary,
                         ANTHROPIC_BASE_URL=ARK, ANTHROPIC_AUTH_TOKEN="ark-only", CLAUDE_MODEL=FLASH)
     engine.settings.anthropic_base_url = ARK
     engine.runtime = router = build_agent_runtime(settings, config)

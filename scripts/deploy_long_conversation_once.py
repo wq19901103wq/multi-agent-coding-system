@@ -1,7 +1,7 @@
 """Drain an authorized deployment without killing the turn arranging it."""
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 import fcntl
 import json
 import os
@@ -9,14 +9,17 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import tempfile
 import time
+from urllib.request import ProxyHandler, build_opener
 
 import psutil
-from sqlalchemy import MetaData, Table
+from sqlalchemy import MetaData, Table, or_
 from sqlmodel import Session, select
 
 from mac_system.agents.process_lifecycle import host_execution_has_exited
-from mac_system.core.project_service import ProjectService
+from mac_system.core.deployment_acceptance import DEFAULT_UI, UI_CHECKS, publish_deployment
+from mac_system.core.project_service import NOTIFICATION_RETRY_MAX_AGE_SECONDS, ProjectService
 from mac_system.feishu.card import build_content_card
 from mac_system.models import (
     AgentSession,
@@ -27,6 +30,7 @@ from mac_system.models import (
     ProjectOwnerState,
     RootAgentSession,
 )
+from mac_system.runtime_version import source_version
 
 
 def write_state(path, value):
@@ -39,19 +43,30 @@ def write_state(path, value):
     temporary.replace(path)
 
 
-def defer_owners(bind, snapshot_path):
+def defer_owners(bind, snapshot_path, *, project_id=None):
     """Save recovery data before borrowing the existing Owner switch."""
     with Session(bind) as session:
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        reviews = select(ProjectOwnerReview).where(
+            ProjectOwnerReview.status.in_(["pending", "running"])
+        )
+        projects = select(Project)
+        if project_id is not None:
+            reviews = reviews.where(ProjectOwnerReview.project_id == project_id)
+            projects = projects.where(Project.id == project_id)
+        review_ids = [row.id for row in session.exec(reviews).all()]
+        if project_id is not None:
+            root = session.exec(select(RootAgentSession).where(
+                RootAgentSession.project_id == project_id
+            )).first()
+            if review_ids or (root and root.status in {"owner_reviewing", "waiting_user"}):
+                return None
         marker = datetime.utcnow()
         snapshot = {
             "started_at": marker.isoformat(),
+            "owner_deferred_at": marker.isoformat(),
             "owners": {},
-            "review_ids": [
-                row.id for row in session.exec(select(ProjectOwnerReview).where(
-                    ProjectOwnerReview.status.in_(["pending", "running"])
-                )).all()
-            ],
+            "review_ids": review_ids,
             "threads": {
                 row.project_id: row.native_thread_id
                 for row in session.exec(select(RootAgentSession)).all()
@@ -63,7 +78,7 @@ def defer_owners(bind, snapshot_path):
                 if row.status not in {"idle", "failed"} and row.active_turn_id
             },
         }
-        for project in session.exec(select(Project)).all():
+        for project in session.exec(projects).all():
             owner = session.get(ProjectOwnerState, project.id)
             if owner is not None and not owner.enabled:
                 continue
@@ -74,11 +89,11 @@ def defer_owners(bind, snapshot_path):
         owner_table = Table(
             "project_owner_states", MetaData(), autoload_with=session.connection()
         )
-        for project_id, original in snapshot["owners"].items():
-            owner = session.get(ProjectOwnerState, project_id)
+        for deferred_id, original in snapshot["owners"].items():
+            owner = session.get(ProjectOwnerState, deferred_id)
             if owner is None:
                 values = ProjectOwnerState(
-                    project_id=project_id, enabled=False, version=1, updated_at=marker
+                    project_id=deferred_id, enabled=False, version=1, updated_at=marker
                 ).model_dump()
                 values.update({
                     field: "" for field in ("goal", "status_summary", "next_direction")
@@ -94,10 +109,14 @@ def defer_owners(bind, snapshot_path):
     return snapshot
 
 
+def owner_pause_time(snapshot):
+    return datetime.fromisoformat(snapshot.get("owner_deferred_at", snapshot["started_at"]))
+
+
 def restore_owners(bind, snapshot):
     """Compare-and-restore: never overwrite a human Owner switch change."""
     restored = set()
-    marker = datetime.fromisoformat(snapshot["started_at"])
+    marker = owner_pause_time(snapshot)
     with Session(bind) as session:
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         for project_id, original in snapshot["owners"].items():
@@ -128,7 +147,7 @@ def restore_owners(bind, snapshot):
 
 def restore_reviews(bind, snapshot, restored):
     """Requeue deferred reviews and rebuild only fully delivered reports."""
-    marker = datetime.fromisoformat(snapshot["started_at"])
+    marker = owner_pause_time(snapshot)
     with Session(bind) as session:
         service = ProjectService(session)
         reviews = session.exec(select(ProjectOwnerReview).where(
@@ -228,6 +247,20 @@ def restore_reviews(bind, snapshot, restored):
         session.commit()
 
 
+def disabled_deferred_owners(bind, snapshot):
+    with Session(bind) as session:
+        service = ProjectService(session)
+        return sorted(project_id for project_id in snapshot["owners"]
+                      if session.get(Project, project_id) is not None
+                      and not service.is_project_owner_enabled(project_id))
+
+
+def recover_owners(bind, snapshot):
+    restored = restore_owners(bind, snapshot)
+    restore_reviews(bind, snapshot, restored)
+    return sorted(restored), disabled_deferred_owners(bind, snapshot)
+
+
 def matches_latest_round(session, project_id, turn_id):
     root = session.exec(select(RootAgentSession).where(
         RootAgentSession.project_id == project_id
@@ -248,7 +281,41 @@ def thread_identities(bind):
                 for row in session.exec(select(RootAgentSession)).all()}
 
 
+def owner_report_refresh_key(row):
+    kind, _, remainder = row.dedupe_key.partition(":")
+    review_id, _, _ = remainder.partition(":")
+    payload = row.payload or {}
+    message_id = payload.get("update_message_id")
+    projection_key = payload.get("projection_key")
+    turn_id = payload.get("subject_id")
+    if (kind != "project-owner-source-status" or row.intent_type != "report"
+            or payload.get("subject_type") != "root_turn"
+            or not all((review_id, message_id, projection_key, turn_id))):
+        return None
+    return (row.project_id, row.conversation_id, row.bot_account_id, row.recipient_type,
+            row.recipient_id, review_id, turn_id, projection_key, message_id)
+
+
+def current_report_deliveries(rows):
+    """Discard terminal Owner status updates superseded on the same card."""
+    completed = {}
+    for row in sorted(rows, key=lambda item: item.created_at, reverse=True):
+        payload = row.payload or {}
+        if (row.status == "sent" and row.provider_message_id
+                and row.provider_message_id == payload.get("update_message_id")
+                and payload.get("lifecycle_status") == "completed"):
+            key = owner_report_refresh_key(row)
+            if key is not None:
+                completed.setdefault(key, row.created_at)
+        if row.status == "terminal_failed" and payload.get("lifecycle_status") == "owner_reviewing":
+            successor = completed.get(owner_report_refresh_key(row))
+            if successor is not None and successor > row.created_at:
+                continue
+        yield row
+
+
 def latest_delivered_report_rows(rows):
+    rows = list(current_report_deliveries(rows))
     if not rows or any(row.status != "sent" or not row.provider_message_id for row in rows):
         return []
     messages = {}
@@ -300,8 +367,15 @@ def drain_blockers(bind, snapshot=None):
         reviews = session.exec(select(ProjectOwnerReview).where(
             ProjectOwnerReview.status.in_(["pending", "running"])
         )).all()
+        retry_cutoff = datetime.utcnow() - timedelta(seconds=NOTIFICATION_RETRY_MAX_AGE_SECONDS)
         sending = session.exec(select(NotificationOutbox).where(
-            NotificationOutbox.status == "sending"
+            NotificationOutbox.status.in_(["pending", "sending"]),
+            # Expired pending progress never returns to the dispatch loop.
+            or_(
+                NotificationOutbox.status == "sending",
+                NotificationOutbox.intent_type != "progress",
+                NotificationOutbox.updated_at >= retry_cutoff,
+            ),
         )).all()
         blockers = {
             "roots": [row.project_id for row in roots],
@@ -320,13 +394,14 @@ def drain_blockers(bind, snapshot=None):
                         or host_execution_has_exited(witness)
                     ) else ["still_running_or_unverifiable"]
                 )
-            marker = datetime.fromisoformat(snapshot["started_at"])
+            marker = datetime.fromisoformat(snapshot.get("readiness_started_at", snapshot["started_at"]))
             notices = session.exec(select(NotificationOutbox).where(
                 NotificationOutbox.created_at >= marker,
                 NotificationOutbox.intent_type.in_(["report", "maintenance"]),
-                NotificationOutbox.status != "sent",
             )).all()
-            blockers["undelivered"] = [row.id for row in notices]
+            blockers["undelivered"] = [
+                row.id for row in current_report_deliveries(notices) if row.status != "sent"
+            ]
             blockers["active_turn_reports"] = []
             for project_id, turn_id in snapshot.get("active_turns", {}).items():
                 rows = session.exec(select(NotificationOutbox).where(
@@ -378,24 +453,44 @@ def refresh_execution_witness(witness):
         except PermissionError:
             groups.add(group)
             unverifiable = True
-    for identity in [*witness["observers"], *witness["processes"]]:
+    # The service owns its whole process tree. SIGTERM triggers the service's
+    # own graceful shutdown, which releases cached Project Lead runtimes and
+    # their CLI children before the port drops, so tree members must not block
+    # the drain: Project Lead runtimes (e.g. the Kimi CLI) stay alive across
+    # turns by design and would otherwise self-lock every passive restart.
+    # Only recorded identities that are NOT in the service tree (detached or
+    # orphaned executions) and their groups keep blocking.
+    service_tree = set()
+    for identity in witness["observers"]:
         try:
             process = psutil.Process(identity["pid"])
             if process.create_time() != identity["created_at"]:
-                if identity in witness["observers"]:
-                    unverifiable = True
-                continue
-            processes.update({child.pid: child for child in process.children(recursive=True)})
-            if identity in witness["observers"]:
-                infrastructure.add(process.pid)
-            else:
-                processes[process.pid] = process
-        except psutil.NoSuchProcess:
-            if identity in witness["observers"]:
                 unverifiable = True
+                continue
+            infrastructure.add(process.pid)
+            children = {child.pid: child for child in process.children(recursive=True)}
+            service_tree.add(process.pid)
+            service_tree.update(children)
+        except psutil.NoSuchProcess:
+            unverifiable = True
         except (psutil.AccessDenied, PermissionError):
-            if identity not in witness["observers"]:
-                identities.add((identity["pid"], identity["created_at"]))
+            unverifiable = True
+    for identity in witness["processes"]:
+        if identity["pid"] in service_tree:
+            # Recorded while it was inside the service tree (e.g. a lead
+            # runtime child); the graceful shutdown owns it, so retire the
+            # entry instead of letting it block forever.
+            continue
+        try:
+            process = psutil.Process(identity["pid"])
+            if process.create_time() != identity["created_at"]:
+                continue
+            processes[process.pid] = process
+            processes.update({child.pid: child for child in process.children(recursive=True)})
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.AccessDenied, PermissionError):
+            identities.add((identity["pid"], identity["created_at"]))
             unverifiable = True
     for process in list(processes.values()):
         try:
@@ -481,48 +576,131 @@ def wait_for_readiness(bind, status_path, readiness_path, execution_witness, qui
         time.sleep(10 if quiet_since is not None else 30)
 
 
-def notify(bind, project_id, operation_id, stage, content):
+def notify(bind, project_id, operation_id, stage, content, *, owner_audit=False):
     if not project_id:
         return
     with Session(bind) as session:
         service = ProjectService(session)
         project = service.require_project(project_id)
+        payload = {"card": build_content_card("MAC 长对话维护", content)}
+        if owner_audit:
+            payload.update(subject_type="maintenance_report",
+                           subject_id=f"maintenance:{operation_id}:acceptance")
         notice = service.enqueue_notification(
             dedupe_key=f"maintenance:{operation_id}:{stage}",
             recipient_id=project.feishu_chat_id or project.id,
             recipient_type="chat_id", intent_type="maintenance", project_id=project.id,
             bot_account_id=project.bot_account_id,
-            payload={"card": build_content_card("MAC 长对话维护", content)},
+            payload=payload,
         )
         return notice.id
 
 
-def dispatch_acceptance(bind, project_id, notice_id, operation_id):
-    while True:
-        with Session(bind) as session:
-            notice = session.get(NotificationOutbox, notice_id)
-            if notice is None or notice.status == "terminal_failed":
-                raise RuntimeError("Maintenance report was not delivered; acceptance not dispatched")
-            if notice.status == "sent" and notice.provider_message_id:
-                card = notice.payload["card"]
-                title = card["header"]["title"]["content"]
-                content = "\n\n".join(str(element.get("content") or "")
-                                      for element in card["body"]["elements"]
-                                      if element.get("tag") == "markdown")
-                review = ProjectService(session).ensure_project_owner_review_job(
-                    project_id, request_item_id=f"maintenance:{operation_id}:acceptance",
-                    native_turn_id=None, request_origin="owner_audit", title=title,
-                    content=content, user_request="", report_card={
-                        "title": title, "content": content, "page": 1, "total": 1,
-                        "message_id": notice.provider_message_id,
-                    },
-                )
-                return review.id
-        time.sleep(5)
+def publish_acceptance(bind, operation_id, status):
+    if status.get("stage") != "restarted_pending_acceptance" or not status.get("deployment"):
+        raise ValueError("Only a verified deployment can be handed off")
+    publish_deployment(bind, status["acceptance_project_id"], operation_id, status["deployment"])
+    status["acceptance_handoff"] = "published"
+
+
+def keepalive_job_pid(root):
+    job = subprocess.run(["/bin/launchctl", "print", "system/com.mac-system.dev"],
+                         check=True, capture_output=True, text=True, timeout=5).stdout
+    if (not re.search(r"^\s*properties = .*\bkeepalive\b", job, re.MULTILINE)
+            or f"working directory = {root}" not in {line.strip() for line in job.splitlines()}):
+        raise RuntimeError("The loaded system job is not the KeepAlive service for this repository")
+    pid = re.search(r"^\s*pid = (\d+)\s*$", job, re.MULTILINE)
+    return int(pid.group(1)) if pid else None
+
+
+def listener_matches(pid):
+    listener = subprocess.run(["/usr/sbin/lsof", "-nP", "-tiTCP:18080", "-sTCP:LISTEN"],
+                              capture_output=True, text=True, timeout=5)
+    return listener.stdout.split() == [str(pid)]
+
+
+def read_runtime_version(pid, started_at):
+    if not listener_matches(pid):
+        raise RuntimeError("The restarted process is no longer the MAC listener")
+    opener = build_opener(ProxyHandler({}))
+    with opener.open("http://127.0.0.1:18080/health", timeout=5) as response:
+        health = json.load(response)
+    if not listener_matches(pid) or psutil.Process(pid).create_time() != started_at:
+        raise RuntimeError("The MAC listener changed during the runtime version check")
+    if health.get("status") != "ok":
+        raise RuntimeError("The restarted MAC listener is not healthy")
+    return health.get("runtime_version")
+
+
+def wait_for_keepalive(root, old_pid):
+    deadline = time.monotonic() + 240
+    opener = build_opener(ProxyHandler({}))
+    while time.monotonic() < deadline:
+        pid = keepalive_job_pid(root)
+        if pid and pid != old_pid and listener_matches(pid):
+            try:
+                with opener.open("http://127.0.0.1:18080/health", timeout=5) as response:
+                    health = json.load(response)
+                with opener.open("http://127.0.0.1:18080/admin/projects", timeout=5) as response:
+                    admin_ok = response.status == 200
+                sockets = health.get("feishu_ws", {})
+                if (admin_ok and health.get("status") == "ok" and sockets
+                        and all(value == "connected" for value in sockets.values())):
+                    return pid
+            except (OSError, ValueError):
+                pass
+        time.sleep(3)
+    raise TimeoutError("The new MAC listener or Feishu connections did not become healthy")
+
+
+def restart_with_keepalive(bind, root, operation_id, snapshot):
+    state_dir = root / ".mac" / "restart_operations"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock = state_dir / ".active-lock"
+    lock.mkdir()
+    try:
+        operation_dir = state_dir / operation_id
+        operation_dir.mkdir()
+        status = operation_dir / "status.json"
+        write_state(status, {"stage": "claimed", "method": "launchd_keepalive"})
+        subprocess.run(["/bin/bash", "scripts/start_server.sh", "--check"], cwd=root, check=True)
+        pid = keepalive_job_pid(root)
+        marker = root / "uvicorn.pid"
+        if (not pid or not listener_matches(pid) or marker.is_symlink()
+                or marker.read_text().strip() != str(pid)):
+            raise RuntimeError("The PID marker and listener do not identify the loaded MAC service")
+        process = psutil.Process(pid)
+        uid = os.getuid()
+        if uid == 0 or process.uids()[:2] != (uid, uid):
+            raise RuntimeError("KeepAlive restart requires the ordinary account running MAC")
+        if pid in {parent.pid for parent in psutil.Process().parents()}:
+            raise RuntimeError("Maintenance must run independently of the MAC service")
+        witness = refresh_execution_witness(snapshot["background_execution"])
+        identity = {"pid": pid, "created_at": process.create_time()}
+        if identity not in witness["observers"]:
+            raise RuntimeError("The loaded MAC service changed while waiting for maintenance")
+        snapshot["background_execution"] = witness
+        if keepalive_job_pid(root) != pid or any(drain_blockers(bind, snapshot).values()):
+            raise RuntimeError("New work or a service change blocked the restart")
+        write_state(status, {"stage": "signal_attempted", "old_pid": pid})
+        process.send_signal(signal.SIGTERM)
+        new_pid = wait_for_keepalive(root, pid)
+        if marker.is_symlink() or marker.read_text().strip() not in {str(pid), str(new_pid)}:
+            raise RuntimeError("The service PID marker changed during the restart")
+        with tempfile.NamedTemporaryFile(mode="w", dir=root, prefix=".uvicorn.pid-",
+                                         delete=False) as temporary:
+            temporary.write(f"{new_pid}\n")
+        Path(temporary.name).replace(marker)
+        write_state(status, {"stage": "service_verified", "old_pid": pid, "new_pid": new_pid})
+        return new_pid
+    finally:
+        lock.rmdir()
 
 
 def run(bind, root, operation_id, timeout, project_id=None, execution_witness=None,
-        *, wait_ready=False, resume_passive=False):
+        *, wait_ready=False, resume_passive=False, system_keepalive=False, acceptance_ui=DEFAULT_UI):
+    if system_keepalive and (not wait_ready or not (execution_witness or {}).get("observers")):
+        raise ValueError("KeepAlive restart requires an authorized passive run with an execution witness")
     state_dir = root / ".mac" / "long_conversation_maintenance" / operation_id
     if resume_passive:
         if not wait_ready or not state_dir.is_dir():
@@ -539,7 +717,8 @@ def run(bind, root, operation_id, timeout, project_id=None, execution_witness=No
         if resume_passive:
             validate_passive_resume(root, state_dir, operation_id, execution_witness)
         run_claimed(bind, root, state_dir, operation_id, timeout, project_id,
-                    execution_witness, wait_ready=wait_ready, resume_passive=resume_passive)
+                    execution_witness, wait_ready=wait_ready, resume_passive=resume_passive,
+                    system_keepalive=system_keepalive, acceptance_ui=acceptance_ui)
 
 
 def validate_passive_resume(root, state_dir, operation_id, execution_witness):
@@ -577,7 +756,7 @@ def validate_passive_resume(root, state_dir, operation_id, execution_witness):
 
 
 def run_claimed(bind, root, state_dir, operation_id, timeout, project_id, execution_witness,
-                *, wait_ready, resume_passive):
+                *, wait_ready, resume_passive, system_keepalive, acceptance_ui):
     status_path = state_dir / "status.json"
     snapshot_path = state_dir / "snapshot.json"
     if (root / ".mac" / "restart_operations" / operation_id).exists():
@@ -591,6 +770,8 @@ def run_claimed(bind, root, state_dir, operation_id, timeout, project_id, execut
     restart_attempted = False
     thread_changes = []
     error_type = None
+    handoff = {}
+    version_check = {}
     try:
         if wait_ready:
             resume_options = {"resume": True} if resume_passive else {}
@@ -613,12 +794,20 @@ def run_claimed(bind, root, state_dir, operation_id, timeout, project_id, execut
             )
         snapshot["threads_at_restart"] = thread_identities(bind)
         write_state(snapshot_path, snapshot)
+        if project_id:
+            version_check = {"runtime_version_check": {
+                "expected": source_version(root / "src" / "mac_system"), "status": "unverified",
+            }}
         if any(drain_blockers(bind, snapshot).values()):
             raise RuntimeError("New work arrived; no service stop was requested")
         restart_attempted = True
-        write_state(status_path, {"stage": "restart_attempted", "pid": os.getpid()})
-        subprocess.run(["bash", "scripts/restart_server_once.sh", operation_id],
-                       cwd=root, check=True)
+        write_state(status_path, {"stage": "restart_attempted", "pid": os.getpid(), **version_check})
+        server_pid = None
+        if system_keepalive:
+            server_pid = restart_with_keepalive(bind, root, operation_id, snapshot)
+        else:
+            subprocess.run(["bash", "scripts/restart_server_once.sh", operation_id],
+                           cwd=root, check=True)
         restarted = True
         actual = thread_identities(bind)
         thread_changes = [project_id for project_id, thread_id
@@ -626,53 +815,92 @@ def run_claimed(bind, root, state_dir, operation_id, timeout, project_id, execut
                           if project_id not in actual or actual[project_id] != thread_id]
         if thread_changes:
             raise RuntimeError("Thread identity changed; inspect state without restarting again")
+        if project_id:
+            if server_pid is None:
+                server_pid = int((root / "uvicorn.pid").read_text().strip())
+            server_started_at = psutil.Process(server_pid).create_time()
+            expected = version_check["runtime_version_check"]["expected"]
+            observed = read_runtime_version(server_pid, server_started_at)
+            version_check["runtime_version_check"]["observed"] = observed
+            if not observed or observed != expected:
+                version_check["runtime_version_check"]["status"] = "mismatch" if observed else "observed_missing"
+                raise RuntimeError("The restarted MAC listener did not report the expected runtime version")
+            version_check["runtime_version_check"]["status"] = "matched"
+            handoff = {
+                "acceptance_project_id": project_id, "acceptance_handoff": "pending",
+                "deployment": {
+                    "record": status_path.relative_to(root).as_posix(),
+                    "stage": "restarted_pending_acceptance", "maintenance": True,
+                    "server_pid": server_pid, "server_started_at": server_started_at,
+                    "runtime_version": expected,
+                    "required_ui": list(dict.fromkeys(acceptance_ui)),
+                },
+            }
     except BaseException as error:
         error_type = type(error).__name__
         raise
     finally:
         if snapshot is None and snapshot_path.exists():
             snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
-        restored = restore_owners(bind, snapshot) if snapshot is not None else set()
-        if snapshot is not None:
-            restore_reviews(bind, snapshot, restored)
         status = {
-            "stage": "restarted_pending_acceptance" if restarted and not error_type else "not_completed",
-            "owners_restored": sorted(restored), "pid": os.getpid(),
+            "stage": "not_completed", "owners_restored": [], "pid": os.getpid(),
             "restart_attempted": restart_attempted, "restarted": restarted,
             "thread_changes": thread_changes, "error_type": error_type,
+            **version_check,
         }
-        write_state(status_path, status)
-        notice_id = notify(bind, project_id, operation_id, "restored",
-               ("一次性重启完成，Owner 与待审阅结果已恢复。仍需验收原长对话及本轮结果卡，"
-                "现有项目恢复推进；原长会话当前任务自然结束后，仅发送已授权的只读续接测试。"
-                "本项目仍需真实飞书界面验收，尚未宣布修复完成。" if restarted and not error_type else
-                "本次维护未完成，Owner 与待审阅结果已恢复。不会自动重试重启；"
-                "请先核对维护记录与服务状态。")) if snapshot is not None else None
-        if wait_ready and notice_id and error_type != "SystemExit":
-            status["acceptance_dispatch"] = "waiting_for_report_delivery"
-            write_state(status_path, status)
+        disabled = []
+        if snapshot is not None:
             try:
-                status["acceptance_review_id"] = dispatch_acceptance(
-                    bind, project_id, notice_id, operation_id
-                )
-                status["acceptance_dispatch"] = "queued"
+                restored, disabled = recover_owners(bind, snapshot)
             except BaseException as error:
-                status["acceptance_dispatch"] = "not_dispatched"
-                status["dispatch_error_type"] = type(error).__name__
-                raise
-            finally:
+                status.update(owner_recovery="failed", owner_recovery_error=type(error).__name__)
                 write_state(status_path, status)
+                raise
+            status.update(owners_restored=restored, owners_disabled=disabled,
+                          owner_recovery="incomplete" if disabled else "verified")
+        if restarted and not error_type and not disabled:
+            status.update(handoff, stage="restarted_pending_acceptance")
+        write_state(status_path, status)
+        if disabled:
+            notify(bind, project_id, operation_id, "owner-recovery-incomplete",
+                   "维护结束后仍有项目的 Owner 处于关闭状态，已保留原开关记录。"
+                   "本次维护暂停交接，请核对维护记录。")
+            if error_type is None:
+                raise RuntimeError("Owner recovery is incomplete; acceptance was not published")
+        elif snapshot is not None:
+            if handoff and not error_type:
+                publish_acceptance(bind, operation_id, status)
+                write_state(status_path, status)
+            send_recovery_notice(bind, project_id, operation_id, status_path, status,
+                                 wait_ready=wait_ready)
+
+
+def send_recovery_notice(bind, project_id, operation_id, status_path, status, *, wait_ready):
+    restarted = status["stage"] == "restarted_pending_acceptance"
+    notice_id = notify(bind, project_id, operation_id, "restored",
+                       ("一次性重启完成，Owner 与待审阅结果已恢复。仍需验收原长对话及本轮结果卡，"
+                        "现有项目恢复推进；原长会话当前任务自然结束后，仅发送已授权的只读续接测试。"
+                        "本项目仍需真实飞书界面验收，尚未宣布修复完成。" if restarted else
+                        "本次维护未完成，Owner 与待审阅结果已恢复。不会自动重试重启；"
+                        "请先核对维护记录与服务状态。"),
+                       owner_audit=wait_ready and status["error_type"] != "SystemExit")
+    if notice_id is not None:
+        status["notice_id"] = notice_id
+        write_state(status_path, status)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["run", "resume-passive", "restore"])
+    parser.add_argument("action", choices=["run", "resume-passive", "restore", "publish-acceptance"])
     parser.add_argument("operation_id")
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--notify-project")
+    parser.add_argument("--acceptance-ui", nargs="+", choices=UI_CHECKS, default=DEFAULT_UI)
     parser.add_argument("--wait-execution", type=Path)
     parser.add_argument("--wait-ready", action="store_true",
                         help="Wait passively without a deadline before the bounded maintenance window")
+    parser.add_argument("--system-keepalive", action="store_true",
+                        help="Restart the loaded system daemon as its ordinary user via KeepAlive")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}", args.operation_id):
         parser.error("Invalid operation ID")
@@ -682,10 +910,29 @@ def main():
         parser.error("Passive continuation requires a notification project and execution witness")
     if args.action == "resume-passive" and not args.wait_ready:
         parser.error("Passive resume requires --wait-ready")
+    if args.system_keepalive and (args.action not in {"run", "resume-passive"} or not args.wait_ready):
+        parser.error("KeepAlive restart requires an authorized passive maintenance run with an execution witness")
     from mac_system.database import _engine
 
     root = Path(__file__).resolve().parents[1]
     os.chdir(root)
+    if args.action == "publish-acceptance":
+        state_dir = root / ".mac" / "long_conversation_maintenance" / args.operation_id
+        with (state_dir / "operation.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = state_dir / "status.json"
+            status = json.loads(path.read_text())
+            if status.get("acceptance_handoff") == "pending":
+                snapshot = json.loads((state_dir / "snapshot.json").read_text(encoding="utf-8"))
+                disabled = disabled_deferred_owners(_engine, snapshot)
+                if disabled:
+                    status.update(owner_recovery="incomplete", owners_disabled=disabled)
+                    write_state(path, status)
+                    raise RuntimeError("Owner recovery is incomplete; acceptance was not published")
+                status.update(owner_recovery="verified", owners_disabled=[])
+            publish_acceptance(_engine, args.operation_id, status)
+            write_state(path, status)
+        return
     if args.action == "restore":
         state_dir = root / ".mac" / "long_conversation_maintenance" / args.operation_id
         status = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
@@ -697,7 +944,9 @@ def main():
             parser.error("Maintenance process still exists; inspect it before manual restoration")
         snapshot_path = state_dir / "snapshot.json"
         snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
-        restore_reviews(_engine, snapshot, restore_owners(_engine, snapshot))
+        _, disabled = recover_owners(_engine, snapshot)
+        if disabled:
+            parser.error("Owner remains disabled in deferred projects: " + ", ".join(disabled))
         return
 
     def interrupted(signum, frame):
@@ -710,7 +959,8 @@ def main():
         if args.wait_execution is not None else None
     )
     run(_engine, root, args.operation_id, args.timeout, args.notify_project, execution_witness,
-        wait_ready=args.wait_ready, resume_passive=args.action == "resume-passive")
+        wait_ready=args.wait_ready, resume_passive=args.action == "resume-passive",
+        system_keepalive=args.system_keepalive, acceptance_ui=args.acceptance_ui)
 
 
 if __name__ == "__main__":

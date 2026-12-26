@@ -764,6 +764,7 @@ async def test_user_choice_history_is_cross_project_but_only_explicit_user_answe
     assert choice_log.meta == {
         "kind": "user_choice",
         "source": "native_question",
+        "channel": "feishu",
         "interaction_id": interaction.id,
         "question_id": question.id,
         "question": "更喜欢哪种界面？",

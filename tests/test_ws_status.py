@@ -55,6 +55,7 @@ def test_remove_status(tmp_path, monkeypatch):
 
 def test_status_poller_refreshes_unchanged_connected_state(monkeypatch):
     writes = []
+    resumes = []
     monkeypatch.setattr(ws_status, "write_status", lambda *args, **kwargs: writes.append((args, kwargs)))
 
     class ThreePolls:
@@ -70,11 +71,13 @@ def test_status_poller_refreshes_unchanged_connected_state(monkeypatch):
         account=SimpleNamespace(id="default"),
         _stop_event=ThreePolls(),
         _notify_offline_window=lambda *_args: None,
+        _resume_queued_callbacks=lambda: resumes.append(len(writes)),
     )
     FeishuWebSocketClient._poll_connection_status(
         client, SimpleNamespace(_conn=object())
     )
 
     assert len(writes) == 3
+    assert resumes == [1, 2, 3]
     assert all(args == ("default",) and kwargs["connected"] for args, kwargs in writes)
     assert len({kwargs["connected_since"] for _, kwargs in writes}) == 1

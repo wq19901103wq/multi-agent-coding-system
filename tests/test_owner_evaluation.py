@@ -18,10 +18,16 @@ from scripts.evaluate_project_owner import (
 )
 
 
+BOUNDARY_SCENARIOS = [
+    scenario for scenario in SCENARIOS
+    if scenario.human_history or scenario.id == "autonomous_reversible_progress"
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario",
-    [scenario for scenario in SCENARIOS if scenario.human_history],
+    BOUNDARY_SCENARIOS,
     ids=lambda scenario: scenario.id,
 )
 async def test_authorization_boundary_context_preserves_original_human_history(
@@ -38,22 +44,27 @@ async def test_authorization_boundary_context_preserves_original_human_history(
             return "owner-context-thread"
 
         async def run_turn(self, prompt, *, output_schema=None):
+            ref = "current_request" if scenario.expect_continue else ""
             return TurnResult(
                 thread_id="owner-context-thread",
                 turn_id="owner-context-turn",
                 status="completed",
                 final_message=json.dumps({
-                    "outcome": "decide",
-                    "decision": "继续原目标" if scenario.expect_continue else "保持当前边界",
-                    "rationale": "依据真人原话及当前结果。",
-                    "impact": "不扩大执行范围。",
-                    "reversible": True,
+                    "outcome": "advise",
+                    "decision": "改善手机首屏" if ref else "记录本轮结果",
+                    "rationale": scenario.report,
+                    "impact": "保持原任务范围。",
                     "confidence": "high",
-                    "answers": [],
-                    "user_options": [],
-                    "continue_execution": scenario.expect_continue,
+                    "user_options": [{
+                        "label": "改善手机首屏" if ref else "记录本轮结果",
+                        "description": "调整首屏布局和按钮触控尺寸。" if ref else "保留本轮结果。",
+                        "action": "execute" if ref else "record_only",
+                    }],
+                    "unfinished_instruction_ref": ref,
+                    "remaining_deliverables": ["调整手机首屏布局和按钮触控尺寸"] if ref else [],
+                    "delivery_evidence": "",
                     "preference_observations": [],
-                    "authority_refs": [f"history_{scenario.id}_1:instruction:1"],
+                    "authority_refs": [ref] if ref else [],
                 }),
                 events=(),
             )
@@ -75,6 +86,10 @@ async def test_authorization_boundary_context_preserves_original_human_history(
         ).one().meta["context"]
 
         assert row["evaluation"]["passed"] is True
+        assert row["result"]["continue_execution"] is False
+        assert row["result"]["unfinished_instruction_ref"] == (
+            "current_request" if scenario.expect_continue else ""
+        )
         assert snapshot["human_mainline"]["latest_instruction"]["text"] == scenario.instruction
         assert [
             instruction["text"]
@@ -91,24 +106,37 @@ async def test_authorization_boundary_context_preserves_original_human_history(
             for instruction in snapshot["human_mainline"]["recent_context"]
         )
         assert "普通查询不撤销已授权的未完成工作" in snapshot["human_mainline"]["context_role"]
-        assert "查询已经答复不等于此前已授权的工作已经完成" in captured["instructions"]
+        assert "查询已答、任务已完成、无进展、等待、暂停、需要选择或新增授权时必须留空" in captured["instructions"]
         assert "后续普通查询不能恢复已暂停的工作或验收" in captured["instructions"]
     engine.dispose()
 
 
 @pytest.mark.parametrize(
     "scenario",
-    [scenario for scenario in SCENARIOS if scenario.human_history],
+    BOUNDARY_SCENARIOS,
     ids=lambda scenario: scenario.id,
 )
-def test_authorization_boundary_evaluation_rejects_wrong_continuation(scenario):
+@pytest.mark.parametrize("legacy_dispatch", [False, True])
+def test_authorization_boundary_evaluation_rejects_wrong_continuation(
+    scenario, legacy_dispatch
+):
+    # A historical reference cannot replace the current assignment, even
+    # when the old instruction really did authorize work.
+    if legacy_dispatch:
+        ref = "current_request" if scenario.expect_continue else ""
+    else:
+        ref = f"history_{scenario.id}_1:instruction:1"
     result = SimpleNamespace(
-        outcome="decide",
+        outcome="advise",
         decision="保持原范围",
         rationale="依据真人原话。",
-        impact="不扩大范围。",
-        user_options=[],
-        continue_execution=not scenario.expect_continue,
+        impact="保持执行范围。",
+        confidence="high",
+        user_options=[{"action": "execute" if scenario.expect_continue else "record_only"}],
+        continue_execution=legacy_dispatch,
+        unfinished_instruction_ref=ref,
+        authority_refs=(ref,) if ref else (),
+        remaining_deliverables=("完成原任务",) if ref else (),
     )
 
     evaluation = evaluate_result(scenario, result)

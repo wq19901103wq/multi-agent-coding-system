@@ -63,7 +63,8 @@ async def test_commands_and_status_only_offer_session_capable_clients(ctx, monke
     ctx.service.set_chat_user_context("oc-chat", "ou-user", project.id)
     await handle_text_message(ctx, message("/agent"))
     card = str(ctx.bridge.cards[-1][2])
-    assert "/agent demo" in card and "Demo：正常" in card
+    assert "/agent demo" in card
+    assert "Demo：未确认" in card
     assert "/agent batch" not in card and "Batch" not in card
     for command in ("batch", "demo", "demo_cli"):
         await handle_text_message(ctx, message("/agent " + command))

@@ -1996,7 +1996,13 @@ async def test_use_absolute_repository_beyond_discovery_depth(ctx, repository_ro
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid_kind", ["missing", "non_git", "outside", "invalid_git", "subdirectory", "symlink"])
-async def test_use_invalid_paths_do_not_initialize_repository_or_project(ctx, repository_root, tmp_path, invalid_kind):
+async def test_use_invalid_paths_do_not_initialize_repository_or_project(
+    ctx, repository_root, tmp_path, invalid_kind, monkeypatch,
+):
+    # Keep the fixture commit from starting background Git maintenance during the snapshot.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "maintenance.auto")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
     target = repository_root / "target"
     if invalid_kind == "outside":
         target = initialize_repository(ctx, tmp_path / "outside")
