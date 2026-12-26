@@ -1,14 +1,91 @@
-# MAC System
+# MAC · Multi-Agent Coding System
 
-**在飞书里持续开发、修改和调试本机项目。**
+**用零散的几分钟，推进需要几小时的开发任务。**
 
-MAC 是 coding agent 的移动端项目宿主。它把用户消息送入持久的 Project Lead 对话，把执行进度、
-问题、审批和交付结果投影为飞书卡片，并管理项目目录、会话恢复、用量记录和本机服务。
-项目默认由 Codex 执行，也可选择 Kimi、Claude Code 或 DeepSeek Harness（DSH）。
-各后端沿用自己的原生会话、工具和执行循环。Project Lead 根据任务决定如何执行和分工。
+MAC 让你在手机上用飞书指挥自己电脑上的 Coding Agent。出门前交代目标，午休时决定一次兼容性取舍，下班前看改动和验收证据。主机负责读写仓库、运行工具和维护会话，手机负责接收进展和做决定。
 
-## 导航
+**决定背后的理由也值得留下。** Project Lead 负责在真实仓库里执行。Project Owner 从你给出的理由、纠正和选择中提炼项目经验，下一次交付时帮你发现容易漏掉的验收条件。
 
+[看一次交互](#为什么做-mac) · [Owner 如何理解你](#project-owner-的设计) · [技术架构](#架构与核心概念) · [Harness 中立](#harness-中立) · [Harness RSI](#harness-rsi)
+
+[安装](#安装与首次启动) · [飞书接入](#飞书接入) · [命令速查](#飞书命令速查) · [排障](#常见问题与排障) · [文档导航](#文档导航)
+
+## 公开版本与能力边界
+
+**下面的安装、配置和命令说明以 `main` 为准。** 使用发布包时，请对照标签内的文档。只需为要用的助手准备客户端、配置和认证。
+
+| 从哪里获取 | 这份代码提供什么 |
+| --- | --- |
+| [正式发布包 v0.1.0](https://github.com/wq19901103wq/multi-agent-coding-system/releases/tag/v0.1.0) · [对应说明](https://github.com/wq19901103wq/multi-agent-coding-system/blob/v0.1.0/README.md) | 飞书项目会话、目录绑定、问题与审批卡片、Owner 审阅。可选 Codex、Kimi 作为主助手。 |
+| [默认分支 main](https://github.com/wq19901103wq/multi-agent-coding-system/tree/main) | 在上述能力之外，增加 Claude Code、DeepSeek Harness（DSH）主助手，以及按上线操作记录验收结果的能力。 |
+| [公开开发快照 1fc5a9f](https://github.com/wq19901103wq/multi-agent-coding-system/tree/1fc5a9fd9f1c617b14c54c753efdf25dc6b346bc) | 提供 `/multi` 按需派工、隔离工作副本与补丁校验。这些功能尚未进入 `main` 或上述发布包。 |
+
+**仍在探索**的 [Harness RSI 自适应开工检查](#harness-rsi)和 JEV 选择偏好预测尚未随以上版本提供。
+
+**审批范围取决于助手和请求。** 在 `main` 中，Codex 和 Kimi 的部分请求已支持「本会话允许」。启用 Owner 后，它也可以在有依据和授权时代答。使用前请了解[代答范围与关闭方式](#project-owner-做什么)。
+
+## 为什么做 MAC
+
+助手可以连续工作几个小时，你能看项目的时间却常常散落在通勤、会议和午休之间。每次打开手机，你最想知道的可能只有三件事。**现在做到哪了？为什么需要我？我点下去会改变什么？**
+
+以订单导出为例。客户说 Excel 打开全是乱码，而自动化测试一直是绿的。下面是一次示意交互。
+
+**08:40　出门前，把问题交给真实仓库**
+
+先发送 `/open /Users/me/src/shop` 打开已授权目录，再发一条消息。
+
+```text
+复现客户反馈的 CSV 中文乱码，补回归用例并修复。
+已有对账程序依赖导出接口，保持兼容。
+```
+
+**12:15　午休时，决定改动影响谁**
+
+> **下载和对账共用一段导出代码。要改哪个入口？**
+>
+> 客户用 Excel 打开下载文件。对账程序按列名读第一列，统一添加 UTF-8 BOM 可能改变它读到的列名。
+>
+> - **只改下载入口**　给下载的 CSV 加 BOM，对账接口保留原字节格式。
+> - **增加 XLSX 下载**　保留现有 CSV 下载和接口，多维护一种导出格式。
+>
+> **你的补充**　选第一项，再给对账接口加一个字节级回归用例。
+
+**18:20　下班前，看到证据和仍未验证的部分**
+
+> **主助手（Project Lead）**　下载文件通过编码检查，对账接口的回归用例通过。尚未在客户使用的 Excel 版本中打开样例。
+>
+> **Project Owner**　上次你指出，脚本能读出中文，客户打开仍可能乱码。建议用目标版本的 Excel 打开样例，核对中文、首列和金额。
+>
+> **补做 Excel 验收** · **先到这里**
+
+### 选择优先
+
+一次点选要能改变接下来发生的事。助手先查清哪些程序依赖这份文件，再把**改哪个入口、影响谁、后续要维护什么**放到同一张卡上。你也可以给出选项之外的要求。
+
+- **问题卡**收集取舍。选好或填好答案后点击提交，答案回到等待中的原生请求。
+- **审批卡**确认具体操作。核对命令、文件和权限范围后再决定是否放行。
+- **Owner 建议卡**说明下一步能得到什么。需要新授权时，等你明确选择，未点选不代表同意。
+
+## Project Owner 的设计
+
+**“这次选第一项”只解决当下的问题。“以后交给客户的报表，要用客户的软件打开验收”可以指导下一次交付。**
+
+下次交付换成 XLSX 月报，给 CSV 加 BOM 的修复已经用不上了。Owner 仍然可以追问，谁在目标版本的 Excel 里核对过中文、首列和金额？如果这次只做内部数据核对，客户验收这条原则就不适用。
+
+1. **保留决定的上下文。** 同一句“可以”，可能同意修复，也可能同意发布。记录当时的问题、可见选项、实际选择和回复对象，才能分清你同意了哪一步。
+2. **给经验保留出处。** 你明确表达的长期原则记为 `explicit`。从不同事项中归纳的 `inferred` 原则至少要有两处独立的真人来源。一次选择留在历史里，后续纠正可以替换旧原则。
+3. **让经验影响下一次审阅。** 完整报告送达后，已启用的 Owner 在隔离会话里结合最新指令、本轮公开结果、近期历史和适用原则审阅。它可以指出“脚本已通过，但客户软件还没验收”这个缺口。
+
+在 `main` 中，Owner 也能依据当前指令和有效项目规则代答符合条件的问题，或在授权内推进未完工作。**相似的历史选择不能授予新的发布权限。** 用 `/owner off` 关闭本项目的代答和结果审阅，`/owner on` 恢复。
+
+[Owner 决策依据](src/mac_system/core/project_owner.py) · [项目历史与原则](src/mac_system/models.py) · [Owner 评测](docs/project-owner-evaluation.md)
+
+<details>
+<summary>展开完整导航</summary>
+
+- [公开版本与能力边界](#公开版本与能力边界)
+- [设计思路与选择优先](#为什么做-mac)
+- [Project Owner 的设计](#project-owner-的设计)
 - [能做什么](#能做什么)
 - [架构与核心概念](#架构与核心概念)
 - [安装与首次启动](#安装与首次启动)
@@ -23,6 +100,8 @@ MAC 是 coding agent 的移动端项目宿主。它把用户消息送入持久�
 - [开发与验证](#开发与验证)
 - [文档导航](#文档导航)
 - [使用许可](#使用许可)
+
+</details>
 
 ## 能做什么
 
@@ -49,10 +128,12 @@ MAC 是 coding agent 的移动端项目宿主。它把用户消息送入持久�
 flowchart TD
     User["飞书用户"] -->|"消息、命令、卡片操作"| Access["飞书接入与项目选择"]
     Access -->|"任务、补充、交互答复"| Lead["Project Lead · 持久会话"]
-    Lead <-->|"统一 runtime 接口"| Provider["原生执行后端 · Codex / Kimi / Claude Code / DSH"]
+    Lead <-->|"统一 runtime 接口"| Provider["Codex / Kimi / Claude Code / DSH"]
+    Provider <--> Repo["本机工作目录"]
     Lead -->|"公开进度、问题、审批、结果"| Outbox["SQLite outbox 与卡片投影"]
     Outbox -->|"按时间线投递"| User
-    Outbox -->|"Owner 已启用，原卡或完整结果已送达"| Owner["Project Owner · 独立临时会话"]
+    Outbox -->|"原卡或完整报告已送达"| Owner["Project Owner · 启用时独立审阅"]
+    History[("公开历史与项目原则")] --> Owner
     Owner -->|"有依据的代答或已授权续推"| Lead
     Owner -->|"审阅意见或下一步选择"| Outbox
 ```
@@ -70,14 +151,41 @@ Git/worktree 等边界避免并发修改。`/close` 只关闭当前选择，不�
 
 ### 执行、交付与恢复
 
-| 组件 | 职责 |
+**服务重启时，怎么区分“还没做完”和“做完了但没发出去”？** MAC 把执行进度、公开报告和飞书投递分别记入 [SQLite](src/mac_system/models.py)。服务恢复时，先查清哪一步缺少回执。
+
+| 发生了什么 | 恢复依据与动作 |
 | --- | --- |
-| 飞书接入 | WebSocket 接收真人消息和卡片操作。显式 slash command 负责项目控制，普通消息直接送入项目会话。 |
-| Project Lead runtime | 统一 thread 创建与续接、turn、追加输入和中断接口。Codex 的 `turn/steer`、工具调用、压缩和多 Agent 由原生 app-server 执行。 |
-| SQLite 持久化 | 关联项目、工作目录、后端、原生 thread、执行状态、待答问题、审批以及已送达的管理历史。 |
-| 飞书卡片与 outbox | 原生问题和审批先展示原卡，答复回传原生请求。投递失败时重试已保存的通知。只有时间线最后的活动卡可以原地更新，新交互之后的进度和结果另发卡片。 |
-| Project Owner | 启用时，在完整结果送达后独立审阅一次。以最新真人指令、带来源的项目规则和公开结果为依据，在已有授权内续推同一 thread，或呈现需要用户选择的下一步。 |
-| 服务恢复 | 启动时核对执行、交互、投递和审阅状态。已完成的执行只补做未完成的投递或审阅；中断且具备恢复信息的任务在原 thread 开启恢复轮次。 |
+| Codex 执行时服务中断 | [会话记录](src/mac_system/core/root_sessions.py) `RootAgentSession` 保存原生 thread、活动 turn 和请求。具备恢复信息时，在原 thread 开启新的恢复轮次，先核对已经完成的工作。 |
+| 测试结束，飞书没有收到报告 | `ProjectHistoryRound` 保存本轮公开结果。[通知队列](src/mac_system/core/notification_service.py) `NotificationOutbox` 通过去重键、投递状态和消息 ID 追踪通知。恢复投递时复用已有报告，无需重新跑测试。 |
+| 问题卡发出后又有新进度 | `CardProjection` 记录卡片的消息 ID 和展示状态。只有时间线上最新的活动卡可以原地刷新，后续事件出现后，新的进度另发卡片。 |
+| 完整报告已送达，Owner 尚未审阅 | [项目执行服务](src/mac_system/core/root_agent.py)核对已有审阅记录，为已启用的 Owner 接续待处理的审阅。 |
+
+**会话能续接，普通终端进程仍可能中断。** 外部操作还要向目标系统核实。比如 Git 推送后连接断开，应先比对远端分支与本地提交号，确认是否还有必要推送。
+
+### Harness 中立
+
+Harness 是负责模型对话、工具调用、上下文管理和执行循环的客户端。MAC 通过 [`ProjectLeadRuntime`](src/mac_system/agents/root_runtime.py) 统一会话创建、恢复、追加输入和中断的接口，把执行留给各客户端。飞书里的普通消息交给主助手理解，显式命令才由宿主处理。
+
+例如，你在运行中补充“保留对账接口”。能不能立刻改变本轮执行，取决于主助手支持的协议。
+
+| 主助手 | 这条补充怎样送达 |
+| --- | --- |
+| [Codex](src/mac_system/agents/root_runtime.py) | 用 app-server 的 `turn/steer` 送入当前轮次。 |
+| [Kimi](src/mac_system/agents/kimi_runtime.py) | 在活动会话上发送 Wire 的 `steer` 请求。 |
+| [Claude Code](src/mac_system/agents/claude_runtime.py) | 核对当前轮次后，通过 SDK 追加输入。 |
+| [DeepSeek Harness](src/mac_system/agents/dsh_runtime.py) | 当前使用的 ACP 接口不支持运行中追加，MAC 保留消息，等本轮结束后再处理。 |
+
+[运行时注册表](src/mac_system/agents/root_runtime.py)根据项目保存的 `provider` 创建相应的客户端，重启后沿用原选择。切换主助手时，MAC 保留项目目录和公开历史。目标助手会开启自己的原生会话，原助手的私有上下文不会随之迁移。
+
+### Harness RSI
+
+**设计方向，尚未随 `main` 或 `v0.1.0` 提供。** Owner 关注你的验收标准。Harness RSI 关注另一类经验——上次执行为什么受阻，下次能否提前发现？
+
+以验证时找不到 `ruff` 为例。一次有用的改进需要经过三步。
+
+1. **识别原因。** 区分“找不到命令”和“检查发现代码问题”。只有前者提示环境里可能缺少工具。
+2. **改变下一次检查。** 同一项目再次派工时，在实际执行环境里提前查找 `ruff`。确认恢复后撤掉这项提醒，安装依赖仍遵循项目授权。
+3. **检验效果。** 对照固定检查，跟踪提前发现的次数、同类失败是否复发，以及原本受阻的验证最终有没有完成。提醒变多本身无法证明返工减少。
 
 ### Agent 分工与交付验收
 
@@ -110,7 +218,14 @@ MAC 不附带外部 CLI、认证数据、模型额度或第三方源码。CLI �
 
 ### 2. 获取源码
 
-使用已发布的 MIT 源码版 `v0.1.0`：
+以下两种方式任选一种。要使用本文介绍的四种主助手，请克隆 **默认分支**。
+
+```bash
+git clone --branch main --single-branch https://github.com/wq19901103wq/multi-agent-coding-system.git
+cd multi-agent-coding-system
+```
+
+要固定到 **已发布的 MIT 源码版**，请改用下面的命令。该版主助手支持 Codex 和 Kimi。
 
 ```bash
 git clone --branch v0.1.0 --depth 1 https://github.com/wq19901103wq/multi-agent-coding-system.git
@@ -130,7 +245,6 @@ cd mac-system-source
 将三个附件放在同一目录执行校验。源码包不包含 `.git`、本机凭据、数据库、用户项目或个人
 provider 会话；`release-provenance.json` 说明制包来源。包内 manifest 的候选状态是制包时的
 历史快照，公开发布情况以发布页和随附 provenance 为准。
-如需开发分支，请明确选择分支，不要假设仓库默认分支与上述发布版本一致。
 
 ### 3. 安装依赖
 
@@ -390,7 +504,7 @@ Claude Code 或 DSH 遇到计费额度错误时，MAC 可切到已配置且可�
 
 ### Project Owner 做什么
 
-Owner 是与执行 Agent 隔离的用户项目代理，不是 Coordinator、Reviewer 或 Tester：
+Owner 在独立的临时会话里代表用户判断项目方向。以下行为适用于 `main`。
 
 - 普通真人消息直接进入 Root，不经过 Owner 前置分类。
 - 原生问题和审批卡始终先展示；Owner 根据真人原话、历史选择和已有授权判断能否可靠代答，
