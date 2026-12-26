@@ -475,15 +475,16 @@ def refresh_execution_witness(witness):
             unverifiable = True
         except (psutil.AccessDenied, PermissionError):
             unverifiable = True
-    for identity in witness["processes"]:
-        if identity["pid"] in service_tree:
-            # Recorded while it was inside the service tree (e.g. a lead
-            # runtime child); the graceful shutdown owns it, so retire the
-            # entry instead of letting it block forever.
-            continue
+    service_processes = []
+    for identity in [*witness["processes"], *witness.get("service_processes", [])]:
         try:
             process = psutil.Process(identity["pid"])
             if process.create_time() != identity["created_at"]:
+                continue
+            if process.pid in service_tree:
+                # Exempt it only for this check. A recorded child can detach
+                # before the final check, including across a passive resume.
+                service_processes.append(identity)
                 continue
             processes[process.pid] = process
             processes.update({child.pid: child for child in process.children(recursive=True)})
@@ -532,6 +533,7 @@ def refresh_execution_witness(witness):
     return {
         "processes": [{"pid": process_id, "created_at": created_at}
                       for process_id, created_at in sorted(identities)],
+        **({"service_processes": service_processes} if service_processes else {}),
         "groups": sorted(groups), "observers": witness["observers"],
         "unverifiable": unverifiable,
     }

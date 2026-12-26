@@ -704,8 +704,7 @@ def test_observer_tree_processes_are_service_owned_and_never_block(process_obser
 
 def test_recorded_service_tree_child_does_not_self_lock(process_observer, maintenance_context):
     # A lead runtime recorded while inside the service tree (e.g. the Kimi
-    # CLI, which persists across turns) is retired on refresh instead of
-    # blocking the passive restart forever.
+    # CLI, which persists across turns) stays exempt while owned by the service.
     processes, witness = process_observer
     witness["processes"] = [{"pid": 61, "created_at": 61.0}]
     processes[10].descendants = [processes[61]]
@@ -718,6 +717,30 @@ def test_recorded_service_tree_child_does_not_self_lock(process_observer, mainte
         "started_at": maintenance.datetime.utcnow().isoformat(),
         "background_execution": refreshed,
     })["background_execution"]
+
+
+@pytest.mark.parametrize("reused_pid", [False, True])
+def test_recorded_child_detaching_after_a_quiet_check(process_observer, maintenance_context, reused_pid):
+    processes, witness = process_observer
+    bind, root = maintenance_context
+    child = {"pid": 61, "created_at": 61.0}
+    witness["processes"] = [child]
+    processes[10].descendants = [processes[61]]
+    first = maintenance.refresh_execution_witness(witness)
+    assert not first["processes"] and not first["groups"]
+    path = root / "readiness.json"
+    maintenance.write_state(path, first)
+
+    processes[10].descendants = []
+    if reused_pid:
+        processes[61].created_at += 1
+    second = maintenance.refresh_execution_witness(json.loads(path.read_text()))
+    assert second["processes"] == ([] if reused_pid else [child])
+    assert second["groups"] == ([] if reused_pid else [60])
+    blockers = maintenance.drain_blockers(bind, {
+        "started_at": datetime.utcnow().isoformat(), "background_execution": second,
+    })
+    assert bool(blockers["background_execution"]) == (not reused_pid)
 
 
 @pytest.mark.parametrize("condition", ["observer_reused", "observer_gone", "denied", "os_denied"])
