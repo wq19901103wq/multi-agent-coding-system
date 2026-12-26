@@ -95,8 +95,24 @@ class RootAgentSession(SQLModel, table=True):
     active_history_round_id: Optional[str] = SQLField(default=None, index=True)
     restart_recovery_pending: bool = SQLField(default=False, index=True)
     provider_handoff: dict = SQLField(default_factory=dict, sa_column=Column(JSON))
+    # Kept separate from live Project.context so a running turn (including
+    # restart recovery and its workers) never reads or overwrites future choices.
+    next_turn_settings: dict = SQLField(default_factory=dict, sa_column=Column(JSON))
     created_at: datetime = SQLField(default_factory=datetime.utcnow)
     updated_at: datetime = SQLField(default_factory=datetime.utcnow)
+
+    @property
+    def next_provider(self) -> str:
+        return (self.next_turn_settings or {}).get("provider", self.provider)
+
+    def next_context(self, context: dict | None) -> dict:
+        updated = dict(context or {})
+        for key, value in (self.next_turn_settings or {}).get("context", {}).items():
+            if value is None:
+                updated.pop(key, None)
+            else:
+                updated[key] = value
+        return updated
 
 
 class ProjectHistoryRound(SQLModel, table=True):
@@ -160,6 +176,28 @@ class DynamicToolCall(SQLModel, table=True):
     updated_at: datetime = SQLField(default_factory=datetime.utcnow)
 
 
+class AgentTurnRecord(SQLModel, table=True):
+    """Supplement public project rounds and retain native child receipts.
+
+    An empty thread_id links turn_id to an existing ProjectHistoryRound.id.
+    Otherwise the native (thread, turn) pair identifies one child execution.
+    """
+
+    __tablename__ = "agent_turn_records"
+    project_id: str = SQLField(foreign_key="projects.id", primary_key=True)
+    thread_id: str = SQLField(primary_key=True)
+    turn_id: str = SQLField(primary_key=True)
+    provider: str
+    name: str = ""
+    objective: str = ""
+    outcome: str = ""
+    status: str
+    started_at: Optional[datetime] = None
+    finished_at: datetime = SQLField(default_factory=datetime.utcnow)
+    tokens: Optional[int] = None
+    thread_tokens: Optional[int] = None
+
+
 class AgentSession(SQLModel, table=True):
     """Projection of a MAC-owned non-Codex provider session."""
 
@@ -174,7 +212,7 @@ class AgentSession(SQLModel, table=True):
     task_id: Optional[str] = SQLField(default=None, foreign_key="tasks.id", index=True)
     task_name: str = SQLField(index=True)
     provider: str = SQLField(index=True)
-    access: str = SQLField(default="read_only", index=True)
+    access: str = SQLField(index=True)
     objective: str
     native_session_id: Optional[str] = SQLField(default=None, index=True)
     status: str = SQLField(default="pending", index=True)
@@ -197,6 +235,7 @@ class QuestionInteraction(SQLModel, table=True):
     origin_round: int = 1
     resume_state: str = "ACTIVE"
     agent: str = "root_agent"
+    executor_label: Optional[str] = None
     stage: Optional[str] = "conversation"
     batch_key: str
     status: str = SQLField(default="pending", index=True)
@@ -552,9 +591,10 @@ class AgentWorkItem(SQLModel, table=True):
 class BackendStatus(SQLModel, table=True):
     """Last-known usability of one execution backend (provider x DS channel).
 
-    Written when a turn fails with a quota/concurrency error and cleared by the
-    next successful turn on the same backend. Drives automatic switching and
-    the `/agent` status card; never hides a backend permanently (TTL).
+    Written when a turn fails with a quota/concurrency error and cleared only by
+    a successful turn on the same backend or an explicit user switch. Drives
+    automatic switching and the `/agent` status card; a quota mark is sticky
+    and never expires on its own.
     """
 
     __tablename__ = "backend_status"
@@ -671,6 +711,30 @@ class ProcessedEvent(SQLModel, table=True):
     event_id: str = SQLField(primary_key=True)
     event_type: str
     created_at: datetime = SQLField(default_factory=datetime.utcnow)
+
+
+class FeishuCallbackGate(SQLModel, table=True):
+    __tablename__ = "feishu_callback_gate"
+
+    id: int = SQLField(default=1, primary_key=True)
+    paused: bool = False
+
+
+class FeishuCallbackReceipt(SQLModel, table=True):
+    __tablename__ = "feishu_callback_receipts"
+
+    bot_account_id: str = SQLField(primary_key=True)
+    event_id: str = SQLField(primary_key=True)
+    event_type: str
+    provider_event_id: Optional[str] = None
+    background: bool = False
+    status: str = SQLField(index=True)
+    worker_pid: Optional[int] = None
+    worker_created_at: Optional[float] = None
+    claim_id: Optional[str] = None
+    payload: Optional[dict] = SQLField(default=None, sa_column=Column(JSON))
+    created_at: datetime = SQLField(default_factory=datetime.utcnow)
+    processing_started_at: Optional[datetime] = None
 
 
 class FeishuEventLog(SQLModel, table=True):

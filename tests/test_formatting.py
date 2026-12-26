@@ -21,6 +21,28 @@ def test_split_markdown_sections_keeps_short_text():
     assert split_markdown_sections("short") == ["short"]
 
 
+def test_split_markdown_tables_keeps_headers_and_links_on_each_page():
+    tables = [
+        f"| 表{i} | 数值 |\n| :-- | --: |\n| [图](https://example.org/{i}) | {i} |"
+        if i % 2 else f"表{i} | 数值\n--- | :---:\n结果 | {i}"
+        for i in range(11)
+    ]
+    for count in (4, 5, 8, 9, 11):
+        assert split_markdown_sections("\n\n".join(tables[:count])) == [
+            "\n\n".join(tables[i:min(i + 4, count)]) for i in range(0, count, 4)
+        ]
+
+
+def test_split_markdown_tables_ignores_code_and_still_limits_size():
+    table = "|a|b|\n|-|-|\n|1|2|"
+    for fence in ("```", "~~~~"):
+        text = "\n\n".join([f"{fence}md\n{table}\n{fence}"] + [table] * 4)
+        assert split_markdown_sections(text) == [text]
+    pages = split_markdown_sections("\n\n".join([table] * 7), max_chars=40)
+    assert all(len(page) <= 40 for page in pages)
+    assert "\n\n".join(pages) == "\n\n".join([table] * 7)
+
+
 def test_split_markdown_sections_respects_headers():
     text = "\n\n".join([f"## Section {i}\n\ncontent {i}" for i in range(50)])
     chunks = split_markdown_sections(text, max_chars=500)

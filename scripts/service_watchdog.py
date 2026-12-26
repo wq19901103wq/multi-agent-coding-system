@@ -236,44 +236,43 @@ def main() -> int:
             log("another watchdog run holds the lock; skipping tick")
             return 0
 
-        if check_health(port):
-            state = load_state(state_file)
-            if state.get("down_since"):
-                log(f"server recovered after "
-                    f"{int(time.time() - state['down_since'])}s downtime")
-                if state.get("alerted_down"):
-                    notify(root, args.notify, "MAC 服务已恢复 ✅\n看门狗自动拉起成功。")
-                save_state(state_file, {})
-            return 0
+        state = load_state(state_file)
+        healthy = check_health(port)
+        if not state.get("down_since"):
+            if healthy or check_health(port):
+                return 0
+            # Leave alerted_down absent until the outage alert has been issued.
+            state = {"down_since": time.time(), "attempts": 0}
 
         now = time.time()
-        state = load_state(state_file)
-        if not state.get("down_since"):
-            # New incident: arm the alert once; a resumed incident (down_since
-            # already present) was already reported by an earlier tick.
-            state["down_since"] = now
-            state["attempts"] = 0
-            state["alerted_down"] = True
-            notify(root, args.notify,
-                   "⚠️ MAC 服务宕机\n看门狗正在尝试自动拉起。")
-        can_attempt = (now - state.get("last_attempt_at", 0)
-                       >= args.recovery_cooldown)
-        if can_attempt:
+        attempted = (not healthy and now - state.get("last_attempt_at", 0)
+                     >= args.recovery_cooldown)
+        if attempted:
             state["last_attempt_at"] = now
             state["attempts"] = state.get("attempts", 0) + 1
-            save_state(state_file, state)  # persist before the slow recovery
-            if recover(root, start_script, port):
-                save_state(state_file, {})
-                if state.get("alerted_down"):
-                    notify(root, args.notify, "MAC 服务已恢复 ✅\n看门狗自动拉起成功。")
-                return 0
-            state = load_state(state_file)
-            if now - state.get("last_fail_alert_at", 0) >= args.fail_alert_interval:
-                state["last_fail_alert_at"] = now
-                notify(root, args.notify,
-                       f"🚨 MAC 服务自动拉起失败（已尝试 {state.get('attempts', 1)} 次）\n"
-                       "请人工检查：ssh 到本机查看 server_launchctl.log。")
-        save_state(state_file, state)
+            save_state(state_file, state)
+            healthy = recover(root, start_script, port)
+
+        if "alerted_down" not in state:
+            notify(root, args.notify, "⚠️ MAC 服务宕机\n看门狗已尝试自动拉起。")
+            state["alerted_down"] = True
+            save_state(state_file, state)
+
+        if healthy:
+            log(f"server recovered after "
+                f"{int(time.time() - state['down_since'])}s downtime")
+            if state["alerted_down"]:
+                notify(root, args.notify, "MAC 服务已恢复 ✅\n看门狗自动拉起成功。")
+            save_state(state_file, {})
+            return 0
+
+        if (attempted and state["alerted_down"]
+                and now - state.get("last_fail_alert_at", 0) >= args.fail_alert_interval):
+            state["last_fail_alert_at"] = now
+            notify(root, args.notify,
+                   f"🚨 MAC 服务自动拉起失败（已尝试 {state['attempts']} 次）\n"
+                   "请人工检查：ssh 到本机查看 server_launchctl.log。")
+            save_state(state_file, state)
         return 1
 
 

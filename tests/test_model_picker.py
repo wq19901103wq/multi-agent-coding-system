@@ -4,7 +4,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 import mac_system.core.root_agent as root
-from mac_system.agents.root_runtime import CodexAppServerThread, AppServerProtocolError
+from mac_system.agents import codex_adapter
+from mac_system.agents.codex_runtime import CodexAppServerThread, AppServerProtocolError
 from mac_system.agents.ds_models import ds_model_catalog
 from mac_system.core.root_sessions import RootSessionStore
 from mac_system.feishu.handlers import handle_text_message, handle_card_action, _handle_command
@@ -153,7 +154,7 @@ async def test_engine_catalog_always_closes_connection(root_context, monkeypatch
     catalog = AsyncMock()
     catalog.list_models.side_effect = RuntimeError("failed") if failure else None
     catalog.list_models.return_value = [{"model": "real-model"}]
-    monkeypatch.setattr(root, "CodexAppServerThread", lambda **kw: catalog)
+    monkeypatch.setattr(codex_adapter, "CodexAppServerThread", lambda **kw: catalog)
     if failure:
         with pytest.raises(RuntimeError, match="failed"):
             await engine.list_lead_models("proj-root")
@@ -163,11 +164,15 @@ async def test_engine_catalog_always_closes_connection(root_context, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_engine_model_picker_rejects_other_provider(root_context):
+async def test_engine_model_picker_keeps_unsupported_provider_and_session(root_context):
     session, engine = root_context
-    engine.store.ensure("proj-root", provider="kimi_code")
-    with pytest.raises(RuntimeError, match="仅支持 Codex"):
+    row = engine.store.ensure("proj-root", provider="kimi_code")
+    row.native_thread_id = "kimi-session"
+    session.commit()
+    with pytest.raises(RuntimeError, match="不支持 /model"):
         await engine.list_lead_models("proj-root")
+    session.refresh(row)
+    assert (row.provider, row.native_thread_id) == ("kimi_code", "kimi-session")
 
 
 @pytest.mark.asyncio
@@ -183,7 +188,7 @@ async def test_catalog_timeout_cancels_query_and_closes(root_context, monkeypatc
 
     catalog = AsyncMock()
     catalog.list_models.side_effect = blocked
-    monkeypatch.setattr(root, "CodexAppServerThread", lambda **kw: catalog)
+    monkeypatch.setattr(codex_adapter, "CodexAppServerThread", lambda **kw: catalog)
     original_wait_for = asyncio.wait_for
 
     async def short_wait(awaitable, timeout):
@@ -228,8 +233,10 @@ async def test_switch_while_busy_does_not_wait_for_execution_lock(root_context):
     engine.store.set_turn("proj-root", turn_id="active", status="running")
     lock = await root.get_default_lock_manager().acquire("proj-root")
     async with lock:
-        with pytest.raises(RuntimeError, match="仍在处理"):
-            await asyncio.wait_for(engine.set_lead_model("proj-root", "different"), 0.2)
+        await asyncio.wait_for(engine.set_lead_model("proj-root", "different"), 0.2)
+        row = engine.store.ensure("proj-root")
+        assert row.next_context({})["lead_model"] == "different"
+        assert row.active_turn_id == "active"
 
 
 @pytest.mark.asyncio
@@ -263,3 +270,59 @@ async def test_ds_picker_rejects_other_provider_even_with_same_current_model(ctx
     await handle_card_action(ctx, click(value))
     assert not ctx.orchestrator.models_set
     assert "执行助手已变化" in str(ctx.bridge.cards[-1][2])
+
+
+@pytest.mark.asyncio
+async def test_running_project_commands_and_card_share_saved_choices(ctx, monkeypatch):
+    from mac_system.agents.orchestrator import AgentOrchestrator
+
+    project = await ctx.service.create_project(
+        "busy", "feature", "task", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    store = RootSessionStore(ctx.service.session)
+    store.set_native_thread(project.id, "live-thread")
+    store.set_turn(project.id, turn_id="live-turn", status="running")
+    monkeypatch.setattr(root, "load_agent_config", lambda path: {"codex_multi_agent_mode": "proactive"})
+    control = AgentOrchestrator(ctx.service, runtime=None)
+    control.settings = ctx.service.settings
+    control.settings.volcengine_api_key = "test-only-key"
+    for name in ("root_multi_agent_mode", "set_root_provider", "start_new_root_thread", "set_root_model"):
+        setattr(ctx.orchestrator, name, getattr(control, name))
+
+    async def send(text):
+        count = len(ctx.bridge.cards)
+        await handle_text_message(ctx, message(text))
+        assert len(ctx.bridge.cards) == count + 1
+        return str(ctx.bridge.cards[-1][2])
+
+    await send("/model")
+    old_choice = choices(ctx.bridge.cards[-1][2])[1]
+    ack = await send("/multi limit 12")
+    assert "已保存，下一轮生效" in ack and "本轮 8 个（默认），下一轮 12 个" in ack
+    assert "delegation_batch_limit" not in project.context
+    assert "下一轮 不限" in await send("/multi limit off")
+    assert "下一轮 不限" in await send("/multi limit")
+    assert "8 个（默认）" in await send("/multi limit default")
+    assert not store.ensure(project.id).next_turn_settings
+    ack = await send("/multi native")
+    assert "已保存，下一轮生效" in ack and "/multi emergency" not in ack
+    assert "下一轮使用助手原生策略" in ack
+    assert "原生策略" in await send("/multi")
+    assert "跟随全局默认" in await send("/multi default")
+    assert "执行助手已保存" in await send("/agent dsh")
+    status = await send("/agent")
+    assert "下一轮" in status and "DeepSeek Harness" in status and "Codex" in status
+    await handle_card_action(ctx, click(old_choice))
+    assert "已失效" in str(ctx.bridge.cards[-1][2])
+    ctx.orchestrator.list_root_models = control.list_root_models
+    assert "DSH" in await send("/model")
+    choice = next(o for o in choices(ctx.bridge.cards[-1][2]) if o["model"] == "volcengine-flash")
+    await handle_card_action(ctx, click(choice))
+    assert "模型设置已保存，下一轮生效" in str(ctx.bridge.cards[-1][2])
+    await handle_card_action(ctx, click(choice))
+    assert "已失效" in str(ctx.bridge.cards[-1][2])
+    assert "新对话已安排" in await send("/n")
+    assert "新对话待开始" in await send("/info")
+    row = store.ensure(project.id)
+    assert (row.provider, row.native_thread_id, row.active_turn_id) == ("codex", "live-thread", "live-turn")
+    assert not ctx.orchestrator.steered and not ctx.orchestrator.scheduled

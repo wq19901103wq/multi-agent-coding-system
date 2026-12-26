@@ -99,9 +99,20 @@ def test_migrations_add_missing_columns_and_tables(tmp_path: Path):
             )
         )
 
+        conn.execute(text("CREATE TABLE root_agent_sessions (id VARCHAR PRIMARY KEY, project_id VARCHAR, provider VARCHAR)"))
+        conn.execute(text("INSERT INTO root_agent_sessions VALUES ('original', 'project-old', 'dsh')"))
+
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE question_interactions (id VARCHAR PRIMARY KEY)"))
+        conn.execute(text("INSERT INTO question_interactions (id) VALUES ('old')"))
     _run_migrations(engine)
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT executor_label FROM question_interactions WHERE id='old'")).scalar_one() is None
 
     with engine.connect() as conn:
+        assert conn.execute(text(
+            "SELECT provider, next_turn_settings FROM root_agent_sessions WHERE id='original'"
+        )).one() == ("dsh", None)
         plan = conn.execute(
             text(
                 "EXPLAIN QUERY PLAN SELECT id FROM event_logs WHERE "

@@ -20,10 +20,15 @@ from mac_system.config import get_agent_config
 from mac_system.core.notification_service import (
     deliver_card,
     pending_maintenance_audits,
+    pending_root_report_reconciliation,
     reconcile_maintenance_audit,
+    reconcile_retried_root_report,
     retry_notification,
 )
-from mac_system.core.wechat_notifications import retry_wechat_reminder
+from mac_system.core.wechat_notifications import (
+    queue_overdue_questions,
+    retry_wechat_reminder,
+)
 from mac_system.core.auto_delegation import (
     auto_confirm_and_delegate,
     auto_delegation_config,
@@ -31,9 +36,8 @@ from mac_system.core.auto_delegation import (
 )
 from mac_system.core.auto_recovery import (
     auto_recovery_config,
-    build_disconnected_recovery_trigger,
     list_disconnected_candidates,
-    stamp_recovery_attempt,
+    schedule_recovery,
 )
 from mac_system.core.demand_mining import (
     build_mining_instruction,
@@ -47,7 +51,9 @@ from mac_system.core.project_files import (
     resolve_project_file,
     verify_project_file_signature,
 )
-from mac_system.core.project_service import ProjectNotFoundError, ProjectService
+from mac_system.core.project_service import (
+    NOTIFICATION_RETRY_MAX_AGE_SECONDS, ProjectNotFoundError, ProjectService,
+)
 from mac_system.core.root_sessions import RootSessionStore
 from mac_system.database import init_db, session_scope
 from mac_system.utils.identifiers import generate_id
@@ -63,19 +69,18 @@ from mac_system.feishu.models import ButtonAction, TextMessage
 from mac_system.feishu.ws_client import FeishuWebSocketClient
 from mac_system.feishu.accounts import create_feishu_bridge, get_feishu_bot_accounts
 from mac_system.models import (
-    ASYNC_USER_INPUT_STAGE,
     AgentWorkItem,
     FeishuEventLog,
+    NotificationOutbox,
     Project,
     ProjectCreate,
     ProjectOut,
     ProjectOwnerReview,
     ProjectUser,
-    QuestionInteraction,
     RootAgentSession,
 )
 
-from mac_system.api import admin_routes, feishu_routes, workflow_routes
+from mac_system.api import admin_routes, feishu_routes, manifest_routes, workflow_routes
 from mac_system.api.dependencies import (
     _build_orchestrator,
     get_orchestrator,
@@ -145,14 +150,18 @@ async def _reconcile_interrupted_root_cards(
                         )
                     )
 
+                def is_obsolete_question(projection) -> bool:
+                    if projection.card_kind != "question" or projection.lifecycle_status != "pending":
+                        return False
+                    # Native recovery already decided which forms survive the
+                    # restart. An async question belongs to its thread, not turn.
+                    interaction = service.get_question_interaction(projection.subject_id)
+                    return interaction is None or interaction.status not in ("pending", "resolving")
+
                 recoverable = {
                     projection.projection_key
                     for projection in projections
-                    if is_live_progress(projection)
-                    or (
-                        projection.card_kind == "question"
-                        and projection.lifecycle_status == "pending"
-                    )
+                    if is_live_progress(projection) or is_obsolete_question(projection)
                 }
                 service.supersede_projection_notifications(
                     recoverable,
@@ -312,7 +321,7 @@ async def _reconcile_closed_interaction_projections() -> int:
                     interaction = service.get_question_interaction(
                         projection.subject_id
                     )
-                    if interaction is None or interaction.status == "pending":
+                    if interaction is None or interaction.status in ("pending", "resolving"):
                         continue
                     recalled = False
                     if projection.provider_message_id:
@@ -348,66 +357,108 @@ async def _reconcile_closed_interaction_projections() -> int:
 
 
 async def _remind_stale_questions(bind: Any, settings: Any) -> None:
-    """Nudge chats whose choice card has been pending past the threshold.
-
-    One reminder per interaction avoids spamming while it stays unanswered.
-    """
-
+    """Remind privately about unresolved questions without posting another card."""
     while True:
         await asyncio.sleep(60)
         if settings.question_reminder_after_minutes <= 0:
             continue
         try:
             with session_scope() as session:
-                service = ProjectService(session)
-                cutoff = datetime.utcnow() - timedelta(
-                    minutes=settings.question_reminder_after_minutes
+                queue_overdue_questions(
+                    ProjectService(session),
+                    cutoff=datetime.utcnow() - timedelta(minutes=settings.question_reminder_after_minutes),
                 )
-                rows = service.session.exec(
-                    select(QuestionInteraction).where(
-                        QuestionInteraction.status == "pending",
-                        QuestionInteraction.created_at < cutoff,
-                    )
-                ).all()
-                for interaction in rows:
-                    project = service.get_project(interaction.project_id)
-                    if project is None or not project.feishu_chat_id:
-                        continue
-                    if interaction.stage == ASYNC_USER_INPUT_STAGE:
-                        if not RootSessionStore(session).matches_codex_thread(
-                            project.id, interaction.batch_key
-                        ):
-                            continue
-                        reminder = "请回到原确认卡提交你的答复。"
-                    else:
-                        reminder = (
-                            "对应任务暂时挂起。请回到上方卡片选择，"
-                            "或直接发消息说明取舍。"
-                        )
-                    key = f"question-reminder-{interaction.id}"
-                    service.enqueue_notification(
-                        dedupe_key=key,
-                        project_id=project.id,
-                        recipient_id=project.feishu_chat_id,
-                        recipient_type="chat_id",
-                        intent_type="progress",
-                        payload={
-                            "card": build_content_card(
-                                "等待你的选择",
-                                "有一条选择题已等待超过 "
-                                f"{settings.question_reminder_after_minutes} 分钟。"
-                                + reminder,
-                                color="orange",
-                            ),
-                            "projection_key": key,
-                            "subject_type": "question_reminder",
-                            "subject_id": interaction.id,
-                            "lifecycle_status": "published",
-                        },
-                    )
-                service.session.commit()
         except Exception:
             logger.warning("Question reminder scan failed", exc_info=True)
+
+
+async def _deliver_account_outbox(account_id, bridge, reviews, bind, runtime, settings, ws_clients):
+    """One independent database session and ordered retry batch per account."""
+    with session_scope() as session:
+        service = ProjectService(session)
+        for notification in service.list_retryable_notifications(bot_account_id=account_id):
+            if notification.channel == "wechat":
+                try:
+                    await retry_wechat_reminder(service, notification)
+                except Exception:
+                    session.rollback()
+                    logger.warning("WeChat outbox retry failed id=%s", notification.id)
+                continue
+            if notification.channel != "feishu":
+                service.finish_notification(
+                    notification.id, error="Unsupported notification channel",
+                    retryable=False,
+                )
+                continue
+            if bridge is None:
+                service.finish_notification(
+                    notification.id,
+                    error=(
+                        "Feishu bot account is not configured: "
+                        f"{notification.bot_account_id}"
+                    ),
+                    retryable=False,
+                )
+                continue
+            try:
+                message_id = await retry_notification(service, bridge, notification)
+                if notification.payload.get("root_report") or not notification.payload.get("root_result_page"):
+                    reconcile_retried_root_report(
+                        service, notification, message_id=message_id,
+                    )
+            except Exception:
+                session.rollback()
+                logger.warning(
+                    "Notification retry failed id=%s",
+                    notification.id,
+                    exc_info=True,
+                )
+    for project_id, review_id in reviews:
+        try:
+            if settings.feishu_transport == "websocket":
+                await ws_clients[account_id].submit_owner_review(project_id, review_id)
+            else:
+                from mac_system.core.root_agent import schedule_project_owner_review
+                schedule_project_owner_review(bind, runtime, settings, review_id)
+        except Exception:
+            logger.warning("Owner dispatch failed, kept pending id=%s", review_id, exc_info=True)
+
+
+def _outbox_accounts(session):
+    """Reconcile durable receipts without waiting for a network operation."""
+    service = ProjectService(session)
+    service.recover_inflight_notifications(older_than_seconds=60)
+    for notice in pending_root_report_reconciliation(service):
+        try:
+            reconcile_retried_root_report(
+                service, notice, message_id=notice.provider_message_id,
+            )
+        except Exception:
+            session.rollback()
+            logger.warning("Root report reconciliation failed", exc_info=True)
+    service.settle_undeliverable_root_reports()
+    for notice in pending_maintenance_audits(service):
+        notice_id = notice.id
+        try:
+            reconcile_maintenance_audit(service, notice)
+        except Exception:
+            session.rollback()
+            logger.warning("Maintenance Owner audit failed id=%s", notice_id, exc_info=True)
+    pending = session.exec(
+        select(Project.bot_account_id, ProjectOwnerReview.project_id, ProjectOwnerReview.id)
+        .join(Project, Project.id == ProjectOwnerReview.project_id)
+        .where(ProjectOwnerReview.status == "pending")
+        .order_by(ProjectOwnerReview.created_at)
+    )
+    accounts = {key: [] for key in session.exec(
+        select(NotificationOutbox.bot_account_id).where(
+            NotificationOutbox.status.in_(("pending", "failed")),
+            NotificationOutbox.updated_at >= datetime.utcnow() - timedelta(seconds=NOTIFICATION_RETRY_MAX_AGE_SECONDS),
+        ).distinct()
+    )}
+    for account_id, project_id, review_id in pending:
+        accounts.setdefault(account_id, []).append((project_id, review_id))
+    return accounts
 
 
 async def _drain_notification_outbox(
@@ -421,101 +472,36 @@ async def _drain_notification_outbox(
         account_id: create_feishu_bridge(settings, account_id)
         for account_id in accounts
     }
+    running: dict[str, asyncio.Task] = {}
     try:
         while True:
             await asyncio.sleep(5)
             with session_scope() as session:
-                service = ProjectService(session)
-                recovered_claims = service.recover_inflight_notifications(
-                    older_than_seconds=60,
+                accounts = _outbox_accounts(session)
+            for account_id, reviews in accounts.items():
+                if account_id in running and not running[account_id].done():
+                    continue
+                running[account_id] = asyncio.create_task(
+                    _deliver_account_outbox(account_id, bridges.get(account_id), reviews,
+                                            bind, runtime, settings, ws_clients or {}),
+                    name=f"outbox-{account_id}",
                 )
-                if any(recovered_claims.values()):
-                    logger.warning(
-                        "Recovered expired notification claims: %s",
-                        recovered_claims,
-                    )
-                for notification in service.list_retryable_notifications():
-                    if notification.channel == "wechat":
-                        try:
-                            await retry_wechat_reminder(service, notification)
-                        except Exception:
-                            session.rollback()
-                            logger.warning("WeChat outbox retry failed id=%s", notification.id)
-                        continue
-                    if notification.channel != "feishu":
-                        service.finish_notification(
-                            notification.id, error="Unsupported notification channel",
-                            retryable=False,
-                        )
-                        continue
-                    bridge = bridges.get(notification.bot_account_id)
-                    if bridge is None:
-                        service.finish_notification(
-                            notification.id,
-                            error=(
-                                "Feishu bot account is not configured: "
-                                f"{notification.bot_account_id}"
-                            ),
-                            retryable=False,
-                        )
-                        continue
-                    try:
-                        message_id = await retry_notification(service, bridge, notification)
-                        from mac_system.core.notification_service import (
-                            reconcile_retried_root_report,
-                        )
-
-                        reconcile_retried_root_report(
-                            service,
-                            notification,
-                            message_id=message_id,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Notification retry failed id=%s",
-                            notification.id,
-                            exc_info=True,
-                        )
-                for notice in pending_maintenance_audits(service):
-                    notice_id = notice.id
-                    try:
-                        reconcile_maintenance_audit(service, notice)
-                    except Exception:
-                        session.rollback()
-                        logger.warning("Maintenance Owner audit failed id=%s", notice_id, exc_info=True)
-                # A sent report must never be resent to retry a failed Owner
-                # dispatch. Pending reviews are durable independent jobs;
-                # the account process deduplicates repeated acknowledgements.
-                pending_reviews = list(session.exec(
-                    select(ProjectOwnerReview)
-                    .where(ProjectOwnerReview.status == "pending")
-                    .order_by(ProjectOwnerReview.created_at)
-                    .limit(100)
-                ).all())
-                for review in pending_reviews:
-                    try:
-                        project = service.require_project(review.project_id)
-                        if settings.feishu_transport == "websocket":
-                            client = (ws_clients or {}).get(project.bot_account_id)
-                            if client is None:
-                                raise RuntimeError(
-                                    "Project account process is unavailable for Owner review"
-                                )
-                            await client.submit_owner_review(project.id, review.id)
-                        else:
-                            from mac_system.core.root_agent import schedule_project_owner_review
-
-                            schedule_project_owner_review(bind, runtime, settings, review.id)
-                    except Exception:
-                        logger.warning(
-                            "Owner review dispatch failed; kept pending id=%s",
-                            review.id,
-                            exc_info=True,
-                        )
+                running[account_id].add_done_callback(_log_outbox_failure)
+            if running:
+                # Give every account a turn without waiting for slow transports.
+                await asyncio.wait(running.values(), timeout=0)
     finally:
+        for task in running.values():
+            task.cancel()
+        await asyncio.gather(*running.values(), return_exceptions=True)
         for bridge in bridges.values():
             if bridge is not None:
                 await bridge.close()
+
+
+def _log_outbox_failure(task):
+    if not task.cancelled() and task.exception() is not None:
+        logger.error("Account outbox batch failed", exc_info=task.exception())
 
 
 async def _drain_auto_delegations() -> None:
@@ -630,16 +616,15 @@ async def _drain_demand_mining() -> None:
             logger.warning("Demand-mining scan failed", exc_info=True)
 
 
-async def _drain_disconnected_recovery() -> None:
+async def _drain_disconnected_recovery(
+    ws_clients: dict[str, FeishuWebSocketClient] | None = None,
+) -> None:
     """Schedule a recovery Root turn for projects stuck disconnected.
 
     Polls every ``interval_seconds`` (default 60). A project qualifies when
-    it is active and idle with no running turn, past the per-project
-    cooldown, and shows a disconnect signal: a queued human request that
-    never ran, a recent failed/missing_report round, or a last turn that
-    errored while a user request is still parked.  Scheduled turns use
-    ``request_origin="system_recovery"`` so recovery semantics apply and
-    the queued-request stamp is consumed by ``begin_turn``.
+    it has an unsubmitted request, never bound a native turn, or explicitly
+    parked an open round. The owning process checks for live execution and
+    eligible backends. Terminal failures and completed turns stay closed.
     """
 
     while True:
@@ -649,31 +634,37 @@ async def _drain_disconnected_recovery() -> None:
             continue
         try:
             with session_scope() as session:
-                orchestrator = _build_orchestrator(session)
+                from mac_system.core.root_agent import project_has_live_work
+
                 candidates = list_disconnected_candidates(session, config)
+                scheduled = []
                 for project, row in candidates:
-                    stamp_recovery_attempt(project)
-                    trigger = build_disconnected_recovery_trigger(
-                        project, row, session
-                    )
-                    orchestrator.schedule_root_agent(
-                        project.id,
-                        trigger,
-                        visible_request="[自动恢复] 上次执行中断，正在自动续接",
-                        request_origin="system_recovery",
-                    )
-                    session.add(project)
-                if candidates:
+                    scanned_at = project.updated_at
+                    if ws_clients is not None:
+                        # Only the account process owns the native handle and
+                        # project lock. An ambiguous IPC reply is never replayed here.
+                        try:
+                            await ws_clients[project.bot_account_id].submit_recovery(
+                                project.id, scanned_at, row.updated_at,
+                            )
+                        except Exception:
+                            logger.warning("Recovery dispatch unconfirmed project=%s", project.id, exc_info=True)
+                        continue
+                    if project_has_live_work(project.id):
+                        continue
+                    if schedule_recovery(_build_orchestrator(session), session, project, row, scanned_at):
+                        scheduled.append(project.id)
+                if scheduled:
                     session.commit()
                     logger.warning(
                         "Disconnected recovery scheduled project(s)=%s",
-                        ", ".join(p.id for p, _ in candidates),
+                        ", ".join(scheduled),
                     )
         except Exception:
             logger.warning("Disconnected-recovery scan failed", exc_info=True)
 
 
-async def _send_shutdown_forecast_cards() -> int:
+async def _send_shutdown_forecast_cards(skip_projects: set[str]) -> int:
     """Send one small forecast card per active project before service exit.
 
     Routine restarts (``kill -TERM`` / stop scripts) go through this graceful
@@ -704,6 +695,8 @@ async def _send_shutdown_forecast_cards() -> int:
             ).all()
             hour_key = datetime.utcnow().strftime("%Y%m%d%H")
             for row in active_rows:
+                if row.project_id in skip_projects:
+                    continue
                 project = service.get_project(row.project_id)
                 if project is None or not project.feishu_chat_id:
                     continue
@@ -744,6 +737,7 @@ async def _send_shutdown_forecast_cards() -> int:
 async def lifespan(app: FastAPI):
     from mac_system.core.root_agent import (
         close_root_threads,
+        pause_root_progress_for_restart,
         build_restart_recovery_trigger,
         latest_project_human_context,
         register_root_service_loop,
@@ -773,6 +767,10 @@ async def lifespan(app: FastAPI):
             recovery_session
         )
         recovery_service = ProjectService(recovery_session)
+        recovery_service.cancel_pending_owner_turns()
+        recovery_service.expire_recalled_questions()
+        recovery_service.supersede_report_advice()
+        recovery_session.commit()
         owner_review_jobs = [
             (
                 review.id,
@@ -839,7 +837,7 @@ async def lifespan(app: FastAPI):
     logger.info("Using Codex executable: %s", settings.codex_bin)
     recovery_dispatches: dict[str, dict[str, Any]] = {}
     for project_id, (
-        _thread_id,
+        thread_id,
         user_request,
         _request_origin,
         parent_decision_id,
@@ -854,6 +852,7 @@ async def lifespan(app: FastAPI):
             )
         recovery_dispatches[project_id] = {
             "project_id": project_id,
+            "thread_id": thread_id,
             "bot_account_id": project.bot_account_id,
             "trigger": build_restart_recovery_trigger(
                 user_request,
@@ -908,6 +907,10 @@ async def lifespan(app: FastAPI):
         _remind_stale_questions(recovery_bind, settings),
         name="question-reminder",
     )
+    inbox_task = None
+    if settings.wechat_notifications_enabled and settings.wechat_choice_binding:
+        from mac_system.core.wechat_choices import monitor_choices
+        inbox_task = asyncio.create_task(monitor_choices(settings, ws_clients), name="wechat-choices")
     auto_delegation_task = asyncio.create_task(
         _drain_auto_delegations(),
         name="auto-delegation",
@@ -917,7 +920,7 @@ async def lifespan(app: FastAPI):
         name="demand-mining",
     )
     auto_recovery_task = asyncio.create_task(
-        _drain_disconnected_recovery(),
+        _drain_disconnected_recovery(ws_clients if settings.feishu_transport == "websocket" else None),
         name="disconnected-recovery",
     )
     if recovery_dispatches:
@@ -938,6 +941,7 @@ async def lifespan(app: FastAPI):
                 str(job["trigger"]),
                 visible_request=str(job["visible_request"]),
                 request_origin="system_recovery",
+                recovery_thread_id=str(job["thread_id"]),
                 parent_decision_id=(
                     str(job["parent_decision_id"])
                     if job.get("parent_decision_id")
@@ -968,11 +972,27 @@ async def lifespan(app: FastAPI):
             "Scheduled %s interrupted Project Owner review(s) for continuation",
             len(owner_review_jobs),
         )
+    manifest_monitor = None
+    if settings.manifest_pilot_project:
+        from mac_system.core import manifest_jobs
+
+        path = manifest_jobs.database(settings.database_url)
+        manifest_jobs.initialize(path)
+        manifest_monitor = asyncio.create_task(
+            manifest_jobs.monitor(path, settings.manifest_pilot_project), name="manifest-monitor"
+        )
     try:
         yield
     finally:
+        if manifest_monitor:
+            manifest_monitor.cancel()
+            await asyncio.gather(manifest_monitor, return_exceptions=True)
+        if inbox_task:
+            inbox_task.cancel()
+            await asyncio.gather(inbox_task, return_exceptions=True)
         try:
-            forecast_sent = await _send_shutdown_forecast_cards()
+            unconfirmed = await pause_root_progress_for_restart()
+            forecast_sent = await _send_shutdown_forecast_cards(unconfirmed)
             if forecast_sent:
                 logger.warning(
                     "Sent %s shutdown forecast card(s) before service exit",
@@ -983,10 +1003,11 @@ async def lifespan(app: FastAPI):
                 "Shutdown forecast card step failed; continuing shutdown",
                 exc_info=True,
             )
+        question_reminder_task.cancel()
         notification_task.cancel()
         auto_recovery_task.cancel()
         await asyncio.gather(
-            notification_task, auto_recovery_task, return_exceptions=True
+            question_reminder_task, notification_task, auto_recovery_task, return_exceptions=True
         )
         await close_root_threads()
         register_root_service_loop(None)
@@ -1009,6 +1030,7 @@ app = FastAPI(title="MAC System API", lifespan=lifespan)
 app.include_router(feishu_routes.router)
 app.include_router(admin_routes.router)
 app.include_router(workflow_routes.router)
+app.include_router(manifest_routes.router)
 
 
 @app.get("/health")

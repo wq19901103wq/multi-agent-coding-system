@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import re
 import threading
@@ -409,6 +411,8 @@ class FeishuBridge:
         receive_id: str,
         card: dict[str, Any],
         receive_id_type: str = "open_id",
+        *,
+        delivery_uuid: str | None = None,
     ) -> str:
         """Send an interactive card. Returns message_id."""
         data = await self._request(
@@ -419,6 +423,7 @@ class FeishuBridge:
                 "receive_id": receive_id,
                 "msg_type": "interactive",
                 "content": json.dumps(card, ensure_ascii=False),
+                **({"uuid": delivery_uuid} if delivery_uuid else {}),
             },
         )
         return data["data"]["message_id"]
@@ -476,6 +481,15 @@ class FeishuBridge:
             f"/open-apis/im/v1/messages/{message_id}",
         )
 
+    async def urgent_app(self, message_id: str, open_id: str) -> None:
+        response = await self._request(
+            "PATCH", f"/open-apis/im/v1/messages/{message_id}/urgent_app",
+            params={"user_id_type": "open_id"}, json_data={"user_id_list": [open_id]},
+            max_retries=1,
+        )
+        if (response.get("data") or {}).get("invalid_user_id_list"):
+            raise FeishuBridgeError("Feishu rejected the question reminder recipient")
+
     async def add_reaction(self, message_id: str, emoji_type: str = "OnIt") -> str | None:
         """Attach a processing reaction to the user's original message."""
         if not message_id:
@@ -529,8 +543,8 @@ class FeishuBridge:
         action = event.get("action", {})
         value = action.get("value", {})
         form_value = action.get("form_value") or {}
-        operator = event.get("operator", {})
-        operator_id = operator.get("operator_id", {})
+        operator = event.get("operator") or {}
+        operator_id = operator.get("operator_id") or operator
         open_id = operator_id.get("open_id", "")
         reserved = {
             "approval_id", "action", "state", "decision_id", "option_key",
@@ -615,6 +629,12 @@ class FeishuBridge:
         signature: str,
     ) -> bool:
         """Verify the signature on an incoming Feishu request."""
+        if self.encrypt_key and timestamp and nonce:
+            raw_body = body.encode("utf-8") if isinstance(body, str) else body
+            signed = (timestamp + nonce + self.encrypt_key).encode("utf-8")
+            expected = hashlib.sha256(signed + raw_body).hexdigest()
+            if hmac.compare_digest(expected.encode("ascii"), signature.encode("utf-8")):
+                return True
         return verify_signature(timestamp, nonce, body, signature, self.app_secret)
 
     def decrypt_payload(self, payload: dict[str, Any]) -> dict[str, Any]:

@@ -12,7 +12,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, update
+from sqlalchemy import String, and_, delete, func, or_, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import aliased
+from sqlalchemy.orm import load_only
 from sqlmodel import Session, select
 
 from mac_system.config import get_settings, path_within_allowed_bind_roots
@@ -51,6 +54,7 @@ from mac_system.utils.identifiers import generate_id as generate_id
 
 
 NOTIFICATION_RETRY_MAX_AGE_SECONDS = 3600
+NOTIFICATION_MAX_ATTEMPTS = 6
 
 
 def _now() -> datetime:
@@ -155,6 +159,7 @@ class ProjectService:
         *,
         user_id: str | None = None,
         union_id: str | None = None,
+        commit: bool = True,
     ) -> str:
         """Link Feishu app identities without coupling projects or chats.
 
@@ -262,7 +267,8 @@ class ProjectService:
             )
             .values(human_id=human_id)
         )
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return human_id
 
     # Projects and directories -------------------------------------------------
@@ -280,6 +286,8 @@ class ProjectService:
         bound_directory: str | None = None,
         initial_context: dict | None = None,
     ) -> Project:
+        if approval_mode == "auto":
+            raise ValueError("Automatic approval requires a separate project authorization")
         project_id = generate_id("proj")
         if bound_directory:
             workspace = self._prepare_bound_directory(bound_directory)
@@ -432,6 +440,214 @@ class ProjectService:
             raise ProjectNotFoundError(project_id)
         return project
 
+    def get_native_approval_authorization(
+        self, project_id: str, method: str, params: dict[str, Any],
+    ) -> dict[str, str] | None:
+        """Resolve a project grant for the bound private chat."""
+        if params.get("provider", "Codex") != "Codex":
+            return None
+        if method == "item/commandExecution/requestApproval":
+            if params.get("kind", "command") != "command":
+                return None
+        elif method not in {"item/fileChange/requestApproval", "item/permissions/requestApproval"}:
+            return None
+        return self._bound_approval_grant(project_id, method, params)
+
+    def is_current_operation(
+        self, project_id: str, provider: str, thread_id: str, turn_id: str,
+    ) -> bool:
+        """A one-shot callback belongs to the current project Lead only."""
+        if not provider or not thread_id or not turn_id:
+            return False
+        return self.session.exec(select(RootAgentSession.id).where(
+            RootAgentSession.project_id == project_id,
+            RootAgentSession.provider == provider,
+            RootAgentSession.native_thread_id == thread_id,
+            RootAgentSession.active_turn_id == turn_id,
+            RootAgentSession.status.in_(("running", "waiting_user", "owner_reviewing")),
+        )).first() is not None
+
+    def get_operation_approval_authorization(
+        self, project_id: str, *, low_risk_computer: bool = False,
+    ) -> dict[str, str] | None:
+        # Only the adapter can attest the origin, risk and live operation.
+        return self._bound_approval_grant(project_id, None, {}, low_risk_computer=low_risk_computer)
+
+    def _approval_binding(self, project_id: str) -> tuple[Project, dict[str, str]] | None:
+        """Use the same private-chat and identity checks when issuing and using a grant."""
+        rows = self.session.exec(
+            select(Project, ProjectChat, ProjectUser, UserIdentityLink)
+            .join(ProjectChat, ProjectChat.project_id == Project.id)
+            .join(ProjectUser, ProjectUser.project_id == Project.id)
+            .outerjoin(
+                UserIdentityLink,
+                and_(
+                    UserIdentityLink.bot_account_id == Project.bot_account_id,
+                    UserIdentityLink.open_id == ProjectUser.open_id,
+                ),
+            )
+            .where(Project.id == project_id)
+            .execution_options(populate_existing=True)
+        ).all()
+        if len(rows) != 1:
+            return None
+        project, binding, member, identity = rows[0]
+        if (
+            project.feishu_chat_type != "p2p"
+            or binding.chat_type != "p2p"
+            or binding.relation != "origin"
+            or not binding.chat_id
+            or binding.chat_id != project.feishu_chat_id
+            or binding.bot_account_id != project.bot_account_id
+            or member.role != "owner"
+            or identity is None
+            or not identity.human_id
+            or not (identity.feishu_user_id or identity.feishu_union_id)
+        ):
+            return None
+        return project, {
+            "project_id": project.id,
+            "chat_binding_id": binding.id,
+            "chat_id": binding.chat_id,
+            "bot_account_id": project.bot_account_id,
+            "owner_open_id": member.open_id,
+            "identity_link_id": identity.id,
+            "human_id": identity.human_id,
+        }
+
+    @staticmethod
+    def _approval_policy(project: Project, scope: dict[str, str]) -> str:
+        config = project.approval_config
+        if config in ({}, {"mode": "normal"}):
+            return "normal"
+        if not isinstance(config, dict) or config.get("mode") != "auto":
+            return "invalid"
+        grant = config.get("authorization")
+        if not isinstance(grant, dict) or not all(
+            isinstance(grant.get(field), str) and grant[field].strip()
+            for field in ("authority_ref", "authority_text")
+        ):
+            return "invalid"
+        if any(grant.get(key) != value for key, value in scope.items()):
+            return "invalid"
+        policy = grant.get("scope", "commands")
+        if policy in ("computer_use_once", "native_once") and "commands" not in grant:
+            return policy
+        if policy == "commands" and isinstance(grant.get("commands"), list) and grant["commands"]:
+            return policy
+        return "invalid"
+
+    def project_approval_policy(
+        self, project_id: str, *, chat_id: str, open_id: str, command: str,
+        message_id: str, created_at: datetime | None,
+    ) -> str:
+        """Read or toggle only the standalone Computer Use grant."""
+        requested = {"/approval": None, "/approval low": "computer_use_once", "/approval off": "normal"}
+        if command.lower() not in requested:
+            raise ValueError("请用 `/approval` 查看，`/approval low` 开启，`/approval off` 关闭。")
+        target = requested[command.lower()]
+        if target:
+            if not message_id.strip() or created_at is None:
+                raise ValueError("缺少原始消息标识或时间，请在项目原私聊中重新发送。")
+            # Serialize with project switches and later commands before resolving the binding.
+            selected = self.session.exec(
+                update(ChatUserContext).where(
+                    ChatUserContext.chat_id == self._scoped_chat_id(chat_id),
+                    ChatUserContext.open_id == open_id,
+                    ChatUserContext.active_project_id == project_id,
+                    ChatUserContext.selected_at <= created_at,
+                    or_(ChatUserContext.last_event_at.is_(None), ChatUserContext.last_event_at < created_at),
+                ).values(last_event_at=created_at).execution_options(synchronize_session=False)
+            )
+            if selected.rowcount != 1:
+                self.session.rollback()
+                raise ValueError("项目已切换或命令已过期，请确认当前项目后重新发送。")
+
+        binding = self._approval_binding(project_id)
+        if (binding is None or binding[1]["bot_account_id"] != self.bot_account_id
+                or binding[1]["chat_id"] != chat_id or binding[1]["owner_open_id"] != open_id
+                or binding[0].status not in ("active", "paused")):
+            self.session.rollback()
+            raise ValueError("仅项目本人可在身份已核实的原私聊中查看或修改审批策略。")
+        project, scope = binding
+        current = self._approval_policy(project, scope)
+        if not target:
+            return current
+        if current not in ("normal", "computer_use_once"):
+            self.session.rollback()
+            raise ValueError("已有其他策略或授权已失效。请用 `/approval` 查看，低风险开关不会覆盖它。")
+        if current != target:
+            source = {"authority_ref": f"feishu:{self.bot_account_id}:message:{message_id}",
+                      "authority_text": command}
+            project.approval_config = (
+                {"mode": "auto", "authorization": {**scope, **source, "scope": target}}
+                if target == "computer_use_once" else {"mode": "normal"}
+            )
+            self.session.add(EventLog(
+                project_id=project_id, level="INFO", message="Project approval policy changed",
+                meta={**source, "previous": current, "policy": target, "actor_open_id": open_id},
+            ))
+        self.session.commit()
+        return target
+
+    def _bound_approval_grant(
+        self, project_id: str, method: str | None, params: dict[str, Any], *, low_risk_computer: bool = False,
+    ) -> dict[str, str] | None:
+        binding = self._approval_binding(project_id)
+        if binding is None or binding[0].status != "active":
+            return None
+        project, scope = binding
+        policy = self._approval_policy(project, scope)
+        if policy in ("normal", "invalid"):
+            return None
+        grant = project.approval_config["authorization"]
+        if policy == "computer_use_once":
+            if low_risk_computer is not True or method is not None:
+                return None
+        elif policy == "native_once":
+            if method == "item/commandExecution/requestApproval":
+                choices = params.get("availableDecisions")
+                command = params.get("command")
+                if (
+                    not isinstance(command, str) or not command.strip()
+                    or params.get("networkApprovalContext") is not None
+                    or (choices is not None and (
+                        not isinstance(choices, list) or "accept" not in choices
+                    ))
+                ):
+                    return None
+            if method == "item/permissions/requestApproval" and (
+                not isinstance(params.get("permissions"), dict) or not params["permissions"]
+            ):
+                return None
+        elif policy == "commands":
+            decisions = params.get("availableDecisions")
+            if (
+                method != "item/commandExecution/requestApproval"
+                or params.get("provider", "Codex") != "Codex"
+                or not isinstance(decisions, list)
+                or "accept" not in decisions
+                or any(params.get(key) is not None for key in (
+                    "approvalId", "additionalPermissions", "networkApprovalContext",
+                    "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments",
+                ))
+            ):
+                return None
+            # The pinned app-server serializes the command argv with shlex_join.
+            # Compare the complete value. commandActions only describes the UI.
+            command_scope = {
+                key: params.get(key) for key in ("command", "cwd", "environmentId")
+            }
+            if not all(isinstance(value, str) and value.strip() for value in command_scope.values()):
+                return None
+
+            commands = grant.get("commands")
+            if not isinstance(commands, list) or command_scope not in commands:
+                return None
+        else:
+            return None
+        return {**scope, "scope": policy, "authority_ref": grant["authority_ref"], "authority_text": grant["authority_text"]}
+
     def list_projects(self) -> list[Project]:
         return list(
             self.session.exec(select(Project).order_by(Project.updated_at.desc())).all()
@@ -488,6 +704,8 @@ class ProjectService:
 
     async def pause_project(self, project_id: str, triggered_by: str = "user") -> Project:
         project = self.require_project(project_id)
+        self.cancel_pending_owner_turns(project_id)
+        self.cancel_queued_user_choices(project_id)
         project.status = "paused"
         project.updated_at = _now()
         await self.log_event(project_id, "INFO", "Project paused", {"by": triggered_by})
@@ -758,7 +976,7 @@ class ProjectService:
         return context.last_event_at if context else None
 
     def update_last_event_at(
-        self, chat_id: str, open_id: str, event_at: datetime
+        self, chat_id: str, open_id: str, event_at: datetime, *, commit: bool = True
     ) -> None:
         scoped_chat_id = self._scoped_chat_id(chat_id)
         context = self.session.get(ChatUserContext, (scoped_chat_id, open_id))
@@ -772,7 +990,8 @@ class ProjectService:
             context.last_event_at = event_at
             context.updated_at = _now()
         self.session.add(context)
-        self.session.commit()
+        if commit:
+            self.session.commit()
 
     def list_offline_notice_targets(
         self, *, within_days: int = 14, limit: int = 20
@@ -834,6 +1053,7 @@ class ProjectService:
         execution_status: str = "not_applicable",
         execution_rounds: int = 0,
         acceptance_criteria: list[str] | None = None,
+        commit: bool = True,
     ) -> ProjectDecision:
         row = ProjectDecision(
             id=generate_id("decision"),
@@ -865,8 +1085,9 @@ class ProjectService:
             ][:12],
         )
         self.session.add(row)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
         return row
 
     def get_project_decision(self, decision_id: str) -> ProjectDecision | None:
@@ -975,6 +1196,109 @@ class ProjectService:
             ).all()
         )
 
+    @staticmethod
+    def _outdated_report_advice():
+        """Only delivered next-step suggestions replace earlier suggestions."""
+        newer = aliased(ProjectDecision)
+        return and_(
+            ProjectDecision.decision_type == "advice",
+            func.coalesce(ProjectDecision.request_item_id, "").like("report:%"),
+            select(newer.id).where(
+                newer.project_id == ProjectDecision.project_id,
+                newer.decision_type == "advice",
+                newer.request_item_id.like("report:%"),
+                newer.created_at > ProjectDecision.created_at,
+                newer.status.in_(("requires_user", "resolved_by_user")),
+                newer.card_message_id != "",
+            ).exists(),
+        )
+
+    def supersede_report_advice(self, project_id: str | None = None) -> int:
+        """Close old buttons and their projections in the caller's transaction."""
+        stale = update(ProjectDecision).where(
+            ProjectDecision.status.in_(("requires_user", "delivery_failed")),
+            self._outdated_report_advice(),
+        )
+        if project_id:
+            stale = stale.where(ProjectDecision.project_id == project_id)
+        now = _now()
+        ids = self.session.exec(
+            stale.values(status="superseded", updated_at=now)
+            .returning(ProjectDecision.id).execution_options(synchronize_session=False)
+        ).scalars().all()
+        if ids:
+            self.session.exec(update(CardProjection).where(
+                CardProjection.subject_type == "project_decision",
+                CardProjection.subject_id.in_(ids),
+                CardProjection.lifecycle_status == "requires_user",
+            ).values(
+                lifecycle_status="superseded", resolved_by="newer_report_advice",
+                resolved_at=now, updated_at=now, resulting_state=None,
+                projection_version=CardProjection.projection_version + 1,
+            ))
+        return len(ids)
+
+    def open_owner_choice(
+        self, decision_id: str, *, for_delivery: bool = False,
+    ) -> ProjectDecision | None:
+        states = ("requires_user", "delivery_failed") if for_delivery else ("requires_user",)
+        return self.session.exec(select(ProjectDecision).where(
+            ProjectDecision.id == decision_id, ProjectDecision.status.in_(states),
+            ~self._outdated_report_advice(),
+        ).execution_options(populate_existing=True)).first()
+
+    def claim_owner_choice(
+        self, decision_id: str, selected: str, actor: str, channel: str,
+        *, message_id: str | None = None, execution_request: str | None = None,
+    ):
+        """A button and a WeChat number may race. Record exactly one choice."""
+        claim = update(ProjectDecision).where(
+            ProjectDecision.id == decision_id, ProjectDecision.status == "requires_user",
+            ~self._outdated_report_advice(),
+        )
+        if message_id:
+            claim = claim.where(ProjectDecision.card_message_id == message_id)
+        claimed = self.session.exec(claim.values(status="resolved_by_user"))
+        if not claimed.rowcount:
+            self.session.rollback()
+            return None
+        decision = self.update_project_decision(
+            decision_id, status="resolved_by_user", user_override=selected,
+            user_choice_actor=actor, choice_channel=channel, commit=False,
+        )
+        if execution_request:
+            # Commit the user's input with the winning click, before scheduling
+            # the next turn or sending its receipt.
+            project = self.require_project(decision.project_id)
+            root = self.session.exec(select(RootAgentSession).where(
+                RootAgentSession.project_id == project.id,
+            )).one()
+            decision.execution_status = "user_queued"
+            decision.answer_payload = {**decision.answer_payload, "queued_user_input": {
+                "text": execution_request,
+                "binding": [project.bot_account_id, project.feishu_chat_id, project.workspace_path,
+                            root.native_thread_id],
+            }}
+        self.session.commit()
+        return decision
+
+    def consume_user_choice(self, project_id: str, decision_id: str | None) -> None:
+        """Consume the choice with the history commit, before starting its turn."""
+        if decision_id:
+            self.session.execute(update(ProjectDecision).where(
+                ProjectDecision.id == decision_id, ProjectDecision.project_id == project_id,
+                ProjectDecision.status == "resolved_by_user", ProjectDecision.execution_status == "user_queued",
+            ).values(execution_status="submitted", answer_payload=func.json_remove(
+                ProjectDecision.answer_payload, "$.queued_user_input",
+            )).execution_options(synchronize_session=False))
+
+    def cancel_queued_user_choices(self, project_id: str) -> int:
+        return self.session.execute(update(ProjectDecision).where(
+            ProjectDecision.project_id == project_id, ProjectDecision.execution_status == "user_queued",
+        ).values(execution_status="cancelled", answer_payload=func.json_remove(
+            ProjectDecision.answer_payload, "$.queued_user_input",
+        )).execution_options(synchronize_session=False)).rowcount
+
     def update_project_decision(
         self,
         decision_id: str,
@@ -986,6 +1310,7 @@ class ProjectService:
         result_ref: str | None = None,
         increment_execution_rounds: bool = False,
         user_choice_actor: str | None = None,
+        choice_channel: str = "feishu",
         commit: bool = True,
     ) -> ProjectDecision:
         row = self.get_project_decision(decision_id)
@@ -998,7 +1323,7 @@ class ProjectService:
             row.user_override = user_override
             row.overridden_at = _now()
             if user_choice_actor:
-                self.session.add(
+                self._record_user_choice(
                     EventLog(
                         project_id=row.project_id,
                         level="INFO",
@@ -1006,6 +1331,7 @@ class ProjectService:
                         meta={
                             "kind": "user_choice",
                             "source": "project_owner_decision",
+                            "channel": choice_channel,
                             "decision_id": row.id,
                             "source_ref": row.id,
                             "question": row.question,
@@ -1076,10 +1402,11 @@ class ProjectService:
         reply_context: dict[str, Any] | None = None,
         native_thread_id: str | None = None,
         started_at: datetime | None = None,
+        commit: bool = True,
     ) -> ProjectHistoryRound:
         """Open one durable instruction/result round without execution detail."""
 
-        self._bootstrap_project_history(project_id)
+        self._bootstrap_project_history(project_id, commit=commit)
         now = started_at or _now()
         request = redact_text(str(user_request or "").strip())
         instruction = {
@@ -1107,8 +1434,9 @@ class ProjectService:
             updated_at=now,
         )
         self.session.add(row)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
         return row
 
     def append_project_history_instruction(
@@ -1120,6 +1448,7 @@ class ProjectService:
         origin: str = "human_steer",
         reply_context: dict[str, Any] | None = None,
         received_at: datetime | None = None,
+        commit: bool = True,
     ) -> ProjectHistoryRound | None:
         row = self.session.get(ProjectHistoryRound, round_id)
         request = redact_text(str(text or "").strip())
@@ -1141,7 +1470,8 @@ class ProjectService:
         row.user_instructions = instructions
         row.updated_at = timestamp
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return row
 
     @staticmethod
@@ -1166,7 +1496,7 @@ class ProjectService:
         return result
 
     def finish_unreported_project_history_round(
-        self, round_id: str, *, status: str = "missing_report"
+        self, round_id: str, *, status: str = "missing_report", commit: bool = True
     ) -> ProjectHistoryRound | None:
         row = self.session.get(ProjectHistoryRound, round_id)
         if row is None or row.report_status != "pending":
@@ -1175,7 +1505,8 @@ class ProjectService:
         row.completed_at = _now()
         row.updated_at = _now()
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return row
 
     def record_project_history_report(
@@ -1190,26 +1521,32 @@ class ProjectService:
         fallback_user_request: str = "",
         request_origin: str = "human",
         parent_decision_id: str | None = None,
+        report_staged_at: datetime | None = None,
+        commit: bool = True,
     ) -> ProjectHistoryRound:
-        """Attach one delivered logical report to its active project round."""
+        """Attach a logical report to its original project round."""
 
         root = self.session.exec(
             select(RootAgentSession).where(
                 RootAgentSession.project_id == project_id
             )
         ).first()
-        row = (
-            self.session.get(ProjectHistoryRound, root.active_history_round_id)
-            if root is not None and root.active_history_round_id
-            else None
-        )
-        if row is None and native_turn_id:
+        row = None
+        if native_turn_id:
             row = self.session.exec(
                 select(ProjectHistoryRound).where(
                     ProjectHistoryRound.project_id == project_id,
                     ProjectHistoryRound.native_turn_id == native_turn_id,
                 )
             ).first()
+        if row is None and root is not None and root.active_history_round_id:
+            active = self.session.get(ProjectHistoryRound, root.active_history_round_id)
+            if (
+                active is not None
+                and active.native_turn_id in {None, native_turn_id}
+                and (report_staged_at is None or active.started_at <= report_staged_at)
+            ):
+                row = active
         if row is None:
             row = self.begin_project_history_round(
                 project_id,
@@ -1217,9 +1554,10 @@ class ProjectService:
                 request_origin=request_origin,
                 parent_decision_id=parent_decision_id,
                 native_thread_id=(root.native_thread_id if root is not None else None),
+                commit=False,
             )
         row.native_turn_id = native_turn_id or row.native_turn_id
-        if root is not None and root.native_thread_id:
+        if root is not None and root.native_thread_id and not row.native_thread_id:
             row.native_thread_id = root.native_thread_id
         row.report_title = redact_text(str(title or ""))
         row.report_content = redact_text(str(content or ""))
@@ -1232,35 +1570,35 @@ class ProjectService:
             root.active_history_round_id = None
             root.updated_at = _now()
             self.session.add(root)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
         return row
 
-    def _bootstrap_project_history(self, project_id: str) -> None:
+    def _bootstrap_project_history(self, project_id: str, *, commit: bool = True) -> None:
         """Recover pre-projection rounds from durable delivered-review jobs."""
 
-        known_turn_ids = {
-            str(value)
-            for value in self.session.exec(
-                select(ProjectHistoryRound.native_turn_id).where(
-                    ProjectHistoryRound.project_id == project_id,
-                    ProjectHistoryRound.native_turn_id.is_not(None),
-                )
-            ).all()
-            if value
-        }
+        # Exclude archived reviews before loading their JSON payloads. A pending
+        # round can have a null turn ID, which must not suppress legacy rows.
+        archived = select(ProjectHistoryRound.native_turn_id).where(
+            ProjectHistoryRound.project_id == project_id,
+            ProjectHistoryRound.native_turn_id.is_not(None),
+        )
         reviews = list(
             self.session.exec(
                 select(ProjectOwnerReview)
                 .where(
                     ProjectOwnerReview.project_id == project_id,
                     ProjectOwnerReview.native_turn_id.is_not(None),
+                    ProjectOwnerReview.native_turn_id.not_in(archived),
                     ProjectOwnerReview.request_item_id.like("report:%"),
                 )
                 .order_by(ProjectOwnerReview.created_at)
             ).all()
         )
-        added = False
+        if not reviews:
+            return
+        known_turn_ids: set[str] = set()
         sequence = self._next_project_history_sequence(project_id)
         for review in reviews:
             turn_id = str(review.native_turn_id or "")
@@ -1303,9 +1641,28 @@ class ProjectService:
             self.session.add(row)
             known_turn_ids.add(turn_id)
             sequence += 1
-            added = True
-        if added:
+        if known_turn_ids and commit:
             self.session.commit()
+
+    def recent_human_history_rounds(self, project_id: str) -> list[ProjectHistoryRound]:
+        """Read the latest five rounds with human input, including mid-turn steers."""
+        self._bootstrap_project_history(project_id)
+        query = (
+            select(ProjectHistoryRound)
+            .where(ProjectHistoryRound.project_id == project_id)
+            .options(load_only(ProjectHistoryRound.id, ProjectHistoryRound.user_instructions))
+            .order_by(ProjectHistoryRound.sequence.desc())
+            .execution_options(yield_per=12)
+        )
+        recent = []
+        with self.session.exec(query) as rows:
+            for row in rows:
+                if any(isinstance(item, dict) and str(item.get("origin") or "").startswith("human")
+                       for item in row.user_instructions or []):
+                    recent.append(row)
+                    if len(recent) == 5:
+                        break
+        return recent
 
     def get_project_history_rounds(
         self,
@@ -1409,6 +1766,7 @@ class ProjectService:
         review_id: str | None = None,
         request_origin: str | None = None,
         parent_decision_id: str | None = None,
+        commit: bool = True,
     ) -> ProjectOwnerReview:
         row = self.session.get(ProjectOwnerReview, review_id) if review_id else None
         if row is None:
@@ -1443,8 +1801,15 @@ class ProjectService:
         row.last_error = None
         row.updated_at = _now()
         self.session.add(row)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
+        else:
+            # The freshness check expires ORM instances. Flush first, leaving
+            # publication to the same transaction as the outbox insert.
+            self.session.flush()
+            if review_id is None:
+                self._bootstrap_project_history(project_id, commit=False)
         return row
 
     def ensure_project_owner_review_job(
@@ -1459,6 +1824,8 @@ class ProjectService:
         report_card: dict[str, Any] | None = None,
         request_origin: str = "human",
         parent_decision_id: str | None = None,
+        history_round: ProjectHistoryRound | None = None,
+        commit: bool = True,
     ) -> ProjectOwnerReview:
         """Persist Owner post-processing before releasing the project turn."""
 
@@ -1467,9 +1834,8 @@ class ProjectService:
         )
         if existing is not None:
             existing_payload = dict(existing.input_payload or {})
-            history_round = None
             history_round_id = str(existing_payload.get("history_round_id") or "")
-            if history_round_id:
+            if history_round is None and history_round_id:
                 history_round = self.session.get(ProjectHistoryRound, history_round_id)
             if native_turn_id and history_round is None:
                 existing_card = existing_payload.get("report_card")
@@ -1494,6 +1860,7 @@ class ProjectService:
                     parent_decision_id=(
                         existing.parent_decision_id or parent_decision_id
                     ),
+                    commit=False,
                 )
             if history_round is not None:
                 # A restart/recovery is only the transport that resumes a turn.
@@ -1509,10 +1876,10 @@ class ProjectService:
                 }
                 existing.updated_at = _now()
                 self.session.add(existing)
-                self.session.commit()
+                if commit:
+                    self.session.commit()
             return existing
-        history_round = None
-        if native_turn_id:
+        if native_turn_id and history_round is None:
             color = (
                 str(report_card.get("color") or "")
                 if isinstance(report_card, dict)
@@ -1528,6 +1895,7 @@ class ProjectService:
                 fallback_user_request=user_request,
                 request_origin=request_origin,
                 parent_decision_id=parent_decision_id,
+                commit=False,
             )
         effective_request_origin = (
             history_round.request_origin if history_round is not None else request_origin
@@ -1559,19 +1927,27 @@ class ProjectService:
             },
         )
         self.session.add(row)
-        self.session.commit()
-        self.session.refresh(row)
+        if commit:
+            self.session.commit()
+            self.session.refresh(row)
         return row
 
     def list_recoverable_project_owner_reviews(
-        self, *, limit: int = 100
+        self, *, limit: int | None = None
     ) -> list[ProjectOwnerReview]:
         return list(
             self.session.exec(
                 select(ProjectOwnerReview)
-                .where(ProjectOwnerReview.status.in_(["pending", "running"]))
+                .where(or_(
+                    ProjectOwnerReview.status.in_(["pending", "running"]),
+                    and_(
+                        ProjectOwnerReview.status == "completed",
+                        ProjectOwnerReview.continue_execution.is_(True),
+                        ProjectOwnerReview.input_payload["pending_task"]["source_ref"].as_string().is_not(None),
+                    ),
+                ))
                 .order_by(ProjectOwnerReview.created_at)
-                .limit(max(1, min(limit, 500)))
+                .limit(limit)
             ).all()
         )
 
@@ -1592,7 +1968,7 @@ class ProjectService:
         self, review_id: str, error: str
     ) -> ProjectOwnerReview | None:
         row = self.session.get(ProjectOwnerReview, review_id)
-        if row is None:
+        if row is None or row.status not in {"pending", "running"}:
             return None
         row.status = "failed"
         row.outcome = "failed"
@@ -1641,6 +2017,8 @@ class ProjectService:
                 return False
         elif root.status != "idle":
             return False
+        elif (self.require_project(row.project_id).context or {}).get("queued_user_request_ts"):
+            return False
         newer = self.session.exec(
             select(ProjectOwnerReview)
             .where(
@@ -1683,6 +2061,101 @@ class ProjectService:
         row = self.get_project_owner_state(project_id)
         return row is None or row.enabled is not False
 
+    @staticmethod
+    def task_binding(project: Project, root: RootAgentSession) -> list:
+        return [project.bot_account_id, project.feishu_chat_id, project.workspace_path,
+                root.provider, root.native_thread_id]
+
+    @staticmethod
+    def owner_task_active(project: Project, since: datetime) -> bool:
+        context = project.context or {}
+        cancelled = max(context.get("owner_cancelled_at") or "", context.get("auto_recovery_cancelled_at") or "")
+        return (project.status == "active" and not context.get("auto_recovery_paused")
+                and cancelled < since.isoformat())
+
+    def has_queued_user_choice(self, project_id: str) -> bool:
+        return self.session.exec(select(ProjectDecision.id).where(
+            ProjectDecision.project_id == project_id, ProjectDecision.execution_status == "user_queued",
+        ).limit(1)).first() is not None
+
+    def claimed_task_active(self, project: Project, root: RootAgentSession) -> bool:
+        """Check the same claim after a slow resume or a service restart."""
+        claim = self.session.exec(select(ProjectOwnerReview).where(
+            ProjectOwnerReview.project_id == project.id,
+            ProjectOwnerReview.input_payload["claimed_task"]["source_ref"].as_string().is_not(None),
+        ).order_by(ProjectOwnerReview.created_at.desc()).limit(1)).first()
+        return bool(claim and root.last_request_origin == "task_continuation"
+                    and self.owner_task_active(project, claim.created_at)
+                    and claim.input_payload["claimed_task"]["binding"] == self.task_binding(project, root)
+                    and not (project.context or {}).get("queued_user_request_ts")
+                    and not self.has_queued_user_choice(project.id)
+                    and self.is_project_owner_enabled(project.id))
+
+    def owner_turn_is_current(self, project, review, notice) -> bool:
+        self.session.refresh(project)
+        context = project.context or {}
+        if not (
+            project.status == "active" and project.id == notice.project_id == review.project_id
+            and notice.bot_account_id == project.bot_account_id
+            and notice.recipient_id == project.feishu_chat_id
+            and not context.get("auto_recovery_paused") and not context.get("queued_user_request_ts")
+            and (context.get("runtime_reset_at") or "") < review.created_at.isoformat()
+            and self.is_project_owner_enabled(project.id)
+        ):
+            return False
+        newer = select(ProjectHistoryRound).where(
+            ProjectHistoryRound.project_id == project.id,
+            ProjectHistoryRound.started_at > review.created_at,
+        )
+        if not (review.continue_execution and review.outcome == "advise"):
+            return not self.session.exec(newer.limit(1)).first()
+
+        # An assignment cannot supersede its own report notice. A new
+        # instruction (including a steer) or a different session still can.
+        claimed = review.input_payload.get("claimed_task")
+        task = claimed or review.input_payload.get("pending_task")
+        root = self.session.exec(select(RootAgentSession).where(
+            RootAgentSession.project_id == project.id,
+        ).execution_options(populate_existing=True)).first()
+        if (not task or not root or task["binding"] != self.task_binding(project, root)
+                or not self.owner_task_active(project, review.created_at)):
+            return False
+        for row in self.session.exec(newer.order_by(ProjectHistoryRound.sequence)):
+            instructions = row.user_instructions
+            if (not claimed or row.native_thread_id != root.native_thread_id
+                    or any(i.get("origin", "").startswith("human") for i in instructions)):
+                return False
+            if row.request_origin == "system_recovery":
+                continue
+            if (row.request_origin != "task_continuation" or not instructions
+                    or instructions[0].get("reply_to", {}).get("subject_ref") != task["source_ref"]):
+                return False
+        return True
+
+    def cancel_pending_owner_turns(self, project_id: str | None = None) -> int:
+        """Startup retires legacy dispatches. An explicit stop also cancels queued remainders."""
+        pending = update(ProjectDecision)
+        cancelled = 0
+        if project_id is not None:
+            # An explicit pause or stop outlives /resume, even if the Owner
+            # is still evaluating a report and has not queued anything yet.
+            self.session.execute(update(Project).where(Project.id == project_id).values(
+                context=func.json_set(Project.context, "$.owner_cancelled_at", _now().isoformat()),
+            ))
+            pending = pending.where(ProjectDecision.project_id == project_id)
+            cancelled = self.session.execute(update(ProjectOwnerReview).where(
+                ProjectOwnerReview.project_id == project_id, ProjectOwnerReview.continue_execution.is_(True),
+                ProjectOwnerReview.input_payload["pending_task"]["source_ref"].as_string().is_not(None),
+            ).values(input_payload=func.json_remove(
+                ProjectOwnerReview.input_payload, "$.pending_task",
+            )).execution_options(synchronize_session=False)).rowcount
+        result = self.session.execute(pending.where(
+            ProjectDecision.status == "pending_delivery",
+            ProjectDecision.answer_payload["pending_owner_turn"]["review_id"].as_string().is_not(None),
+        ).values(status="superseded", execution_status="superseded", updated_at=_now())
+          .execution_options(synchronize_session=False))
+        return result.rowcount + cancelled
+
     def set_project_owner_enabled(
         self, project_id: str, enabled: bool
     ) -> ProjectOwnerState:
@@ -1701,6 +2174,7 @@ class ProjectService:
         row.updated_at = _now()
         self.session.add(row)
         if not enabled:
+            self.cancel_pending_owner_turns(project_id)
             in_flight = list(
                 self.session.exec(
                     select(ProjectOwnerReview).where(
@@ -2257,7 +2731,7 @@ class ProjectService:
         existing = self.get_project_policies(project_id)
         active_by_id = {row.id: row for row in existing}
         active_by_content = {row.content.casefold(): row for row in existing}
-        seen = {row.content.casefold() for row in existing}
+        corrected = False
         added: list[ProjectPolicy] = []
         for observation in observations[:20]:
             content = " ".join(
@@ -2271,7 +2745,8 @@ class ProjectService:
             )
             if not content or not evidence or not observation_ref:
                 continue
-            if content.casefold() in seen:
+            current = active_by_content.get(content.casefold())
+            if current is not None and current.status != "active":
                 continue
             raw_replaces = observation.get("replaces") or []
             if isinstance(raw_replaces, str):
@@ -2286,8 +2761,46 @@ class ProjectService:
                 superseded = active_by_id.get(replacement_ref) or active_by_content.get(
                     replacement_ref.casefold()
                 )
-                if superseded is not None and superseded not in superseded_rows:
+                if (
+                    superseded is not None
+                    and superseded is not current
+                    and superseded.status == "active"
+                    and observation.get("kind") != "inferred"
+                    and superseded not in superseded_rows
+                ):
                     superseded_rows.append(superseded)
+            # A correction can reaffirm an existing rule while retiring others.
+            if current is not None:
+                if not superseded_rows:
+                    continue
+                if current.kind != "explicit" and observation.get("kind", "explicit") == "explicit":
+                    # Keep inferred or legacy evidence separate from the new grant.
+                    superseded_rows.append(current)
+                    current = None
+            for superseded in superseded_rows:
+                superseded.status = "superseded"
+                superseded.updated_at = _now()
+            if current is not None:
+                current.supersedes_id = current.supersedes_id or superseded_rows[0].id
+                prior_refs = current.supersedes_refs or []
+                current.supersedes_refs = list(
+                    dict.fromkeys([*prior_refs, *(item.id for item in superseded_rows)])
+                )
+                incoming = observation.get("source_context") or {}
+                if isinstance(incoming, dict) and incoming.get("supporting_sources"):
+                    context = dict(current.source_context or {})
+                    sources = list(context.get("supporting_sources") or [
+                        {**context, "source_ref": current.source_ref, "original_text": current.evidence}
+                    ])
+                    known = {item.get("source_ref") for item in sources if isinstance(item, dict)}
+                    context["supporting_sources"] = sources + [
+                        item for item in incoming["supporting_sources"]
+                        if isinstance(item, dict) and item.get("source_ref") not in known
+                    ]
+                    current.source_context = context
+                current.updated_at = _now()
+                corrected = True
+                continue
             source_context = observation.get("source_context")
             source_context = (
                 dict(source_context) if isinstance(source_context, dict) else {}
@@ -2337,15 +2850,10 @@ class ProjectService:
                 supersedes_id=(superseded_rows[0].id if superseded_rows else None),
                 supersedes_refs=[item.id for item in superseded_rows],
             )
-            for superseded in superseded_rows:
-                superseded.status = "superseded"
-                superseded.updated_at = _now()
-                self.session.add(superseded)
             self.session.add(row)
             added.append(row)
-            seen.add(content.casefold())
             active_by_content[content.casefold()] = row
-        if added:
+        if added or corrected:
             self.session.commit()
             for row in added:
                 self.session.refresh(row)
@@ -2430,9 +2938,9 @@ class ProjectService:
 
         existing = self.get_owner_memories(open_id, project_id=project_id)
         active_by_id = {row.id: row for row in existing}
-        active_by_content = {row.content.casefold(): row for row in existing}
-        seen = {
-            (row.scope, (row.project_id or ""), row.content.casefold()) for row in existing
+        by_scope = {
+            (row.scope, row.project_id or "", row.content.casefold()): row
+            for row in existing
         }
         added: list[UserOwnerMemory] = []
         for observation in observations[:10]:
@@ -2447,54 +2955,48 @@ class ProjectService:
             key = (scope, scoped_project or "", content.casefold())
             if not content or not evidence:
                 continue
-            if key in seen:
-                existing_row = next(
-                    (
-                        row for row in existing
-                        if row.scope == scope
-                        and (row.project_id or "") == (scoped_project or "")
-                        and row.content.casefold() == content.casefold()
-                    ),
-                    None,
-                )
-                if existing_row is not None:
-                    refs = list(existing_row.source_refs or [existing_row.source_ref])
-                    new_refs = observation.get("source_refs") or [source_ref]
-                    for ref in new_refs:
-                        normalized_ref = str(ref or "").strip()
-                        if normalized_ref and normalized_ref not in refs:
-                            refs.append(normalized_ref)
-                    existing_row.source_refs = refs[-20:]
-                    existing_row.reinforcement_count = max(
-                        1, int(existing_row.reinforcement_count or 1)
-                    ) + 1
-                    existing_row.confidence = (
-                        "high"
-                        if existing_row.reinforcement_count >= 2
-                        or str(observation.get("confidence") or "") == "high"
-                        else existing_row.confidence
-                    )
-                    if str(observation.get("learning_type") or "explicit") == "explicit":
-                        existing_row.learning_type = "explicit"
-                    existing_row.updated_at = _now()
-                    self.session.add(existing_row)
+            existing_row = by_scope.get(key)
+            if existing_row is not None and existing_row.status != "active":
                 continue
-            replaces = " ".join(
-                str(observation.get("replaces") or "").split()
-            )[:500]
-            superseded = (
-                active_by_id.get(replaces)
-                or active_by_content.get(replaces.casefold())
-                if replaces
-                else None
+            replaces = " ".join(str(observation.get("replaces") or "").split())[:500]
+            superseded = active_by_id.get(replaces) or by_scope.get(
+                (scope, scoped_project or "", replaces.casefold())
             )
             if superseded is not None and (
-                superseded.scope != scope
+                superseded is existing_row
+                or superseded.status != "active"
+                or observation.get("learning_type") == "repeated_choice"
+                or superseded.scope != scope
                 or (superseded.project_id or "") != (scoped_project or "")
             ):
-                # A project correction may not retire a global policy, and a
-                # global correction may not erase one project's rule.
                 superseded = None
+            if superseded is not None:
+                superseded.status = "superseded"
+                superseded.updated_at = _now()
+            if existing_row is not None:
+                if superseded is not None and not existing_row.supersedes_id:
+                    existing_row.supersedes_id = superseded.id
+                refs = list(existing_row.source_refs or [existing_row.source_ref])
+                new_refs = observation.get("source_refs") or [source_ref]
+                for ref in new_refs:
+                    normalized_ref = str(ref or "").strip()
+                    if normalized_ref and normalized_ref not in refs:
+                        refs.append(normalized_ref)
+                existing_row.source_refs = refs[-20:]
+                existing_row.reinforcement_count = max(
+                    1, int(existing_row.reinforcement_count or 1)
+                ) + 1
+                existing_row.confidence = (
+                    "high"
+                    if existing_row.reinforcement_count >= 2
+                    or str(observation.get("confidence") or "") == "high"
+                    else existing_row.confidence
+                )
+                if str(observation.get("learning_type") or "explicit") == "explicit":
+                    existing_row.learning_type = "explicit"
+                existing_row.updated_at = _now()
+                self.session.add(existing_row)
+                continue
             row = UserOwnerMemory(
                 id=generate_id("omem"),
                 human_id=self.get_human_id(open_id),
@@ -2533,22 +3035,45 @@ class ProjectService:
                 ][:20],
                 supersedes_id=(superseded.id if superseded is not None else None),
             )
-            if superseded is not None:
-                superseded.status = "superseded"
-                superseded.updated_at = _now()
-                self.session.add(superseded)
             self.session.add(row)
             added.append(row)
-            seen.add(key)
-            active_by_content[content.casefold()] = row
+            by_scope[key] = row
         if added or self.session.dirty:
             self.session.commit()
             for row in added:
                 self.session.refresh(row)
         return added
 
+    def expire_recalled_questions(self, interaction_id: str | None = None) -> int:
+        """Repair only a withdrawn copy of the original, still-pending async form."""
+        withdrawn = select(CardProjection.id).where(
+            CardProjection.projection_key == "question:" + QuestionInteraction.id,
+            CardProjection.project_id == QuestionInteraction.project_id,
+            CardProjection.subject_type == "question_interaction",
+            CardProjection.subject_id == QuestionInteraction.id,
+            CardProjection.provider_message_id == QuestionInteraction.card_message_id,
+            CardProjection.lifecycle_status.in_(("recalled", "closed_unrecalled")),
+        ).exists()
+        stale = update(QuestionInteraction).where(
+            QuestionInteraction.stage == ASYNC_USER_INPUT_STAGE,
+            QuestionInteraction.status == "pending",
+            QuestionInteraction.card_message_id != "",
+            withdrawn,
+        )
+        if interaction_id:
+            stale = stale.where(QuestionInteraction.id == interaction_id)
+        ids = self.session.exec(
+            stale.values(status="expired", resolution_source="card_withdrawn")
+            .returning(QuestionInteraction.id).execution_options(synchronize_session=False)
+        ).scalars().all()
+        if ids:
+            self.session.exec(update(Question).where(
+                Question.interaction_id.in_(ids), Question.status == "pending",
+            ).values(status="expired"))
+        return len(ids)
+
     def claim_question_interaction(
-        self, interaction_id: str, *, resolution_source: str
+        self, interaction_id: str, *, resolution_source: str, commit: bool = True
     ) -> bool:
         """Atomically reserve a pending question for one responder.
 
@@ -2557,14 +3082,58 @@ class ProjectService:
         a question the user resolved while the Owner was still thinking.
         """
 
+        conditions = [QuestionInteraction.id == interaction_id, QuestionInteraction.status == "pending"]
+        if resolution_source == "project_owner":
+            # Even a partially filled form belongs to the human responder.
+            conditions.append(QuestionInteraction.selected_options == {})
+        result = self.session.exec(
+            update(QuestionInteraction)
+            .where(*conditions)
+            .values(status="resolving", resolution_source=resolution_source)
+        )
+        if commit:
+            self.session.commit()
+        return bool(result.rowcount)
+
+    def expire_native_approval(
+        self, interaction_id: str, request_key: str, *, resolution_source: str,
+    ) -> bool:
+        """Close only the unanswered card belonging to a retired callback."""
         result = self.session.exec(
             update(QuestionInteraction)
             .where(
                 QuestionInteraction.id == interaction_id,
-                QuestionInteraction.status == "pending",
+                QuestionInteraction.request_item_id == request_key,
+                or_(
+                    QuestionInteraction.status == "pending",
+                    and_(
+                        QuestionInteraction.status == "resolving",
+                        QuestionInteraction.resolution_source == "approval_policy",
+                    ),
+                ),
             )
-            .values(status="resolving", resolution_source=resolution_source)
+            .values(status="expired", resolution_source=resolution_source, answered_at=_now())
         )
+        if result.rowcount:
+            self.session.exec(
+                update(NotificationOutbox)
+                .where(
+                    NotificationOutbox.dedupe_key.in_([
+                        f"root-native-approval:{request_key}",
+                        f"root-native-approval-escalated:{request_key}",
+                    ]),
+                    NotificationOutbox.status.in_(["pending", "failed", "sending"]),
+                )
+                .values(status="cancelled", updated_at=_now())
+            )
+            self.session.exec(
+                update(CardProjection)
+                .where(
+                    CardProjection.projection_key == f"question:{interaction_id}",
+                    CardProjection.lifecycle_status != "answered",
+                )
+                .values(lifecycle_status="expired", updated_at=_now())
+            )
         self.session.commit()
         return bool(result.rowcount)
 
@@ -3127,6 +3696,7 @@ class ProjectService:
         questions: list[dict[str, Any]],
         *,
         approval_id: str | None = None,
+        executor_label: str | None = None,
         request_item_id: str | None = None,
         requested_to: str = "user",
         escalated_to_user: bool = True,
@@ -3139,6 +3709,7 @@ class ProjectService:
             origin_round=origin_round,
             resume_state=resume_state,
             agent=agent,
+            executor_label=executor_label,
             stage=stage,
             batch_key=batch_key,
             approval_id=approval_id,
@@ -3178,14 +3749,15 @@ class ProjectService:
         return interaction
 
     def set_question_selections(
-        self, interaction_id: str, selected_options: dict[str, str]
+        self, interaction_id: str, selected_options: dict[str, str], *, commit: bool = True
     ) -> QuestionInteraction:
         interaction = self.get_question_interaction(interaction_id)
         if interaction is None:
             raise ValueError(f"Question interaction not found: {interaction_id}")
         interaction.selected_options = dict(selected_options)
         self.session.add(interaction)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return interaction
 
     def get_question_interaction(
@@ -3239,6 +3811,15 @@ class ProjectService:
             .order_by(QuestionAnswer.responded_at.desc())
         ).first()
 
+    def _record_user_choice(self, event: EventLog) -> None:
+        """Commit the receipt intent with the winning answer, before any external I/O."""
+        self.session.add(event)
+        if event.meta.get("channel") == "wechat":
+            from mac_system.core.wechat_choices import queue_choice_receipt
+
+            self.session.flush([event])
+            queue_choice_receipt(self, event)
+
     async def submit_question_answer(
         self,
         question_db_id: str,
@@ -3250,6 +3831,26 @@ class ProjectService:
         source_refs: list[str] | None = None,
         commit: bool = True,
         keep_pending: bool = False,
+        choice_channel: str = "feishu",
+    ) -> QuestionAnswer:
+        return self.record_question_answer(
+            question_db_id, answer, answer_label, skipped, responded_by,
+            answer_source=answer_source, source_refs=source_refs,
+            commit=commit, keep_pending=keep_pending, choice_channel=choice_channel,
+        )
+
+    def record_question_answer(
+        self,
+        question_db_id: str,
+        answer: str | None,
+        answer_label: str | None,
+        skipped: bool,
+        responded_by: str,
+        answer_source: str = "user",
+        source_refs: list[str] | None = None,
+        commit: bool = True,
+        keep_pending: bool = False,
+        choice_channel: str = "feishu",
     ) -> QuestionAnswer:
         question = self.session.get(Question, question_db_id)
         if question is None:
@@ -3278,7 +3879,7 @@ class ProjectService:
         if answer_source == "user":
             interaction = self.get_question_interaction(question.interaction_id)
             if interaction is not None:
-                self.session.add(
+                self._record_user_choice(
                     EventLog(
                         project_id=interaction.project_id,
                         level="INFO",
@@ -3286,6 +3887,7 @@ class ProjectService:
                         meta={
                             "kind": "user_choice",
                             "source": "native_question",
+                            "channel": choice_channel,
                             "interaction_id": interaction.id,
                             "question_id": question.id,
                             "question": question.question,
@@ -3342,6 +3944,7 @@ class ProjectService:
         conversation_id: str | None = None,
         bot_account_id: str | None = None,
         channel: str = "feishu",
+        commit: bool = True,
     ) -> NotificationOutbox:
         existing = self.session.exec(
             select(NotificationOutbox).where(NotificationOutbox.dedupe_key == dedupe_key)
@@ -3365,21 +3968,40 @@ class ProjectService:
             dedupe_key=dedupe_key,
             payload=dict(payload),
         )
-        self.session.add(row)
-        self.session.commit()
-        return row
+        # The account process and an immediate publisher can enqueue together.
+        self.session.execute(sqlite_insert(NotificationOutbox).values(
+            **row.model_dump()
+        ).on_conflict_do_nothing(index_elements=["dedupe_key"]))
+        if commit:
+            self.session.commit()
+        return self.session.exec(select(NotificationOutbox).where(
+            NotificationOutbox.dedupe_key == dedupe_key
+        )).one()
 
-    def claim_notification(self, notification_id: str) -> NotificationOutbox | None:
-        row = self.session.get(NotificationOutbox, notification_id)
-        if row is None or row.status not in {"pending", "failed"}:
-            return None
-        row.status = "sending"
-        row.attempt_count += 1
-        row.last_error = None
-        row.updated_at = _now()
-        self.session.add(row)
+    def claim_notification(
+        self, notification_id: str, *, delivery_uuid: str | None = None
+    ) -> NotificationOutbox | None:
+        extra = {}
+        if delivery_uuid:
+            extra["payload"] = func.json_set(NotificationOutbox.payload, "$.delivery_uuid", delivery_uuid)
+        result = self.session.exec(
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.id == notification_id,
+                NotificationOutbox.status.in_(["pending", "failed"]),
+            )
+            .values(
+                status="sending",
+                attempt_count=NotificationOutbox.attempt_count + 1,
+                last_error=None,
+                updated_at=_now(),
+                **extra,
+            )
+        )
         self.session.commit()
-        return row
+        if not result.rowcount:
+            return None
+        return self.session.get(NotificationOutbox, notification_id, populate_existing=True)
 
     def finish_notification(
         self,
@@ -3388,12 +4010,19 @@ class ProjectService:
         provider_message_id: str | None = None,
         error: str | None = None,
         retryable: bool = True,
+        commit: bool = True,
     ) -> NotificationOutbox:
-        row = self.session.get(NotificationOutbox, notification_id)
+        row = self.session.get(NotificationOutbox, notification_id, populate_existing=True)
         if row is None:
             raise ValueError(notification_id)
+        if row.status in {"cancelled", "sent"}:
+            if provider_message_id and not row.provider_message_id:
+                row.provider_message_id = provider_message_id
+                self.session.add(row)
+                self.session.commit()
+            return row
         row.status = (
-            ("failed" if retryable else "terminal_failed")
+            ("failed" if retryable and row.attempt_count < NOTIFICATION_MAX_ATTEMPTS else "terminal_failed")
             if error is not None
             else "sent"
         )
@@ -3401,7 +4030,8 @@ class ProjectService:
         row.last_error = error
         row.updated_at = _now()
         self.session.add(row)
-        self.session.commit()
+        if commit:
+            self.session.commit()
         return row
 
     def prune_sent_progress_notifications(
@@ -3455,13 +4085,8 @@ class ProjectService:
     ) -> dict[str, int]:
         """Close delivery claims orphaned by restart or an expired send.
 
-        A PATCH against a known Feishu message is safe to retry.  A POST that
-        may already have reached Feishu is deliberately not replayed because
-        the provider offers no idempotency key and doing so can create a
-        duplicate card.  Both outcomes leave an explicit durable status rather
-        than an immortal ``sending`` row.  With no age threshold this is the
-        startup recovery path; the live outbox uses the same semantics for a
-        claim whose sender never returned.
+        Retry a known PATCH or a Feishu POST with a persisted UUID. Older
+        unkeyed POSTs remain ambiguous and must never be sent a second time.
         """
 
         recovered = 0
@@ -3495,7 +4120,10 @@ class ProjectService:
                     payload["update_message_id"] = update_message_id
                     row.payload = payload
             row.updated_at = _now() - timedelta(seconds=10)
-            if update_message_id:
+            if row.attempt_count >= NOTIFICATION_MAX_ATTEMPTS:
+                row.status = "terminal_failed"
+                row.last_error = f"{recovery_reason} at the delivery retry limit"
+            elif update_message_id or (row.channel == "feishu" and payload.get("delivery_uuid")):
                 row.status = "failed"
                 row.last_error = (
                     f"{recovery_reason} during a retryable card update"
@@ -3516,26 +4144,90 @@ class ProjectService:
     def list_retryable_notifications(
         self,
         *,
-        max_attempts: int = 6,
+        max_attempts: int = NOTIFICATION_MAX_ATTEMPTS,
         min_age_seconds: float = 5,
         max_age_seconds: float = NOTIFICATION_RETRY_MAX_AGE_SECONDS,
         limit: int = 20,
+        bot_account_id: str | None = None,
     ) -> list[NotificationOutbox]:
-        newest = _now() - timedelta(seconds=min_age_seconds)
-        oldest = _now() - timedelta(seconds=max_age_seconds)
+        now = _now()
+        newest = now - timedelta(seconds=min_age_seconds)
+        oldest = now - timedelta(seconds=max_age_seconds)
+        page = NotificationOutbox.payload["root_result_page"].as_integer()
+        previous = aliased(NotificationOutbox)
+        waiting_for_owner_card = select(previous.id).where(
+            previous.dedupe_key == NotificationOutbox.payload["after_owner_card"].as_string(),
+            previous.project_id == NotificationOutbox.project_id,
+            previous.status.in_(("pending", "failed", "sending")),
+        ).exists()
+        previous_sent = select(previous.id).where(
+            previous.project_id == NotificationOutbox.project_id,
+            previous.dedupe_key
+            == "root-result:" + NotificationOutbox.payload["subject_id"].as_string()
+            + ":" + (page - 1).cast(String),
+            previous.status == "sent",
+        ).exists()
         return list(
             self.session.exec(
                 select(NotificationOutbox)
                 .where(
                     NotificationOutbox.status.in_(["pending", "failed"]),
                     NotificationOutbox.attempt_count < max_attempts,
+                    NotificationOutbox.bot_account_id == bot_account_id if bot_account_id is not None else True,
                     NotificationOutbox.updated_at <= newest,
                     NotificationOutbox.updated_at >= oldest,
+                    ~waiting_for_owner_card,
+                    or_(func.coalesce(page, 1) <= 1, previous_sent),
                 )
-                .order_by(NotificationOutbox.updated_at)
+                .order_by(NotificationOutbox.updated_at, NotificationOutbox.created_at, NotificationOutbox.id)
                 .limit(limit)
             ).all()
         )
+
+    def settle_undeliverable_root_reports(
+        self,
+        *,
+        max_attempts: int = NOTIFICATION_MAX_ATTEMPTS,
+        max_age_seconds: float = NOTIFICATION_RETRY_MAX_AGE_SECONDS,
+    ) -> int:
+        """Close only the history rounds whose report cannot finish delivery."""
+
+        now = _now()
+        oldest = now - timedelta(seconds=max_age_seconds)
+        failed = or_(
+            NotificationOutbox.status.in_(["terminal_failed", "cancelled"]),
+            and_(
+                NotificationOutbox.status.in_(["pending", "failed"]),
+                or_(NotificationOutbox.attempt_count >= max_attempts, NotificationOutbox.updated_at < oldest),
+            ),
+        )
+        failed_decision = select(NotificationOutbox.id).where(
+            NotificationOutbox.project_id == ProjectDecision.project_id,
+            NotificationOutbox.dedupe_key == ProjectDecision.answer_payload["pending_owner_turn"]["receipt_key"].as_string(),
+            failed,
+        ).exists()
+        self.session.execute(update(ProjectDecision).where(
+            ProjectDecision.status == "pending_delivery", failed_decision,
+        ).values(status="delivery_failed", execution_status="blocked", updated_at=now)
+          .execution_options(synchronize_session=False))
+        undeliverable_page = select(NotificationOutbox.id).where(
+            NotificationOutbox.project_id == ProjectHistoryRound.project_id,
+            NotificationOutbox.intent_type == "report",
+            NotificationOutbox.payload["subject_id"].as_string()
+            == ProjectHistoryRound.native_turn_id,
+            NotificationOutbox.payload["root_result_page"].as_integer() >= 1,
+            failed,
+        ).exists()
+        result = self.session.exec(
+            update(ProjectHistoryRound)
+            .where(
+                ProjectHistoryRound.report_status == "delivery_pending",
+                undeliverable_page,
+            )
+            .values(report_status="delivery_failed", completed_at=now, updated_at=now)
+        )
+        self.session.commit()
+        return result.rowcount
 
     def supersede_projection_notifications(
         self,
@@ -3610,6 +4302,39 @@ class ProjectService:
         row.last_error = last_error
         row.updated_at = _now()
         self.session.add(row)
+        if (project_id and subject_type == "project_decision"
+                and lifecycle_status == "requires_user" and provider_message_id):
+            # Bind on actual delivery, including successful outbox retries. A
+            # late send must never turn a terminal decision back into a choice.
+            bound = self.session.exec(update(ProjectDecision).where(
+                ProjectDecision.id == subject_id, ProjectDecision.project_id == project_id,
+                ProjectDecision.status.in_(("requires_user", "delivery_failed")),
+            ).values(card_message_id=provider_message_id, status="requires_user"))
+            if bound.rowcount:
+                self.supersede_report_advice(project_id)
+            else:
+                decision = self.get_project_decision(subject_id)
+                if decision and decision.project_id == project_id:
+                    row.lifecycle_status = decision.status
+        if (subject_type == "question_interaction" and lifecycle_status == "pending"
+                and provider_message_id and projection_key == f"question:{subject_id}"):
+            # An async form may only be delivered by the outbox after its
+            # original publisher has returned.
+            self.session.exec(update(QuestionInteraction).where(
+                QuestionInteraction.id == subject_id, QuestionInteraction.project_id == project_id,
+                QuestionInteraction.stage == ASYNC_USER_INPUT_STAGE,
+                QuestionInteraction.status == "pending",
+            ).values(card_message_id=provider_message_id))
+        if lifecycle_status in ("recalled", "closed_unrecalled"):
+            if subject_type == "question_interaction":
+                self.session.flush()
+                self.expire_recalled_questions(subject_id)
+            elif subject_type == "project_decision" and provider_message_id:
+                self.session.exec(update(ProjectDecision).where(
+                    ProjectDecision.id == subject_id, ProjectDecision.project_id == project_id,
+                    ProjectDecision.card_message_id == provider_message_id,
+                    ProjectDecision.status == "requires_user",
+                ).values(status="expired", updated_at=_now()))
         self.session.commit()
         return row
 
@@ -3712,12 +4437,7 @@ class ProjectService:
 
     def mark_event_processed(self, event_id: str, event_type: str) -> None:
         if event_id:
-            self.session.merge(
-                ProcessedEvent(
-                    event_id=self._scoped_event_id(event_id),
-                    event_type=event_type,
-                )
-            )
+            self.record_processed_event(event_id, event_type)
             # Event ownership must be durable before the handler crosses an
             # async boundary (turn/steer, card delivery, or a native tool
             # response). Leaving this INSERT pending lets SQLAlchemy autoflush
@@ -3725,6 +4445,14 @@ class ProjectService:
             # whole network/model await, blocking Root event projection and
             # external AgentSession creation.
             self.session.commit()
+
+    def record_processed_event(self, event_id: str, event_type: str) -> None:
+        self.session.merge(
+            ProcessedEvent(
+                event_id=self._scoped_event_id(event_id),
+                event_type=event_type,
+            )
+        )
 
     def log_feishu_event(
         self,
@@ -3740,6 +4468,7 @@ class ProjectService:
         feishu_created_at: datetime | None,
         status: str,
         detail: str | None = None,
+        commit: bool = True,
     ) -> None:
         self.session.add(
             FeishuEventLog(
@@ -3757,7 +4486,8 @@ class ProjectService:
                 detail=detail[:1000] if detail else None,
             )
         )
-        self.session.commit()
+        if commit:
+            self.session.commit()
 
     # Explicit command/input continuations -----------------------------------
 

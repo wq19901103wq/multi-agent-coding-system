@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
+from mac_system.agents import openrouter
+
 
 DS_PROVIDERS = {"claude_code", "dsh"}
 DS_CHANNELS = ("deepseek", "volcengine")
@@ -13,6 +18,11 @@ DS_MODELS = {
     for channel in DS_CHANNELS
     for size in DS_SIZES
 }
+
+
+def dsh_credentials_path(settings) -> Path:
+    home = settings.dsh_home or Path.home() / ".dsh"
+    return home.expanduser().absolute() / ".credentials.yaml"
 
 
 def ds_model_name(size: str) -> str:
@@ -45,6 +55,10 @@ def read_ds_selection(context: dict | None, provider: str) -> tuple[str | None, 
     context = context or {}
     channel = context.get(channel_context_key(provider))
     size = context.get(size_context_key(provider))
+    if channel == "openrouter":
+        if provider != "claude_code" or size not in openrouter.MODELS:
+            raise RuntimeError("无效的 OpenRouter 模型设置。")
+        return channel, size
     if channel in DS_CHANNELS:
         return channel, size if size in DS_SIZES else "flash"
     parsed = parse_ds_choice(context.get(model_context_key(provider)))
@@ -68,7 +82,8 @@ def write_ds_selection(
         context.pop(channel_context_key(provider), None)
         context.pop(size_context_key(provider), None)
         return context
-    if channel not in DS_CHANNELS or size not in DS_SIZES:
+    if (parse_ds_choice(f"{channel}-{size}") != (channel, size)
+            or (channel == "openrouter" and provider != "claude_code")):
         raise RuntimeError(f"未知 DS 渠道/规格组合：{channel}-{size}")
     context[channel_context_key(provider)] = channel
     context[size_context_key(provider)] = size
@@ -105,6 +120,10 @@ def parse_ds_choice(choice: str | None) -> tuple[str, str] | None:
 
     if choice and choice in DS_MODELS:
         return DS_MODELS[choice]
+    if choice and choice.startswith("openrouter-"):
+        alias = choice.removeprefix("openrouter-")
+        if alias in openrouter.MODELS:
+            return "openrouter", alias
     return None
 
 
@@ -112,7 +131,7 @@ def compose_ds_choice(channel: str, size: str) -> str:
     """The single place that builds a persisted DS choice string."""
 
     choice = f"{channel}-{size}"
-    if choice not in DS_MODELS:
+    if parse_ds_choice(choice) != (channel, size):
         raise RuntimeError(f"未知 DS 渠道/规格组合：{choice}")
     return choice
 
@@ -129,20 +148,54 @@ def ds_model_catalog(settings) -> list[dict]:
     ]
 
 
-_QUOTA_MARKERS = (
-    "insufficient balance", "billing_error", "billing error", "quota exceeded",
-    "concurrent request limit", "access_terminated_error",
-    '"status": 402', "'status': 402", "http 402",
-    '"code":"quota"', '"code": "quota"', "'code': 'quota'",
-    "usage limit", "usagelimitexceeded",
-)
+def backend_failure_kind(detail: str) -> str:
+    """Classify explicit billing or concurrency denials without retaining text."""
+
+    text = (detail or "").lower()
+    if any(marker in text for marker in (
+        "insufficient balance", "credit balance is insufficient", "extra usage balance has run out",
+    )) or re.search(
+        r"""(?:^\s*|\bhttp\s+|\b(?:api error|error code|status(?:_code)?["']?)\s*:\s*)402\b""", text
+    ):
+        return "balance"
+    if ("concurrent request limit" in text or "concurrency limit triggered" in text
+            or "concurrency limit exceeded" in text):
+        return "concurrency"
+    if "access_terminated_error" in text:
+        return "access"
+    if "billing_error" in text or "billing error" in text:
+        return "billing"
+    if ("setlimitexceeded" in text or "model quota exceeded" in text
+            or "model-specific usage limit" in text or "model usage limit" in text
+            or re.search(r"usage limit for (?:the |this )?(?:[^\s]+ )?model\b", text)):
+        return "model_quota"
+    if ("plan usage quota exceeded" in text or re.search(
+            r"\bexceeded (?:your |the )?(?:\d+[- ]hour|weekly|monthly) usage quota\b", text)):
+        return "plan_quota"
+    if ("usagelimitexceeded" in text or "usage_limit_reached" in text
+            or "usage limit" in text or "quota exceeded" in text
+            or re.search(r"""["']code["']\s*:\s*["']quota["']""", text)
+            or re.search(r"\bexceeded (?:your |the )?(?:(?:\d+[- ]\w+|daily|weekly|monthly) )?usage quota\b", text)):
+        return "quota"
+    return ""
+
+
+def shared_backend_limit(provider: str, channel: str | None, detail: str) -> bool:
+    """Scope known account/plan denials. Do not widen an unspecified model failure."""
+    kind = backend_failure_kind(detail)
+    if provider == "codex" and channel is None:
+        return kind in {"quota", "plan_quota"}
+    if provider == "kimi_code" and channel is None:
+        return kind in {"quota", "plan_quota", "balance", "concurrency"}
+    if channel and kind == "balance":
+        return True
+    return channel == "volcengine" and kind == "plan_quota"
 
 
 def is_quota_failure(detail: str) -> bool:
-    """Recognize provider billing/quota exhaustion across Claude/DSH error text."""
+    """Compatibility predicate for explicit exhausted/blocked backend failures."""
 
-    text = (detail or "").lower()
-    return any(marker in text for marker in _QUOTA_MARKERS)
+    return bool(backend_failure_kind(detail))
 
 
 _VISION_MARKERS = (
@@ -199,6 +252,38 @@ def effective_channel(settings, provider: str, choice: str | None) -> str | None
     return _base_url_channel(base)
 
 
+def ds_worker_models(settings, provider: str, model: str, by_endpoint: dict) -> tuple[str, str | None]:
+    """Apply a verified pair only to Flash workers on the matching endpoint."""
+    if provider not in DS_PROVIDERS:
+        return model, None
+    base = settings.anthropic_base_url if provider == "claude_code" else settings.deepseek_base_url
+    endpoint = (base or "").rstrip("/")
+    pair = by_endpoint.get(endpoint)
+    if pair and model in {"deepseek-flash", ds_model_name("flash"), pair["model"]}:
+        return pair["model"], pair.get("alternate_model")
+    return model, None
+
+
+def official_ds_key(settings) -> str | None:
+    """A DSH key follows its configured endpoint, even when named DEEPSEEK_API_KEY."""
+    key = settings.deepseek_api_key
+    base = (settings.deepseek_base_url or "").rstrip("/")
+    if key and key != settings.volcengine_api_key and (
+        not base or base == "https://api.deepseek.com" or base.startswith("https://api.deepseek.com/")
+    ):
+        return key
+    if (settings.anthropic_base_url or "").rstrip("/") == "https://api.deepseek.com/anthropic":
+        token = settings.anthropic_auth_token or settings.anthropic_api_key
+        if token and token != settings.volcengine_api_key:
+            return token
+        if token:
+            raise RuntimeError("DeepSeek 官方渠道不可用，请配置独立的官方凭据。")
+    if key:
+        # DSH inherits this environment variable even when its overlay omits it.
+        raise RuntimeError("DeepSeek 官方渠道不可用，请配置独立的官方凭据。")
+    return None
+
+
 def alternate_channel(
     settings, provider: str, choice: str | None, *, exclude: set | frozenset = frozenset(),
 ) -> str | None:
@@ -210,11 +295,13 @@ def alternate_channel(
     """
 
     current = effective_channel(settings, provider, choice)
+    if current == "openrouter":
+        return None
     candidates = []
-    official_usable = bool(settings.deepseek_api_key) or (
-        provider == "dsh"
-        or (settings.anthropic_base_url or "").rstrip("/") == "https://api.deepseek.com/anthropic"
-        and bool(settings.anthropic_auth_token or settings.anthropic_api_key))
+    try:
+        official_usable = bool(official_ds_key(settings)) or provider == "dsh"
+    except RuntimeError:
+        official_usable = False
     if official_usable:
         candidates.append("deepseek")
     if settings.volcengine_api_key:
@@ -232,6 +319,8 @@ def ds_model_runtime(settings, provider: str, choice: str) -> tuple[str, dict[st
     if parsed is None:
         raise RuntimeError("未知 DS 模型选项，请发送 `/model` 选择渠道和型号。")
     channel, size = parsed
+    if channel == "openrouter":
+        return openrouter.runtime(settings, provider, size)
     model = ds_model_name(size)
     if channel == "volcengine":
         if not settings.volcengine_api_key:
@@ -239,9 +328,7 @@ def ds_model_runtime(settings, provider: str, choice: str) -> tuple[str, dict[st
         base_url, key = settings.volcengine_base_url, settings.volcengine_api_key
     else:
         base_url = "https://api.deepseek.com/anthropic"
-        key = settings.deepseek_api_key
-        if not key and (settings.anthropic_base_url or "").rstrip("/") == base_url:
-            key = settings.anthropic_auth_token or settings.anthropic_api_key
+        key = official_ds_key(settings)
         if not key and provider == "claude_code":
             raise RuntimeError("DeepSeek 官方渠道未配置 API Key，请先配置 DEEPSEEK_API_KEY。")
         # DSH can resolve the official key from its native credential store.

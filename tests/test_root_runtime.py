@@ -9,21 +9,25 @@ try:
 except ModuleNotFoundError:
     import tomli as tomllib
 
-from mac_system.agents.root_runtime import (
-    AgentEvent,
+from mac_system.agents.codex_runtime import (
     AppServerProtocolError,
     CodexAppServerThread,
+    _codex_config_toml_value,
+    _https_reachable_blocking,
+    _probe_tcp_reachable,
+    _turn_error_code,
+)
+from mac_system.agents.root_runtime import (
+    AgentEvent,
     DynamicTool,
+    LeadCapabilities,
+    NativeApprovalHandler,
     ProjectLeadRuntime,
     ProjectLeadRuntimeContext,
     ProjectLeadRuntimeError,
     ProjectLeadRuntimeRegistry,
     TurnResult,
-    _codex_config_toml_value,
-    _https_reachable_blocking,
     _isolated_project_process_env,
-    _probe_tcp_reachable,
-    _turn_error_code,
 )
 
 _ORIGINAL_PROVIDER_PROBE = CodexAppServerThread.probe_provider_reachable
@@ -49,6 +53,9 @@ class _FakeStdin:
     def write(self, data: bytes) -> None:
         self.buffer.extend(data)
 
+    def is_closing(self) -> bool:
+        return self.process.returncode is not None
+
     async def drain(self) -> None:
         while b"\n" in self.buffer:
             raw, _, remainder = self.buffer.partition(b"\n")
@@ -72,6 +79,19 @@ def test_project_lead_registry_selects_registered_provider(tmp_path):
     assert registry.create("codex", context) is expected
     with pytest.raises(ProjectLeadRuntimeError, match="not registered: pi"):
         registry.create("pi", context)
+
+
+def test_project_lead_registry_keeps_protocol_features_opt_in():
+    registry = ProjectLeadRuntimeRegistry({"custom": lambda ctx: None})
+    assert registry.display_name("custom") == "custom"
+    assert registry.capabilities("custom") == LeadCapabilities()
+    features = LeadCapabilities(persistent_tools=True, cumulative_usage=True)
+    registry.register("example", lambda ctx: None, display_name="Other", mcp=False,
+                      capabilities=features)
+    assert registry.display_name("example") == "Other"
+    assert registry.capabilities("example") == features
+    assert not registry.supports_mcp("example")
+    assert not registry.capabilities("custom").persistent_tools
 
 
 def test_project_process_does_not_inherit_mac_virtualenv(tmp_path):
@@ -230,7 +250,7 @@ class _FakeProcess:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('activity', ['silent', 'tool', 'approval'])
+@pytest.mark.parametrize('activity', ['silent', 'tool', 'approval', 'sleep', 'sleep_missing_end'])
 async def test_model_watchdog_respects_tools_and_user_waits(monkeypatch, tmp_path, activity):
     class SilentProcess(_FakeProcess):
         async def receive(self, message):
@@ -247,9 +267,9 @@ async def test_model_watchdog_respects_tools_and_user_waits(monkeypatch, tmp_pat
     waits = []
     async def no_wait(delay):
         waits.append(delay)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     release, requested = asyncio.Event(), asyncio.Event()
-    async def handler(method, params):
+    async def handler(request):
         requested.set()
         await release.wait()
         return {'decision': 'decline'}
@@ -260,19 +280,23 @@ async def test_model_watchdog_respects_tools_and_user_waits(monkeypatch, tmp_pat
         while not any(m.get('method') == 'turn/start' for m in process.messages):
             await asyncio.sleep(0)
         params = {'threadId': 'thread-1', 'turnId': 'quiet-turn'}
-        if activity == 'tool':
-            params['item'] = {'id': 'long-command', 'type': 'commandExecution'}
+        if activity in {'tool', 'sleep', 'sleep_missing_end'}:
+            params['item'] = ({'id': 'long-command', 'type': 'commandExecution'} if activity == 'tool'
+                              else {'id': 'wait', 'type': 'sleep',
+                                    'durationMs': 150 if activity == 'sleep_missing_end' else 780000})
             process._feed({'method': 'item/started', 'params': params})
             await asyncio.sleep(0.08)
             assert not task.done()
-            process._feed({'method': 'item/completed', 'params': params})
+            assert not any(m.get('method') == 'turn/interrupt' for m in process.messages)
+            if activity != 'sleep_missing_end':
+                process._feed({'method': 'item/completed', 'params': params})
         elif activity == 'approval':
             process._feed({'id': 990, 'method': 'item/commandExecution/requestApproval', 'params': params})
             await asyncio.wait_for(requested.wait(), 0.5)
             await asyncio.sleep(0.08)
             assert not task.done()
             release.set()
-        with pytest.raises(AppServerProtocolError, match='bounded same-thread'):
+        with pytest.raises(AppServerProtocolError, match='MAC 等待 Codex 执行进展超过 .*8/8 次'):
             await asyncio.wait_for(task, 1)
         starts = [m for m in process.messages if m.get('method') == 'turn/start']
         assert len(starts) == 9
@@ -386,8 +410,8 @@ async def test_native_reconnect_repairs_proxy_without_replaying_turn(monkeypatch
             recovered.set()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(CodexAppServerThread, "probe_provider_reachable", probe)
-    monkeypatch.setattr("mac_system.agents.root_runtime.recover_dead_proxy_nodes", recover)
-    monkeypatch.setattr("mac_system.agents.root_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0.02)
+    monkeypatch.setattr("mac_system.agents.codex_runtime.recover_dead_proxy_nodes", recover)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0.02)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=0.04,
         proxy_recovery_enabled=True, event_handler=on_event,
@@ -435,9 +459,9 @@ async def test_native_reconnect_proxy_recovery_requires_repeated_recent_transpor
         calls.append(kwargs)
         return []
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime.recover_dead_proxy_nodes", recover)
-    monkeypatch.setattr("mac_system.agents.root_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0)
-    monkeypatch.setattr("mac_system.agents.root_runtime._NATIVE_RECONNECT_PROXY_WINDOW_SECONDS", 0.02)
+    monkeypatch.setattr("mac_system.agents.codex_runtime.recover_dead_proxy_nodes", recover)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._NATIVE_RECONNECT_PROXY_WINDOW_SECONDS", 0.02)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=2,
         proxy_recovery_enabled=case != "disabled",
@@ -487,8 +511,8 @@ async def test_native_proxy_recovery_does_not_block_turn_or_user_actions(monkeyp
         await release.wait()
         return {"decision": "decline"}
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime.recover_dead_proxy_nodes", recover)
-    monkeypatch.setattr("mac_system.agents.root_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0)
+    monkeypatch.setattr("mac_system.agents.codex_runtime.recover_dead_proxy_nodes", recover)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._NATIVE_RECONNECT_PROXY_GRACE_SECONDS", 0)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=2,
         proxy_recovery_enabled=True, server_request_handler=handler,
@@ -561,7 +585,7 @@ async def test_silent_model_stream_continues_after_native_interrupt(monkeypatch,
     async def no_wait(delay):
         waits.append(delay)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=0.02,
     )
@@ -589,7 +613,7 @@ async def test_repeated_reconnects_use_bounded_native_continuations(monkeypatch,
     async def no_wait(delay):
         waits.append(delay)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[], silence_timeout_seconds=0.025)
     try:
         if failures == 1:
@@ -598,7 +622,7 @@ async def test_repeated_reconnects_use_bounded_native_continuations(monkeypatch,
             assert [e.payload["turn"]["status"] for e in result.events if e.kind == "turn/completed"] == ["interrupted", "completed"]
             assert waits == [5.0]
         else:
-            with pytest.raises(AppServerProtocolError, match="bounded same-thread"):
+            with pytest.raises(AppServerProtocolError, match="MAC 等待 Codex 执行进展超过 .*8/8 次"):
                 await asyncio.wait_for(runtime.run_turn("original request"), 1)
             assert waits == [5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0]
         starts = [m["params"] for m in process.messages if m.get("method") == "turn/start"]
@@ -626,7 +650,7 @@ async def test_reconnect_interrupt_ack_without_terminal_never_continues(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("activity", ["recovered", "tool", "approval", "user_stop", "backoff_stop"])
+@pytest.mark.parametrize("activity", ["recovered", "tool", "sleep", "sleep_stop", "approval", "user_stop", "backoff_stop"])
 async def test_reconnect_watchdog_preserves_progress_waits_and_user_stop(monkeypatch, tmp_path, activity):
     process = _ReconnectingProcess()
     async def spawn(*args, **kwargs):
@@ -640,7 +664,7 @@ async def test_reconnect_watchdog_preserves_progress_waits_and_user_stop(monkeyp
         waiting.set()
         await release.wait()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", backoff)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", backoff)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[],
                                    silence_timeout_seconds=0.04, server_request_handler=handler)
     task = asyncio.create_task(runtime.run_turn("continue"))
@@ -648,12 +672,14 @@ async def test_reconnect_watchdog_preserves_progress_waits_and_user_stop(monkeyp
         while process.turn_attempts == 0:
             await asyncio.sleep(0)
         params = {"threadId": "thread-1", "turnId": "reconnect-1"}
-        if activity == "tool":
-            params["item"] = {"id": "long", "type": "commandExecution"}
+        if activity in {"tool", "sleep", "sleep_stop"}:
+            params["item"] = ({"id": "long", "type": "commandExecution"} if activity == "tool"
+                              else {"id": "wait", "type": "sleep", "durationMs": 3200000})
             process._feed({"method": "item/started", "params": params})
             await asyncio.sleep(0.12)
             assert not task.done()
-            process._feed({"method": "item/completed", "params": params})
+            if activity != "sleep_stop":
+                process._feed({"method": "item/completed", "params": params})
         elif activity == "approval":
             process._feed({"id": 990, "method": "item/commandExecution/requestApproval", "params": params})
             await asyncio.wait_for(waiting.wait(), 0.5)
@@ -662,7 +688,7 @@ async def test_reconnect_watchdog_preserves_progress_waits_and_user_stop(monkeyp
             release.set()
         elif activity == "backoff_stop":
             await asyncio.wait_for(waiting.wait(), 0.5)
-        if activity in {"user_stop", "backoff_stop"}:
+        if activity.endswith("stop"):
             await runtime.interrupt()
             release.set()
         else:
@@ -1275,7 +1301,7 @@ async def test_server_overloaded_retries_same_thread_with_empty_input(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -1307,7 +1333,7 @@ async def test_server_overloaded_retry_is_bounded(monkeypatch, tmp_path):
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -1348,7 +1374,7 @@ async def test_continuation_controls_and_terminal_events(
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(
         codex_bin="codex", cwd=tmp_path, tools=[], event_handler=observed.append, **options
     )
@@ -1374,6 +1400,105 @@ async def test_continuation_controls_and_terminal_events(
     assert all(message["params"]["input"] == [] for message in starts[1:])
     assert all("model" not in message["params"] for message in starts)
     assert result.status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence, expected_waits, expected_answer", [
+    ("command", [5.0, 5.0], "done"),
+    ("sleep", [5.0], None),
+    ("failed_tool", [5.0], None),
+    ("duplicate", [5.0], None),
+    ("heartbeat", [5.0], None),
+    ("final_answer", [5.0], "answer before disconnect"),
+    ("legacy", [5.0], "answer before disconnect"),
+])
+async def test_continuation_budget_counts_only_consecutive_failures(
+    monkeypatch, tmp_path, evidence, expected_waits, expected_answer
+):
+    class ProgressProcess(_CapacityProcess):
+        def _feed(self, message):
+            params = message.get("params", {})
+            if message.get("method") == "error" and "turnId" in params:
+                def notify(method, **payload):
+                    super(ProgressProcess, self)._feed({
+                        "method": method,
+                        "params": {
+                            "threadId": params["threadId"], "turnId": params["turnId"],
+                            **payload,
+                        },
+                    })
+
+                notify("turn/started", turn={"id": params["turnId"], "status": "inProgress"})
+                notify("error", error=params["error"], willRetry=True)
+                notify("item/agentMessage/delta", itemId="progress", delta="working")
+                if self.turn_attempts == 2:
+                    notify("item/completed", item={
+                        "type": "agentMessage", "id": "progress",
+                        "phase": "commentary", "text": "still working",
+                    })
+                    if evidence == "failed_tool":
+                        notify("item/completed", item={
+                            "type": "dynamicToolCall", "id": "tool",
+                            "status": "completed", "success": False,
+                        })
+                if evidence == "duplicate" or (
+                    self.turn_attempts == 2 and evidence in {"command", "sleep"}
+                ):
+                    item = {"type": "commandExecution", "id": "work", "status": "completed"}
+                    if evidence == "sleep":
+                        item = {"type": "sleep", "id": "work", "durationMs": 1000}
+                    notify("item/completed", item=item)
+                if self.turn_attempts == 2 and evidence in {"final_answer", "legacy"}:
+                    item = {
+                        "type": "agentMessage", "id": "answer",
+                        "text": "answer before disconnect",
+                    }
+                    if evidence == "final_answer":
+                        item["phase"] = evidence
+                    notify("item/completed", item=item)
+            super()._feed(message)
+
+    process = ProgressProcess(failures=2, codex_error_info="responseStreamDisconnected")
+    waits = []
+    observed = []
+
+    async def fake_subprocess(*_args, **_kwargs):
+        return process
+
+    async def no_wait(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
+    runtime = CodexAppServerThread(
+        codex_bin="codex", cwd=tmp_path, tools=[], event_handler=observed.append,
+        continuation_max_attempts=1, continuation_wait_budget_seconds=5,
+    )
+    # A recovered thread gets its first retry on a new outage even with a backup.
+    runtime.handoff_available = lambda: True
+    try:
+        result = await runtime.run_turn("继续")
+    finally:
+        await runtime.close()
+
+    assert waits == expected_waits
+    assert result.final_message == expected_answer
+    assert result.status == ("completed" if len(waits) == 2 else "failed")
+    waiting = [
+        event.payload for event in observed
+        if event.kind == "mac/continuationRetry" and event.payload["phase"] == "waiting"
+    ]
+    assert [(event["attempt"], event["scheduledWaitSeconds"]) for event in waiting] == [
+        (1, 5.0) for _ in expected_waits
+    ]
+    assert any(
+        event.kind == "item/completed"
+        and event.payload["item"].get("phase") == "commentary"
+        for event in observed
+    )
+    starts = [message["params"] for message in process.messages if message.get("method") == "turn/start"]
+    assert len(starts) == len(waits) + 1
+    assert all(start["threadId"] == "capacity-thread" and start["input"] == [] for start in starts[1:])
 
 
 @pytest.mark.asyncio
@@ -1406,7 +1531,7 @@ async def test_continuation_wait_can_be_cancelled_immediately(monkeypatch, tmp_p
             cleaned.set()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", long_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", long_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     task = asyncio.create_task(runtime.run_turn("继续"))
     try:
@@ -1444,7 +1569,7 @@ async def test_stop_during_retry_projection_never_starts_another_turn(
             assert await runtime.interrupt() is True
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[], event_handler=on_event)
     try:
         result = await asyncio.wait_for(runtime.run_turn("继续"), 1)
@@ -1488,7 +1613,7 @@ async def test_retry_projection_failure_does_not_replay_success(monkeypatch, tmp
             raise RuntimeError("card transport unavailable")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[], event_handler=broken_projection)
     try:
         result = await runtime.run_turn("继续")
@@ -1520,7 +1645,7 @@ async def test_error_change_stops_without_resetting_retry_budget(monkeypatch, tm
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
         result = await runtime.run_turn("继续")
@@ -1562,7 +1687,7 @@ async def test_retryable_error_form_change_keeps_continuation(monkeypatch, tmp_p
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
         result = await runtime.run_turn("继续")
@@ -1590,8 +1715,8 @@ async def test_retry_jitter_never_exceeds_previous_ceiling(monkeypatch, tmp_path
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
-    monkeypatch.setattr("mac_system.agents.root_runtime.random.uniform", lambda low, high: low + fraction * (high - low))
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime.random.uniform", lambda low, high: low + fraction * (high - low))
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[], continuation_jitter_ratio=0.1)
     try:
         result = await runtime.run_turn("继续")
@@ -1644,8 +1769,8 @@ def test_terminal_failure_does_not_reuse_earlier_transient_classification(termin
     # Account-level concurrency rejection is temporary: retry on the
     # capacity backoff plan. Auth/quota 403s without the upstream
     # signature stay non-retryable.
-    (None, "{'code': -32003, 'message': 'Error code: 403 - {\"error\": {\"message\": \"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.\", \"type\": \"access_terminated_error\"}}', 'data': None}", 30.0),
-    ("other", "Error code: 403 - concurrent request limit reached", 30.0),
+    (None, "Error code: 403 - access_terminated_error", None),
+    ("other", "Error code: 403 - concurrent request limit reached", None),
     (None, "Error code: 403 - {'error': {'message': 'Unauthorized request', 'type': 'access_terminated'}}", None),
     (None, "Error code: 403 Forbidden", None),
     ("usageLimitExceeded", "stream disconnected before completion: stream closed", None),
@@ -1669,7 +1794,7 @@ async def test_transport_failure_continuation_preserves_original_error(
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
         result = await runtime.run_turn("继续已有任务，不重发原请求")
@@ -1706,7 +1831,7 @@ async def test_rate_limit_recovers_after_short_retries_without_user_input(monkey
         waits.append(delay)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
-    monkeypatch.setattr("mac_system.agents.root_runtime._wait_for_server_capacity", no_wait)
+    monkeypatch.setattr("mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait)
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
         result = await runtime.run_turn("保留已有进度")
@@ -1740,7 +1865,7 @@ async def test_response_stream_disconnect_continues_same_thread_with_empty_input
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -1779,7 +1904,7 @@ async def test_response_stream_disconnect_retry_is_bounded(monkeypatch, tmp_path
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -1833,13 +1958,13 @@ async def test_stream_disconnect_retry_forces_proxy_recovery_when_probe_passes(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
         CodexAppServerThread, "probe_provider_reachable", reachable_probe
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", fake_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", fake_recovery
     )
     runtime = CodexAppServerThread(
         codex_bin="codex",
@@ -1890,10 +2015,10 @@ async def test_single_stream_failure_after_overload_does_not_force_proxy_recover
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", fake_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", fake_recovery
     )
     runtime = CodexAppServerThread(
         codex_bin="codex",
@@ -1966,10 +2091,10 @@ async def test_stream_watchdog_silence_does_not_force_proxy_recovery(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", fake_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", fake_recovery
     )
     runtime = CodexAppServerThread(
         codex_bin="codex",
@@ -1985,6 +2110,10 @@ async def test_stream_watchdog_silence_does_not_force_proxy_recovery(
 
     assert result.status == "completed"
     assert waits == [5.0, 15.0]
+    assert [e.payload["errorCode"] for e in result.events
+            if e.kind == "mac/continuationRetry" and e.payload["phase"] == "waiting"] == [
+        "macStreamWatchdogTimeout", "macStreamWatchdogTimeout",
+    ]
     # A slow or stalled local stream is ambiguous, not proxy evidence; only a
     # positively broken probe may repoint the node.
     assert recovery_forces == []
@@ -2017,7 +2146,7 @@ async def test_provider_probe_requires_chat_and_auth_hosts(
         CodexAppServerThread, "probe_provider_reachable", _ORIGINAL_PROVIDER_PROBE
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._probe_https_reachable", fake_probe
+        "mac_system.agents.codex_runtime._probe_https_reachable", fake_probe
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     assert await runtime.probe_provider_reachable() is expected
@@ -2047,13 +2176,13 @@ async def test_overloaded_retry_never_forces_proxy_recovery(monkeypatch, tmp_pat
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
         CodexAppServerThread, "probe_provider_reachable", reachable_probe
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", fake_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", fake_recovery
     )
     runtime = CodexAppServerThread(
         codex_bin="codex",
@@ -2101,13 +2230,13 @@ async def test_provider_outage_keeps_bounded_continuation(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     monkeypatch.setattr(
         CodexAppServerThread, "probe_provider_reachable", outage_probe
     )
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime.recover_dead_proxy_nodes", no_proxy_recovery
+        "mac_system.agents.codex_runtime.recover_dead_proxy_nodes", no_proxy_recovery
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -2227,7 +2356,7 @@ async def test_native_recovery_terminal_status_stops_mac_retries(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
     monkeypatch.setattr(
-        "mac_system.agents.root_runtime._wait_for_server_capacity", no_wait
+        "mac_system.agents.codex_runtime._wait_for_server_capacity", no_wait
     )
     runtime = CodexAppServerThread(codex_bin="codex", cwd=tmp_path, tools=[])
     try:
@@ -2257,7 +2386,7 @@ async def test_turn_completed_does_not_wait_forever_for_local_request_hook(
     async def fake_subprocess(*_args, **_kwargs):
         return process
 
-    async def stuck_hook(_method, _params):
+    async def stuck_hook(request):
         hook_started.set()
         process.allow_completion.set()
         try:
@@ -2936,3 +3065,233 @@ async def test_codex_root_can_disable_execution_environment_without_hiding_host_
     assert start["params"]["environments"] == []
     assert start["params"]["config"] == {"features.multi_agent": False}
     assert [tool["name"] for tool in start["params"]["dynamicTools"]] == ["run_external_agent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,outcome", [
+    (method, outcome)
+    for method in ("item/commandExecution/requestApproval", "mcpServer/elicitation/request")
+    for outcome in ("sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain",
+                    "resolved", "disconnected", "subagent")
+] + [
+    ("mcpServer/elicitation/request", "manual_session"),
+    ("mcpServer/elicitation/request", "session_bridge_exited"),
+])
+async def test_native_approval_transport_tracks_live_root_request(
+    monkeypatch, tmp_path, outcome, method
+):
+    thread_id = "child-thread" if outcome == "subagent" else "thread-1"
+    request = {
+        "jsonrpc": "2.0",
+        "id": 901,
+        "method": method,
+        "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "command-1"},
+    }
+    accept, decline = {"decision": "accept"}, {"decision": "decline"}
+    manual_session = outcome in {"manual_session", "session_bridge_exited"}
+    if method == "mcpServer/elicitation/request":
+        request["params"].pop("itemId")
+        request["params"].update({
+            "serverName": "cua_repl", "environmentId": "local", "mode": "form", "message": "Allow once?",
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {"callId": "native-call", "codex_approval_kind": "mcp_tool_call", "tool_name": "get_app_state",
+                      "riskLevel": "low", "connector_id": "computer-use"},
+        })
+        accept = {"action": "accept", "content": {}, "_meta": None}
+        decline = {"action": "decline", "content": None, "_meta": None}
+        if manual_session:
+            request["params"]["_meta"].update(
+                persist=["session", "always"], riskLevel="high", tool_params={"app": "example"},
+            )
+
+    class ApprovalProcess(_FakeProcess):
+        async def receive(self, message):
+            if message.get("method") == "turn/start":
+                self.messages.append(message)
+                self._feed({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"turn": {"id": "turn-1"}},
+                })
+                if method == "mcpServer/elicitation/request":
+                    for state in ("starting", "ready"):
+                        self._feed({"method": "mcpServer/startupStatus/updated", "params": {
+                            "threadId": thread_id, "name": "cua_repl", "environmentId": "local", "status": state,
+                        }})
+                    self._feed({"method": "item/started", "params": {
+                        "threadId": thread_id, "turnId": "turn-1",
+                        "item": {"type": "mcpToolCall", "id": "native-call", "server": "cua_repl",
+                                 "pluginId": "unified-computer-use@openai-bundled", "tool": "js"},
+                    }})
+                self._feed(request)
+                if outcome != "subagent":
+                    self._feed(request)
+            elif message.get("id") == 901 and "result" in message:
+                self.messages.append(message)
+                self.resolve_request()
+                if outcome != "subagent":
+                    self._feed(request)
+                self.complete_turn()
+                if outcome == "terminal_during_drain":
+                    await runtime._turn_terminal_event.wait()
+                    await asyncio.sleep(0)
+            else:
+                await super().receive(message)
+
+        def resolve_request(self):
+            self._feed({
+                "jsonrpc": "2.0",
+                "method": "serverRequest/resolved",
+                "params": {"threadId": thread_id, "requestId": 901},
+            })
+
+        def complete_turn(self):
+            self._feed({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread-1",
+                    "turn": {"id": "turn-1", "status": "completed"},
+                },
+            })
+
+    class ApprovalStdin(_FakeStdin):
+        def __init__(self, process):
+            super().__init__(process)
+            self.transport = self
+            self.closed = False
+            self.limits = (16384, 65536)
+
+        def is_closing(self):
+            return self.closed or super().is_closing()
+
+        def get_write_buffer_limits(self):
+            return self.limits
+
+        def set_write_buffer_limits(self, *, high, low):
+            self.limits = (low, high)
+
+        def get_write_buffer_size(self):
+            return len(self.buffer)
+
+        def write(self, data):
+            message = json.loads(data)
+            if outcome == "deferred_write_error" and message.get("id") == 901:
+                self.closed = True
+                return
+            super().write(data)
+
+        async def drain(self):
+            if self.closed:
+                raise BrokenPipeError("approval pipe closed")
+            if outcome == "incomplete_drain" and self.buffer and json.loads(self.buffer).get("id") == 901:
+                assert self.limits == (0, 0)
+                return
+            await super().drain()
+
+    process = ApprovalProcess()
+    process.pid = None
+    from unittest.mock import Mock
+    bridge = Mock()
+    bridge.is_running.return_value = True
+    monkeypatch.setattr("mac_system.agents.codex_runtime._verified_computer_bridge", lambda pid, ready: bridge)
+    process.stdin = ApprovalStdin(process)
+    root_calls = []
+    ordinary_calls = []
+    submitted = []
+    confirmed = []
+    handler_exited = asyncio.Event()
+
+    async def fake_subprocess(*_args, **_kwargs):
+        return process
+
+    async def on_request(req):
+        ordinary_calls.append((req.request_key, req.turn_id))
+        return decline
+
+    async def on_approval(req, reply):
+        root_calls.append((req.request_key, req.turn_id))
+        assert reply.is_pending()
+        if method == "mcpServer/elicitation/request" and not manual_session:
+            service = Mock()
+            service.get_operation_approval_authorization.return_value = {"scope": "native_once"}
+            assert req.authorization(service, "project") == {"scope": "native_once"}
+        try:
+            if manual_session:
+                _, build = req.describe("Codex", None)
+                result = build({"approval_decision": "本会话允许"})
+                if outcome == "session_bridge_exited":
+                    bridge.is_running.return_value = False
+                return result
+            if outcome in {"sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain"}:
+                def submit(write):
+                    assert process.stdin.limits == (0, 0)
+                    write()
+                    submitted.append(True)
+                    return True
+
+                def confirm():
+                    assert submitted == [True]
+                    assert not process.stdin.buffer
+                    confirmed.append(True)
+
+                if outcome in {"deferred_write_error", "incomplete_drain"}:
+                    with pytest.raises(OSError, match="pipe closed|write buffer"):
+                        await reply.send(accept, submit, confirm)
+                    assert not reply.is_pending()
+                    process.complete_turn()
+                else:
+                    assert await reply.send(accept, submit, confirm)
+            else:
+                if outcome == "resolved":
+                    process.resolve_request()
+                else:
+                    process.terminate()
+                await asyncio.Future()
+        finally:
+            handler_exited.set()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    runtime = CodexAppServerThread(
+        codex_bin="codex",
+        cwd=tmp_path,
+        tools=[],
+        server_request_handler=NativeApprovalHandler(on_request, on_approval),
+    )
+    try:
+        turn = asyncio.create_task(runtime.run_turn("test approval"))
+        if outcome == "resolved":
+            await asyncio.wait_for(handler_exited.wait(), timeout=2)
+            process.complete_turn()
+        if outcome == "disconnected":
+            with pytest.raises(AppServerProtocolError, match="stdout closed"):
+                await asyncio.wait_for(turn, timeout=2)
+        else:
+            result = await asyncio.wait_for(turn, timeout=2)
+            assert result.status == "completed"
+    finally:
+        await runtime.close()
+
+    responses = [message.get("result") for message in process.messages if message.get("id") == 901]
+    [(key, turn_id)] = ordinary_calls + root_calls
+    assert turn_id == "turn-1"
+    if method == "mcpServer/elicitation/request":
+        assert key.startswith(f"native-approval:{method}:mcp-elicitation:")
+    else:
+        assert key == f"native-approval:{method}:command-1"
+    if manual_session:
+        assert ordinary_calls == [] and handler_exited.is_set()
+        assert responses == ([{**accept, "_meta": {"persist": "session"}}] if outcome == "manual_session"
+                             else [{"action": "cancel", "content": None, "_meta": None}])
+    elif outcome == "subagent":
+        assert root_calls == []
+        assert responses == [decline]
+    else:
+        assert ordinary_calls == []
+        assert handler_exited.is_set()
+        assert responses == ([accept] if outcome in {"sent", "terminal_during_drain"} else [])
+    assert submitted == (
+        [True] if outcome in {"sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain"} else []
+    )
+    assert confirmed == ([True] if outcome in {"sent", "terminal_during_drain"} else [])
+    assert process.stdin.limits == (16384, 65536)

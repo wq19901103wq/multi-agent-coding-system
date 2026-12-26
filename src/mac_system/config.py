@@ -47,7 +47,9 @@ class Settings(BaseSettings):
     mcs_port: int = Field(default=18080, alias="MCS_PORT")
     database_url: str = Field(default="sqlite:///./mac_system.db", alias="DATABASE_URL")
     projects_dir: Path = Field(default=Path("./projects"), alias="PROJECTS_DIR")
+    manifest_pilot_project: str = Field(default="", alias="MAC_MANIFEST_PILOT_PROJECT")
     agent_config_path: Path = Field(default=Path("./agent_config.json"), alias="AGENT_CONFIG_PATH")
+    environment_learning: bool = Field(default=True, alias="MAC_ENVIRONMENT_LEARNING")
     secret_store_path: Path = Field(
         default=Path("./.mac-secrets.json"), alias="MAC_SECRET_STORE_PATH"
     )
@@ -70,6 +72,7 @@ class Settings(BaseSettings):
     dsh_home: Path | None = Field(default=None, alias="DSH_HOME")
     deepseek_api_key: str | None = Field(default=None, alias="DEEPSEEK_API_KEY")
     deepseek_base_url: str | None = Field(default=None, alias="DEEPSEEK_BASE_URL")
+    openrouter_key_file: Path | None = Field(default=None, alias="OPENROUTER_KEY_FILE")
     volcengine_api_key: str | None = Field(default=None, alias="VOLCENGINE_API_KEY")
     volcengine_base_url: str = Field(
         default="https://ark.cn-beijing.volces.com/api/coding", alias="VOLCENGINE_BASE_URL"
@@ -111,6 +114,8 @@ class Settings(BaseSettings):
     wechat_credentials_dir: Path = Field(
         default=Path("~/.mcp-wechat-server"), alias="WECHAT_CREDENTIALS_DIR"
     )
+    # Local digest binds one verified MAC human to an exact iLink bot and recipient.
+    wechat_choice_binding: str = Field(default="", alias="WECHAT_CHOICE_BINDING")
 
     # Git
     git_remote_url: str | None = Field(default=None, alias="GIT_REMOTE_URL")

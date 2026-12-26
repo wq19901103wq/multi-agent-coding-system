@@ -76,6 +76,12 @@ async def stop_process_tree(process, *, isolated_group: bool = False) -> None:
                 os.killpg(pid, sig)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # macOS can reject the final group signal after wait() when
+                # only zombies remain. The live-member check below still
+                # has to prove the group is empty before handoff.
+                if process.returncode is None:
+                    raise
         for child in reversed(children):
             try:
                 child.send_signal(sig)
@@ -93,8 +99,11 @@ async def stop_process_tree(process, *, isolated_group: bool = False) -> None:
     except asyncio.TimeoutError:
         signal_tree(signal.SIGKILL)
         await asyncio.wait_for(process.wait(), 5)
-    # The parent can exit before its children, including background shells.
-    signal_tree(signal.SIGKILL)
+    else:
+        # A cooperative parent can leave background children. After a timeout
+        # we already killed the group, and signalling it again after wait()
+        # can fail on macOS while only zombies remain. Verify in both cases.
+        signal_tree(signal.SIGKILL)
     if children:
         _, alive = await asyncio.to_thread(psutil.wait_procs, children, timeout=5)
         if any(p.is_running() and p.status() != psutil.STATUS_ZOMBIE for p in alive):

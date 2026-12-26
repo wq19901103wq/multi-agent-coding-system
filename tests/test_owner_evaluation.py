@@ -1,10 +1,10 @@
+from mac_system.agents import owner_adapters
 import json
 from types import SimpleNamespace
 
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
-import mac_system.core.project_owner as project_owner_module
 from mac_system.agents.root_runtime import TurnResult
 from mac_system.config import Settings
 from mac_system.core.project_service import ProjectService
@@ -62,7 +62,7 @@ async def test_authorization_boundary_context_preserves_original_human_history(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ContextOwnerThread
+        owner_adapters, "CodexAppServerThread", ContextOwnerThread
     )
     engine = create_engine("sqlite:///:memory:")
     SQLModel.metadata.create_all(engine)

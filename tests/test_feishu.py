@@ -1,5 +1,7 @@
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy.pool import StaticPool
@@ -26,6 +28,7 @@ from mac_system.feishu.ws_client import FeishuWebSocketClient, _run_account_proc
 from mac_system.models import (
     ASYNC_USER_INPUT_STAGE,
     Approval,
+    EventLog,
     Project,
     ProjectDecision,
     QuestionInteraction,
@@ -302,8 +305,10 @@ class Orchestrator:
         await self.project_service.cancel_project(project_id, reason)
 
     async def stop_root_turn(self, project_id):
+        from mac_system.agents.orchestrator import AgentOrchestrator
+
         self.stopped.append(project_id)
-        return True
+        return await AgentOrchestrator(self.project_service, Mock()).stop_root_turn(project_id)
 
     async def start_new_root_thread(self, project_id):
         self.new_threads.append(project_id)
@@ -855,17 +860,84 @@ def menu_option_keys(card):
 
 
 @pytest.mark.asyncio
-async def test_agents_command_reports_actual_provider_state_without_starting_turn(ctx):
-    await handle_text_message(ctx, message("/agents"))
+@pytest.mark.parametrize("command", ["/agents", "/a"])
+async def test_agents_command_reports_actual_provider_state_without_starting_turn(ctx, command):
+    await handle_text_message(ctx, message(command))
 
     card = ctx.bridge.cards[-1][2]
     rendered = str(card)
     assert "Kimi Code" in rendered
     assert "kimi-code/k3-256k" in rendered
     assert "2/2" in rendered
+    assert "list_agents" in rendered and "这次用 Kimi Code 检查" not in rendered
     assert "Zcode" in rendered
     assert "未启用" in rendered
     assert ctx.orchestrator.scheduled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, page, stats, title", [
+    ("/agents history", 1, False, "任务历史"),
+    ("/a history 2", 2, False, "任务历史"),
+    ("/agents stats", 1, True, "回执统计"),
+])
+async def test_agents_history_uses_current_chat_without_steering(ctx, monkeypatch, command, page, stats, title):
+    selected = await ctx.service.create_project(
+        "selected", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    await ctx.service.create_project(
+        "other", "feature", "other", creator_open_id="ou-user", feishu_chat_id="oc-other"
+    )
+    ctx.service.set_execution_status(selected.id, "running")
+    ctx.service.upsert_pending_intent("ou-user", None, "awaiting_description", chat_id="oc-chat")
+    render = Mock(return_value="仅当前项目的回执")
+    monkeypatch.setattr("mac_system.core.agent_history.render_agent_history", render)
+
+    await handle_text_message(ctx, message(command))
+
+    render.assert_called_once_with(ctx.service.session, selected.id, page=page, stats=stats)
+    (recipient, recipient_type, card), = ctx.bridge.cards
+    assert (recipient, recipient_type) == ("oc-chat", "chat_id")
+    assert title in card["header"]["title"]["content"]
+    assert "仅当前项目的回执" in str(card["body"])
+    assert ctx.service.get_pending_intent("ou-user", "oc-chat") is None
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/agents history", "/a stats"])
+async def test_agents_history_requires_authorized_private_chat(ctx, monkeypatch, command):
+    render = Mock(return_value="项目私有回执")
+    monkeypatch.setattr("mac_system.core.agent_history.render_agent_history", render)
+    project = await ctx.service.create_project(
+        "private-site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    group = message(command)
+    group.chat_type = "group"
+    unauthorized = message(command)
+    unauthorized.open_id = "ou-other"
+    ctx.service.set_chat_user_context("oc-chat", unauthorized.open_id, project.id)
+    for item in (group, unauthorized, message_in_chat(command, "oc-empty")):
+        await handle_text_message(ctx, item)
+        card = str(ctx.bridge.cards[-1][2])
+        assert ("请在私聊" if item is group else "有权限的项目") in card
+        assert "private-site" not in card and "项目私有回执" not in card
+    render.assert_not_called()
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_agents_history_rejects_invalid_arguments(ctx, monkeypatch):
+    await ctx.service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    render = Mock(return_value="项目私有回执")
+    monkeypatch.setattr("mac_system.core.agent_history.render_agent_history", render)
+    for argument in ("history 0", "history -1", "history other", "history 2 extra", "stats 2"):
+        await handle_text_message(ctx, message(f"/agents {argument}"))
+        assert "/agents history 2" in str(ctx.bridge.cards[-1][2])
+    render.assert_not_called()
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
 
 
 @pytest.mark.asyncio
@@ -880,7 +952,7 @@ async def test_agent_command_switches_future_project_lead_without_running_turn(c
     assert ctx.orchestrator.providers_set == [(project.id, "kimi_code")]
     assert ctx.orchestrator.scheduled == []
     rendered = str(ctx.bridge.cards[-1][2])
-    assert "Codex → Kimi" in rendered
+    assert "Codex · gpt-6.2-sol → Kimi Code · 助手默认模型" in rendered
     assert "下一条普通消息" in rendered
 
 
@@ -898,7 +970,7 @@ async def test_agent_command_switches_to_claude_or_dsh(ctx, command, provider, l
 
     assert ctx.orchestrator.providers_set == [(project.id, provider)]
     assert ctx.orchestrator.scheduled == []
-    assert f"Codex → {label}" in str(ctx.bridge.cards[-1][2])
+    assert f"Codex · gpt-6.2-sol → {label}" in str(ctx.bridge.cards[-1][2])
     assert "下一条普通消息" in str(ctx.bridge.cards[-1][2])
 
 
@@ -1985,10 +2057,10 @@ async def test_help_presents_short_mobile_commands(ctx):
     markdown = ctx.bridge.cards[-1][2]["body"]["elements"][0]["content"]
     for command in (
         "/create", "/c", "/proj", "/ls", "/use", "/s", "/info", "/i",
-        "/agents", "/a",
+        "/agents", "/a", "/agents history [页码]", "/agents stats",
         "/new", "/n", "/open", "/o", "/bind", "/b", "/unbind", "/u", "/pause", "/p",
         "/resume", "/r", "/stop", "/x", "/menu", "/m", "/help", "/h",
-        "/owner", "/ow",
+        "/owner", "/ow", "/jev", "/approval", "/approval low", "/approval off",
     ):
         assert f"`{command}" in markdown
     assert "/newthread" not in markdown
@@ -2450,6 +2522,252 @@ async def test_owner_command_shows_complete_owner_memory_layers(ctx):
 
 
 @pytest.mark.asyncio
+async def test_multi_command_controls_only_the_selected_project(ctx, monkeypatch):
+    from mac_system.agents.orchestrator import AgentOrchestrator
+
+    monkeypatch.setattr("mac_system.core.root_agent.load_agent_config",
+                        lambda path: {"codex_multi_agent_mode": "proactive"})
+    control = AgentOrchestrator(ctx.service, runtime=None)
+    ctx.orchestrator.root_multi_agent_mode = control.root_multi_agent_mode
+
+    async def send(text):
+        count = len(ctx.bridge.cards)
+        await handle_text_message(ctx, message(text))
+        assert len(ctx.bridge.cards) == count + 1
+        return str(ctx.bridge.cards[-1][2])
+
+    assert "/multi native" in await send("/help")
+    assert "请先创建或切换项目" in await send("/multi native")
+    other, selected = [
+        await ctx.service.create_project(
+            name, "feature", "任务", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+        ) for name in ("other", "selected")
+    ]
+    ctx.service.upsert_pending_intent("ou-user", None, "awaiting_description", chat_id="oc-chat")
+    assert "跟随全局默认" in await send("/multi")
+    assert ctx.service.get_pending_intent("ou-user", "oc-chat") is None
+    status = await send("/multi status")
+    assert "MAC 不设本地并发上限" in status and "8 个（默认）" in status
+    assert "下级" in status and "/multi limit off" in status and "/multi limit default" in status
+    assert "Codex · gpt-6.2-sol" in status
+    assert "Harness RSI 试用** · 关闭" in status and "/multi rsi on" in status
+    assert "Harness RSI 试用** · 开启" in await send("/multi rsi on")
+    assert selected.context["harness_rsi"] is True and "harness_rsi" not in other.context
+    assert "设置未更改" in await send("/multi rsi invalid")
+    assert "Harness RSI 试用** · 开启" in await send("/multi rsi")
+    assert "Harness RSI 试用** · 关闭" in await send("/multi rsi off")
+    assert "harness_rsi" not in selected.context
+    assert "上限**：16 个" in await send("/multi limit 16")
+    assert "上限**：16 个" in await send("/multi")
+    assert "delegation_batch_limit" not in other.context
+    for invalid in ("8", "limit 0", "limit -1", "limit 1.5", "limit off extra", "8 extra"):
+        assert "设置未更改" in await send("/multi " + invalid)
+    assert selected.context["delegation_batch_limit"] == 16
+    assert "上限**：不限" in await send("/multi limit off")
+    assert "delegation_concurrency" not in selected.context
+    assert "原生策略 `native`" in await send("/multi native")
+    assert "设置未更改" in await send("/multi typo")
+    status = await send("/multi status")
+    assert "原生策略 `native`" in status and "并发由助手原生设置决定" in status
+    assert "上限**：不限" in status
+    assert "8 个（默认）" in await send("/multi limit default")
+    assert "delegation_batch_limit" not in selected.context
+    assert selected.context["codex_multi_agent_mode"] == "native"
+    assert "codex_multi_agent_mode" not in other.context
+    store = RootSessionStore(ctx.service.session)
+    store.switch_provider(selected.id, "claude_code")
+    status = await send("/multi")
+    assert "原生策略 `native`" in status and "支持 MAC 派工" in status
+    assert "项目单独设置" in await send("/multi proactive")
+    assert selected.context["codex_multi_agent_mode"] == "proactive"
+    assert "原生策略 `native`" in await send("/multi native")
+    assert "跟随全局默认" in await send("/multi default")
+    assert "codex_multi_agent_mode" not in selected.context
+    assert "delegation_concurrency" not in selected.context
+    store.switch_provider(selected.id, "dsh")
+    assert "跟随全局默认" in await send("/multi")
+    store.switch_provider(selected.id, "kimi_code")
+    assert "支持 MAC 派工" in await send("/multi proactive")
+    assert selected.context["codex_multi_agent_mode"] == "proactive"
+    assert "原生策略 `native`" in await send("/multi native")
+    assert "跟随全局默认" in await send("/multi default")
+    assert "codex_multi_agent_mode" not in selected.context
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_approval_switch_is_scoped_persistent_and_does_not_answer_or_steer(ctx):
+    service = ctx.service
+    service.bot_account_id = ctx.bot_account_id = "home"
+    service.register_user_identity("ou-user", union_id="union-1")
+
+    async def send(text, **fields):
+        msg = message(text)
+        msg.message_id = f"om-{len(ctx.bridge.cards)}"
+        msg.created_at = datetime.utcnow()
+        for key, value in fields.items():
+            setattr(msg, key, value)
+        await handle_text_message(ctx, msg)
+        return str(ctx.bridge.cards[-1][2])
+
+    assert "请先创建或切换" in await send("/approval low")
+    other, project = [
+        await service.create_project(name, "feature", "demo", creator_open_id="ou-user", feishu_chat_id="oc-chat")
+        for name in ("other", "selected")
+    ]
+    service.set_execution_status(project.id, "running")
+    pending = QuestionInteraction(id="pending", project_id=project.id, stage="native_approval", batch_key="op")
+    service.session.add(pending)
+    service.session.commit()
+    assert "低风险自动审批已关闭" in await send("/approval")
+    delayed = datetime.utcnow()
+    card = await send("/approval low", message_id="om-enable")
+    assert "selected" in card and "低风险自动审批已开启" in card and "终端命令" in card
+    service.session.expire_all()
+    grant = service.get_operation_approval_authorization(project.id, low_risk_computer=True)
+    assert grant["scope"] == "computer_use_once"
+    assert grant["authority_ref"] == "feishu:home:message:om-enable"
+    assert grant["authority_text"] == "/approval low"
+    assert service.get_operation_approval_authorization(project.id) is None
+    assert service.get_operation_approval_authorization(other.id, low_risk_computer=True) is None
+    assert service.get_native_approval_authorization(
+        project.id, "item/commandExecution/requestApproval", {"command": "ps -p 1"},
+    ) is None
+    assert "已开启" in await send("/approval low")
+    assert project.approval_config["authorization"] == grant
+    assert "已开启" in await send("/approval")
+    assert "未修改" in await send("/approval off", parent_id="om-old")
+    assert "已关闭" in await send("/approval off")
+    assert "过期" in await send("/approval low", created_at=delayed)
+    assert service.get_operation_approval_authorization(project.id, low_risk_computer=True) is None
+    assert project.approval_config == other.approval_config == {"mode": "normal"}
+    events = service.session.exec(select(EventLog).where(
+        EventLog.message == "Project approval policy changed",
+    ).order_by(EventLog.id)).all()
+    assert [(row.project_id, row.meta["authority_text"]) for row in events] == [
+        (project.id, "/approval low"), (project.id, "/approval off"),
+    ]
+    assert project.execution_status == "running"
+    assert pending.status == "pending" and pending.answered_at is None
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_approval_requires_direct_owner_and_current_verified_private_chat(ctx):
+    service = ctx.service
+    project = await service.create_project("private", "feature", "demo", creator_open_id="ou-user",
+                                           feishu_chat_id="oc-chat")
+    service.set_chat_user_context("oc-chat", "ou-other", project.id)
+    service.set_chat_user_context("oc-other", "ou-user", project.id)
+
+    async def rejected(text="/approval low", **fields):
+        msg = message(text)
+        msg.created_at = datetime.utcnow()
+        for key, value in fields.items():
+            setattr(msg, key, value)
+        await handle_text_message(ctx, msg)
+        assert "未修改" in str(ctx.bridge.cards[-1][2])
+        assert project.approval_config == {"mode": "normal"}
+
+    await rejected()  # no verified identity
+    service.register_user_identity("ou-user", user_id="user-1")
+    await rejected(open_id="ou-other")
+    await rejected(chat_id="oc-other")
+    await rejected(chat_type="group")
+    await rejected(sender_type="app")
+    await rejected(message_type="post")
+    await rejected(parent_id="om-old")
+    await rejected(attachments=[MessageAttachment("image", "image", "image")])
+    await rejected(message_id="")
+    await rejected(created_at=None)
+    await rejected(created_at=datetime.utcnow() - timedelta(days=1))
+    other = await service.create_project("another", "feature", "demo", creator_open_id="ou-user",
+                                         feishu_chat_id="oc-chat")
+    await rejected(created_at=project.created_at)
+    assert other.approval_config == {"mode": "normal"}
+    service.set_chat_user_context("oc-chat", "ou-user", project.id)
+    ctx.bot_account_id = "other"
+    await rejected()
+    ctx.bot_account_id = "default"
+    for text in ("/approval auto", "/approval low extra", "/approval low\n/approval off", "/approval on"):
+        await rejected(text)
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_approval_preserves_other_grants_and_reports_paused_state(ctx):
+    service = ctx.service
+    service.register_user_identity("ou-user", user_id="user-1")
+    project = await service.create_project("test", "feature", "demo", creator_open_id="ou-user",
+                                           feishu_chat_id="oc-chat")
+    project.status = "paused"
+    service.session.commit()
+
+    async def send(text):
+        msg = message(text)
+        msg.created_at = datetime.utcnow()
+        msg.message_id = f"om-{len(ctx.bridge.cards)}"
+        await handle_text_message(ctx, msg)
+        return str(ctx.bridge.cards[-1][2])
+
+    assert "项目暂停中" in await send("/approval low")
+    assert service.get_operation_approval_authorization(project.id, low_risk_computer=True) is None
+    project.status = "active"
+    service.session.commit()
+    grant = service.get_operation_approval_authorization(project.id, low_risk_computer=True)
+    assert grant["scope"] == "computer_use_once"
+    for overrides, label in (
+        ({"scope": "native_once"}, "原生按次自动审批"),
+        ({"scope": "commands", "commands": [
+            {"command": "git status", "cwd": "/repo", "environmentId": "local"},
+        ]}, "清单"),
+        ({"human_id": "other"}, "原授权无效"),
+    ):
+        original = {"mode": "auto", "authorization": {**grant, **overrides}}
+        project.approval_config = original
+        service.session.commit()
+        assert label in await send("/approval")
+        for cmd in ("/approval low", "/approval off"):
+            assert "未修改" in await send(cmd)
+            assert project.approval_config == original
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_jev_command_is_per_project_persistent_and_never_executes(ctx):
+    from mac_system.core import owner_jev
+
+    async def send(text):
+        await handle_text_message(ctx, message(text))
+        return str(ctx.bridge.cards[-1][2])
+
+    other, selected = [
+        await ctx.service.create_project(
+            name, "feature", "demo", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+        ) for name in ("other", "selected")
+    ]
+    assert "阈值 `1`" in await send("/jev")
+    assert "已关闭偏好提示" in await send("/jev threshold")
+    ctx.service.set_execution_status(selected.id, "running")
+    assert "暂无可用的个人模型" in await send("/jev 0.9")
+    ctx.service.session.expire_all()
+    assert owner_jev.threshold(selected) == 0.9
+    assert owner_jev.threshold(other) == 1
+    assert "阈值 `0.9`" in await send("/owner jev")
+    for invalid in ("nan", "inf", "-0.1", "1.1", "0.5 1", "auto"):
+        assert "未修改" in await send("/jev " + invalid)
+        assert owner_jev.threshold(selected) == 0.9
+    assert "阈值 `0.9999999`" in await send("/jev threshold 0.9999999")
+    assert "阈值 `0`" in await send("/jev 0")
+    assert "严格高于阈值" in await send("/jev status")
+    assert "已关闭偏好提示" in await send("/jev default")
+    assert owner_jev.THRESHOLD_KEY not in selected.context
+    assert selected.context["orchestration_mode"] == "root_agent"
+    assert selected.execution_status == "running"
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
 async def test_owner_command_can_disable_and_reenable_current_project(ctx):
     project = await ctx.service.create_project(
         "owner-switch", "feature", "交付网站", creator_open_id="ou-user", feishu_chat_id="oc-chat"
@@ -2464,7 +2782,7 @@ async def test_owner_command_can_disable_and_reenable_current_project(ctx):
 
     await handle_text_message(ctx, message("/owner on"))
     assert ctx.service.is_project_owner_enabled(project.id) is True
-    assert "后续汇报、问题和审批会恢复" in str(ctx.bridge.cards[-1][2])
+    assert "Owner 只审阅汇报并给出建议" in str(ctx.bridge.cards[-1][2])
 
 
 @pytest.mark.asyncio
@@ -2477,7 +2795,49 @@ async def test_model_command_shows_current_model_without_argument(ctx):
 
     assert "当前默认模型" in str(ctx.bridge.cards[-1][2])
     assert "gpt-6.2-sol" in str(ctx.bridge.cards[-1][2])
+    assert "Owner 模型不变" in str(ctx.bridge.cards[-1][2])
     assert ctx.orchestrator.models_set == []
+
+
+@pytest.mark.asyncio
+async def test_kimi_model_card_switches_flash_and_restores_cli_default(ctx):
+    from mac_system.core.root_agent import RootAgentEngine
+
+    project = await ctx.service.create_project(
+        "kimi-model", "feature", "项目模型", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    engine = RootAgentEngine(ctx.service.session, Mock(), ctx.service.settings)
+    await engine.set_lead_provider(project.id, "kimi_code")
+    ctx.orchestrator.list_root_models = engine.list_lead_models
+    ctx.orchestrator.set_root_model = engine.set_lead_model
+
+    async def picker_action(model):
+        await handle_text_message(ctx, message("/model"))
+        card = ctx.bridge.cards[-1][2]
+        assert "Kimi K3.2 Flash" in str(card) and "Kimi Code 会员额度" in str(card)
+        assert "DS 渠道" not in str(card) and "未出现在本次目录" not in str(card)
+        buttons = [n for n in _card_nodes(card) if n.get("tag") == "button"]
+        assert len(buttons) == 2
+        assert sum("（当前）" in b["text"]["content"] for b in buttons) == 1
+        value = next(b["behaviors"][0]["value"] for b in buttons
+                     if b["behaviors"][0]["value"]["model"] == model)
+        return ButtonAction(
+            open_id="ou-user", approval_id="", action=value["action"], state="",
+            decision_id=None, option_key=value["option_key"], extras=value,
+            chat_id="oc-chat", chat_type="p2p", message_id="om-model",
+        )
+
+    select_flash = await picker_action("k3.2-flash")
+    assert "lead_model_kimi_code" not in (project.context or {})
+    await handle_card_action(ctx, select_flash)
+    assert project.context["lead_model_kimi_code"] == "k3.2-flash"
+    assert "模型已切换" in str(ctx.bridge.cards[-1][2])
+    await handle_card_action(ctx, select_flash)
+    assert "模型选项已失效" in str(ctx.bridge.cards[-1][2])
+    await handle_card_action(ctx, await picker_action("default"))
+    assert "lead_model_kimi_code" not in project.context
+    await handle_text_message(ctx, message("/model kimi-code/k3.2-flash"))
+    assert project.context["lead_model_kimi_code"] == "k3.2-flash"
 
 
 @pytest.mark.asyncio
@@ -2491,6 +2851,7 @@ async def test_model_command_switches_and_restores_default(ctx):
     assert ctx.orchestrator.models_set == [(project.id, "gpt-6-astra")]
     assert "模型已切换" in str(ctx.bridge.cards[-1][2])
     assert "`gpt-6.2-sol` → `gpt-6-astra`" in str(ctx.bridge.cards[-1][2])
+    assert "Owner 审阅模型不受影响" in str(ctx.bridge.cards[-1][2])
 
     await handle_text_message(ctx, message("/model default"))
 
@@ -2576,6 +2937,7 @@ async def test_request_user_input_card_updates_then_resolves(ctx, monkeypatch):
             ],
         }],
         request_item_id="request-style",
+        executor_label="Claude Code · z-ai/glm-5.3:free",
     )
     interaction.card_message_id = "om-card"
     ctx.service.session.add(interaction)
@@ -2631,6 +2993,7 @@ async def test_request_user_input_card_updates_then_resolves(ctx, monkeypatch):
     )
     assert selected is not None
     assert "炫酷" in str(selected)
+    assert "Claude Code · z-ai/glm-5.3:free" in str(selected)
     await handle_card_action(
         ctx,
         ButtonAction(
@@ -2658,7 +3021,8 @@ async def test_request_user_input_card_updates_then_resolves(ctx, monkeypatch):
         ctx.service.get_card_projection(f"question:{interaction.id}").lifecycle_status
         == "recalled"
     )
-    assert any("已提交：炫酷" in str(card) for _recipient, _kind, card in ctx.bridge.cards)
+    assert any("已提交：炫酷" in str(card) and "Claude Code · z-ai/glm-5.3:free" in str(card)
+               for _recipient, _kind, card in ctx.bridge.cards)
     stored_assessment = ctx.service.get_project_decision(assessment.id)
     assert stored_assessment.status == "resolved_by_user"
     assert stored_assessment.user_override == "炫酷"
@@ -3000,13 +3364,92 @@ async def test_decision_evidence_expansion_updates_same_card_and_projection(ctx)
 
 
 @pytest.mark.asyncio
+async def test_historical_report_advice_cannot_restart_work_or_close_independent_questions(ctx):
+    from types import SimpleNamespace
+    from mac_system.feishu.ws_client import _parse_button_action
+
+    service = ctx.service
+    project = await service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+
+    def advice(key, kind="advice", project_id=project.id, status="requires_user"):
+        row = ProjectDecision(
+            id=key, project_id=project_id, request_item_id=key, question="继续吗？",
+            options=[{"label": "继续"}], decision="继续", rationale="测试",
+            status=status, decision_type=kind, card_message_id=f"om-{key}",
+        )
+        service.session.add(row)
+        return row
+
+    old = advice("report:old:next-step-options")
+    independent = advice("goal-audit:independent")
+    assessment = advice("report:needs-input", kind="assessment")
+    other = advice("report:other", project_id="different")
+    answered = advice("report:answered", status="resolved_by_user")
+    latest = advice("report:current")
+    service.session.commit()
+
+    def callback(row, message_id, chat="oc-chat"):
+        return _parse_button_action(SimpleNamespace(event=SimpleNamespace(
+            operator=SimpleNamespace(open_id="ou-user"),
+            context=SimpleNamespace(open_message_id=message_id, open_chat_id=chat),
+            action=SimpleNamespace(value={
+                "chat_id": "oc-chat", "action": "select_owner_option",
+                "decision_id": row.id, "option_key": "继续",
+            }),
+        )))
+
+    # Even before startup repair, a cached pending decision cannot win a claim.
+    await handle_card_action(ctx, callback(old, old.card_message_id))
+    assert not service.claim_owner_choice(old.id, "继续", "ou-user", "wechat")
+    assert service.supersede_report_advice() == 1
+    assert service.supersede_report_advice() == 0
+    service.session.commit()
+    assert old.status == "superseded" and old.user_override is None
+    assert answered.status == "resolved_by_user"
+    await handle_card_action(ctx, callback(latest, "wrong-card"))
+    await handle_card_action(ctx, callback(latest, latest.card_message_id, chat="wrong-chat"))
+    assert all(row.status == "requires_user" for row in (independent, assessment, other, latest))
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_recalling_async_form_expires_only_unanswered_items(ctx):
+    service = ctx.service
+    project = await service.create_project("site", "feature", "initial", feishu_chat_id="oc-chat")
+    RootSessionStore(service.session).set_native_thread(project.id, "thread")
+    form = await service.create_question_interaction(
+        project.id, None, 1, "ACTIVE", "root_agent", ASYNC_USER_INPUT_STAGE, "thread",
+        [{"question_id": "1", "question": "选项？"}, {"question_id": "2", "question": "继续？"}],
+    )
+    first, second = service.get_questions_for_interaction(form.id)
+    first.status = "answered"
+    form.card_message_id = "om-form"
+    service.upsert_card_projection(
+        projection_key=f"question:{form.id}", project_id=project.id,
+        subject_type="question_interaction", subject_id=form.id, card_kind="question",
+        provider_message_id="om-form", lifecycle_status="recalled",
+    )
+    assert form.status == "expired" and first.status == "answered" and second.status == "expired"
+    await handle_card_action(ctx, ButtonAction(
+        open_id="ou-user", approval_id=form.id, action="answer_question_option",
+        state="ROOT_AGENT_WAITING_USER", decision_id=None, option_key="继续",
+        extras={"interaction_id": form.id, "question_id": "2"},
+        chat_id="oc-chat", message_id="om-form",
+    ))
+    assert not service.get_question_answer(second.id)
+    assert not ctx.orchestrator.scheduled
+
+
+@pytest.mark.asyncio
 async def test_owner_choice_button_updates_card_and_continues_root(ctx):
     project = await ctx.service.create_project(
         "owner-choice", "feature", "完善网站", creator_open_id="ou-user", feishu_chat_id="oc-chat"
     )
     options = [
-        {"label": "优先稳定性", "description": "先修复已知故障"},
         {"label": "优先视觉效果", "description": "先完善页面体验"},
+        {"label": "优先稳定性", "description": "修复已知故障并给出前后对照，仅本地查看"},
     ]
     decision = ctx.service.create_project_decision(
         project.id,
@@ -3014,7 +3457,7 @@ async def test_owner_choice_button_updates_card_and_continues_root(ctx):
         native_turn_id="turn-owner-choice",
         question="下一步优先做什么？",
         options=options,
-        decision="下一步优先稳定性还是视觉效果？",
+        decision="建议优先视觉效果，先完善页面体验",
         rationale="两项都合理，需要你的偏好。",
         impact="只影响下一步顺序。",
         reversible=False,
@@ -3087,12 +3530,20 @@ async def test_owner_choice_button_updates_card_and_continues_root(ctx):
     assert ctx.bridge.updates == []
     assert "你的选择" in str(ctx.bridge.cards[-1][2])
     assert "优先稳定性" in str(ctx.bridge.cards[-1][2])
+    assert "已提交执行" in ctx.bridge.cards[-1][2]["config"]["summary"]["content"]
     assert ctx.orchestrator.scheduled[-1][0] == project.id
     assert ctx.orchestrator.visible_requests[-1] == "我选择：优先稳定性"
+    request = ctx.orchestrator.scheduled[-1][1]
+    assert stored.answer_payload["queued_user_input"]["text"] == request
+    for text in (request, ctx.orchestrator.reply_contexts[-1]["summary"]):
+        assert "用户选择：优先稳定性" in text
+        assert "选中项说明：修复已知故障并给出前后对照，仅本地查看" in text
+        assert "视觉效果" not in text and "先完善页面体验" not in text
 
 
 @pytest.mark.asyncio
-async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ctx):
+@pytest.mark.parametrize("kind", ["advice", "assessment"])
+async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ctx, kind):
     project = await ctx.service.create_project(
         "owner-advice",
         "feature",
@@ -3119,7 +3570,7 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
         context_refs=["report:owner-advice"],
         actor_model="owner-test",
         status="requires_user",
-        decision_type="advice",
+        decision_type=kind,
     )
     card = build_project_decision_card(
         decision.id,
@@ -3130,16 +3581,19 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
         impact=decision.impact,
         reversible=False,
         options=options,
-        status="advice",
+        status="advice" if kind == "advice" else "requires_user",
         chat_id="oc-chat",
     )
+    buttons = [node for node in _card_nodes(card) if node.get("tag") == "button"]
+    assert [b["text"]["content"] for b in buttons] == ["执行 · 采纳建议", "仅记录 · 暂不采纳"]
+    assert [b["behaviors"][0]["value"]["option_key"] for b in buttons] == ["采纳建议", "暂不采纳"]
     message_id = await deliver_card(
         ctx.service,
         ctx.bridge,
         dedupe_key=f"decision:{decision.id}",
         recipient_id="oc-chat",
         recipient_type="chat_id",
-        intent_type="advice",
+        intent_type="advice" if kind == "advice" else "decision",
         card=card,
         project_id=project.id,
         projection_key=f"decision:{decision.id}",
@@ -3171,7 +3625,62 @@ async def test_owner_advice_record_only_choice_updates_card_without_root_turn(ct
     stored = ctx.service.get_project_decision(decision.id)
     assert stored.status == "resolved_by_user"
     assert stored.user_override == "暂不采纳"
+    assert "queued_user_input" not in stored.answer_payload
     assert len(ctx.orchestrator.scheduled) == before
+    receipt = ctx.bridge.cards[-1][2]
+    assert "未启动新任务" in str(receipt["body"])
+    assert "未启动新任务" in receipt["config"]["summary"]["content"]
+    assert "已按你的选择继续" not in str(receipt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["idle", "running", "waiting_user", "owner_reviewing"])
+async def test_owner_choice_execution_survives_receipt_failure_and_retry(ctx, monkeypatch, status):
+    import httpx
+    from mac_system.core.notification_service import retry_notification
+    from mac_system.models import NotificationOutbox
+
+    project = await ctx.service.create_project(
+        "site", "feature", "original", creator_open_id="ou-user", feishu_chat_id="oc-chat",
+    )
+    decision = ctx.service.create_project_decision(
+        project.id, request_item_id="report:failed-receipt", native_turn_id="turn",
+        question="是否验证？", options=[{"label": "运行验证", "action": "execute"}],
+        decision="运行验证", rationale="", impact="", reversible=True, confidence="high",
+        answer_payload={"requires_user": True}, context_refs=[], actor_model="owner",
+        status="requires_user", decision_type="advice",
+    )
+    ctx.service.update_project_decision(decision.id, status="requires_user", card_message_id="original")
+    action = ButtonAction(
+        open_id="ou-user", approval_id=decision.id, action="select_owner_option",
+        state="requires_user", decision_id=decision.id, option_key="运行验证",
+        extras={}, chat_id="oc-chat", message_id="original",
+    )
+    ctx.service.set_execution_status(project.id, status)
+    observed = []
+
+    async def offline(*args, **kwargs):
+        observed.append(len(ctx.orchestrator.scheduled))
+        raise httpx.ConnectError("offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx.bridge, "_send_interactive", offline)
+        await handle_card_action(ctx, action)
+    assert observed == [1]
+    assert not ctx.orchestrator.steered
+    clicked = ctx.service.get_project_decision(decision.id)
+    assert clicked.user_override == "运行验证"
+    assert clicked.execution_status == "user_queued"
+    assert clicked.answer_payload["queued_user_input"]["text"] == ctx.orchestrator.scheduled[0][1]
+    receipt = ctx.service.session.exec(select(NotificationOutbox).where(
+        NotificationOutbox.dedupe_key == f"project-owner-choice-receipt:{decision.id}",
+    )).one()
+    assert receipt.status == "failed"
+    assert "已提交执行" in str(receipt.payload["card"]["body"])
+    assert await retry_notification(ctx.service, ctx.bridge, receipt)
+    assert receipt.status == "sent"
+    await handle_card_action(ctx, action)
+    assert ctx.orchestrator.parent_decision_ids == [decision.id]
 
 
 @pytest.mark.asyncio
@@ -3236,6 +3745,8 @@ async def test_owner_alignment_choice_resumes_original_request(ctx):
     assert ctx.orchestrator.scheduled[-1][0] == project.id
     assert "原请求：把个人网站继续完善一下" in ctx.orchestrator.scheduled[-1][1]
     assert "用户选择：长期稳定" in ctx.orchestrator.scheduled[-1][1]
+    assert "选中项说明：先保证稳定可用。" in ctx.orchestrator.scheduled[-1][1]
+    assert "先交付明显变化" not in ctx.orchestrator.scheduled[-1][1]
     assert ctx.orchestrator.visible_requests[-1] == "把个人网站继续完善一下"
     assert ctx.orchestrator.request_origins[-1] == "human_aligned"
     assert ctx.orchestrator.parent_decision_ids[-1] == decision.id
@@ -3245,7 +3756,7 @@ async def test_owner_alignment_choice_resumes_original_request(ctx):
         "subject_ref": decision.id,
         "summary": (
             "事项：开始执行前需要确认；Owner 方案："
-            "这次更看重快速看到效果，还是长期稳定？；用户选择：长期稳定"
+            "这次更看重快速看到效果，还是长期稳定？；用户选择：长期稳定\n选中项说明：先保证稳定可用。"
         ),
     }
 
@@ -3368,3 +3879,49 @@ async def test_cancel_command_interrupts_selected_project_but_keeps_it_active(ct
     await handle_text_message(ctx, message("/cancel"))
     assert ctx.orchestrator.stopped == [project.id]
     assert ctx.service.require_project(project.id).status == "active"
+
+
+@pytest.mark.asyncio
+async def test_agents_history_real_card_isolated_by_project(ctx):
+    from mac_system.models import ProjectHistoryRound
+
+    for chat, title in [("oc-other", "其他项目"), ("oc-chat", "本项目")]:
+        project = await ctx.service.create_project(
+            title, "feature", "initial", creator_open_id="ou-user", feishu_chat_id=chat
+        )
+        ctx.service.session.add(ProjectHistoryRound(
+            project_id=project.id, id="round-" + chat, sequence=1,
+            user_instructions=[{"text": title + "的任务"}],
+            report_content=title + "的结果", report_status="completed",
+        ))
+        ctx.service.session.commit()
+    await handle_text_message(ctx, message("/a history"))
+    card = str(ctx.bridge.cards[-1][2])
+    assert "本项目的任务" in card and "本项目的结果" in card and "其他项目" not in card
+    assert not ctx.orchestrator.scheduled and not ctx.orchestrator.steered
+
+
+@pytest.mark.asyncio
+async def test_limit_command_not_swallowed_by_waiting_question(ctx, monkeypatch):
+    project = await ctx.service.create_project(
+        "site", "feature", "initial", creator_open_id="ou-user", feishu_chat_id="oc-chat"
+    )
+    interaction = await ctx.service.create_question_interaction(
+        project.id, None, 1, "ACTIVE", "root_agent", "conversation", "limit-q",
+        [{"question_id": "q1", "kind": "decision", "question": "选哪个？",
+          "options": [{"key": "A", "label": "A"}]}],
+        request_item_id="limit-test-q",
+    )
+    ctx.service.set_execution_status(project.id, "waiting_user", reason="选哪个？")
+    await handle_text_message(ctx, message("/limit kimi 5"))
+
+    assert "命令已停用" in str(ctx.bridge.cards[-1][2])
+    assert ctx.service.get_question_interaction(interaction.id).status == "pending"
+    assert ctx.orchestrator.scheduled == []
+    assert ctx.orchestrator.steered == []
+
+
+@pytest.mark.asyncio
+async def test_help_omits_retired_limits(ctx):
+    await handle_text_message(ctx, message("/h"))
+    assert "/limit" not in str(ctx.bridge.cards[-1][2])

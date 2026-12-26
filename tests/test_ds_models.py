@@ -23,11 +23,14 @@ from tests.test_root_agent import root_context
 
 def settings(**overrides):
     return Settings(_env_file=None, **{
+        "PROJECT_LEAD_FAILOVER_PROVIDER": "",
         "DEEPSEEK_API_KEY": "official-test-key",
+        "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
         "ANTHROPIC_BASE_URL": "https://old.example",
         "ANTHROPIC_AUTH_TOKEN": "old-test-token",
         "ANTHROPIC_API_KEY": "old-test-key",
         "VOLCENGINE_API_KEY": "ark-test-key",
+        "OPENROUTER_KEY_FILE": None,
         **overrides,
     })
 
@@ -39,7 +42,7 @@ def test_selected_channel_reaches_native_runtime(root_context, provider, channel
     _, engine = root_context
     engine.settings = settings()
     context = ProjectLeadRuntimeContext(cwd=Path("/project"), tools=(), lead_model=f"{channel}-{size}")
-    runtime = getattr(engine, f"_create_{'claude' if provider == 'claude_code' else 'dsh'}_lead_runtime")(context)
+    runtime = engine.lead_runtime_registry.create(provider, context)
     expected_url = "https://api.deepseek.com/anthropic" if channel == "deepseek" else engine.settings.volcengine_base_url
     expected_key = "official-test-key" if channel == "deepseek" else "ark-test-key"
     assert (runtime.active_model if provider == "claude_code" else runtime.model) == f"deepseek-v4-{size}"
@@ -53,6 +56,18 @@ def test_selected_channel_reaches_native_runtime(root_context, provider, channel
         assert runtime.env == {"DEEPSEEK_BASE_URL": expected_url, "DEEPSEEK_API_KEY": expected_key}
 
 
+def test_dsh_automatic_handoff_requires_key_or_native_credentials(tmp_path):
+    from mac_system.agents.lead_adapters import quota_fallback
+
+    config = settings(DEEPSEEK_API_KEY=None, DSH_HOME=tmp_path, VOLCENGINE_API_KEY=None)
+    def route():
+        return quota_fallback(config, "kimi_code", {"dsh"}, lambda *_: False)
+
+    assert route() is None
+    (tmp_path / ".credentials.yaml").write_text("fixture: true")
+    assert route() == ("dsh", "deepseek-flash")
+
+
 def test_official_credentials_never_reuse_other_channel_key():
     config = settings(DEEPSEEK_API_KEY=None)
     with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):
@@ -61,6 +76,42 @@ def test_official_credentials_never_reuse_other_channel_key():
     _, env = ds_model_runtime(config, "dsh", "deepseek-flash")
     assert "DEEPSEEK_API_KEY" not in env
     config.anthropic_base_url = "https://api.deepseek.com/anthropic/"
+    assert ds_model_runtime(config, "claude_code", "deepseek-pro")[1]["ANTHROPIC_AUTH_TOKEN"] == "old-test-token"
+
+
+@pytest.mark.parametrize("overrides", [
+    {"DEEPSEEK_API_KEY": "ark-test-key"},
+    {"DEEPSEEK_BASE_URL": "https://ark.cn-beijing.volces.com/api/coding"},
+    {"DEEPSEEK_BASE_URL": "https://api.deepseek.com.example/v1"},
+    {"DEEPSEEK_API_KEY": None, "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+     "ANTHROPIC_AUTH_TOKEN": "ark-test-key"},
+])
+def test_channel_switch_does_not_forward_a_foreign_credential(root_context, overrides):
+    from mac_system.agents.lead_adapters import alternate_model, quota_fallback
+    from mac_system.core.provider_status import status_lines
+
+    config = settings(**overrides)
+    session, _ = root_context
+    def unavailable(_provider, channel):
+        return channel == "volcengine"
+
+    for provider in ("claude_code", "dsh"):
+        context = write_ds_selection({}, provider, "volcengine", "flash")
+        assert alternate_channel(config, provider, "volcengine-flash") is None
+        assert alternate_model(config, provider, context, unavailable) is None
+        with pytest.raises(RuntimeError, match="独立的官方凭据"):
+            ds_model_runtime(config, provider, "deepseek-flash")
+        assert ds_model_runtime(config, provider, "volcengine-flash")[0] == "deepseek-v4-flash"
+    assert quota_fallback(config, "kimi_code", {"claude_code", "dsh"}, unavailable) is None
+    lines = [line for line in status_lines(session, config) if "（官方）" in line]
+    assert len(lines) == 2 and all("暂不可用" in line and "test-key" not in line for line in lines)
+
+
+def test_separate_official_token_with_ark_default():
+    config = settings(DEEPSEEK_BASE_URL="https://ark.cn-beijing.volces.com/api/coding",
+                      DEEPSEEK_API_KEY="ark-test-key", ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic")
+    assert alternate_channel(config, "dsh", "volcengine-flash") == "deepseek"
+    assert ds_model_runtime(config, "dsh", "deepseek-flash")[1]["DEEPSEEK_API_KEY"] == "old-test-token"
     assert ds_model_runtime(config, "claude_code", "deepseek-pro")[1]["ANTHROPIC_AUTH_TOKEN"] == "old-test-token"
 
 
@@ -257,10 +308,9 @@ async def test_kimi_quota_failure_auto_switches_provider_and_retries_turn(root_c
     assert durable.native_thread_id is None
     context = session.get(Project, "proj-root").context
     assert context["execution_provider"] == "claude_code"
-    # The chosen channel equals the effective .env default, so no explicit
-    # per-project selection is persisted.
-    assert channel_context_key("claude_code") not in context
-    assert any("Kimi quota" in (row.message or "")
+    assert read_ds_selection(context, "claude_code") == ("deepseek", "flash")
+    assert "quota_failover" not in context
+    assert any(row.message == "Quota takeover" and row.meta["from_provider"] == "kimi_code"
                for row in session.exec(select(EventLog).where(EventLog.project_id == "proj-root")))
 
 
@@ -337,7 +387,8 @@ async def test_kimi_switch_skips_channels_marked_quota_exhausted(root_context):
     # Volcengine is configured but freshly marked; the switch must fall back
     # to the official channel and persist that explicit selection.
     record_backend_status(session, "claude_code", "volcengine", "quota_exhausted")
-    assert await engine._auto_switch_kimi_provider(project, _KIMI_LIMIT_DETAIL) is True
+    observed = engine._backend_observation(project, "kimi_code")
+    assert await engine._auto_switch_quota(project, _KIMI_LIMIT_DETAIL, observed) is True
     context = session.get(Project, "proj-root").context
     assert engine.store.ensure("proj-root").provider == "claude_code"
     assert context[channel_context_key("claude_code")] == "deepseek"
@@ -355,7 +406,8 @@ async def test_kimi_quota_failure_without_usable_target_keeps_project_unchanged(
     project = session.get(Project, "proj-root")
     before_provider = engine.store.ensure("proj-root").provider
     before_context = dict(project.context or {})
-    assert await engine._auto_switch_kimi_provider(project, _KIMI_LIMIT_DETAIL) is False
+    observed = engine._backend_observation(project, "kimi_code")
+    assert await engine._auto_switch_quota(project, _KIMI_LIMIT_DETAIL, observed) is False
     assert engine.store.ensure("proj-root").provider == before_provider
     assert engine.store.ensure("proj-root").native_thread_id == "keep-kimi-thread"
     assert session.get(Project, "proj-root").context == before_context
@@ -381,10 +433,40 @@ async def test_quota_failure_auto_switches_channel_and_retries_turn(root_context
     assert result.status == "completed"
     assert runtime.run_turn.await_count == 2
     assert read_ds_selection(session.get(Project, "proj-root").context, "claude_code") == ("volcengine", "flash")
-    assert "lead_model_claude_code" not in session.get(Project, "proj-root").context
+    assert "lead_model_claude_code" not in project.context
+    assert "quota_failover" not in project.context
     assert engine.store.ensure("proj-root").native_thread_id is None
     assert any("quota" in (row.message or "").lower()
                for row in session.exec(select(EventLog).where(EventLog.project_id == "proj-root")))
+
+
+@pytest.mark.asyncio
+async def test_saved_channel_survives_legacy_return_marker_and_recovery(root_context, monkeypatch):
+    from mac_system.core.provider_status import record_backend_status
+
+    session, engine = root_context
+    engine.settings = settings()
+    project = session.get(Project, "proj-root")
+    project.context = write_ds_selection({
+        **project.context, "execution_provider": "claude_code",
+        "quota_failover": {
+            "original_provider": "claude_code", "temporary_provider": "claude_code",
+            "original_channel": "deepseek", "original_choice": "deepseek-pro",
+        },
+    }, "claude_code", "volcengine", "flash")
+    engine.store.ensure(project.id, provider="claude_code")
+    engine.store.set_native_thread(project.id, "working-thread")
+    record_backend_status(session, "claude_code", "deepseek", "ok")
+    session.expire_all()
+    runtime = AsyncMock(thread_id="working-thread", active_model="deepseek-v4-flash")
+    runtime.run_turn.return_value = TurnResult("working-thread", "turn-3", "completed", "完成", ())
+    monkeypatch.setattr(engine, "_root_thread", AsyncMock(return_value=runtime))
+    engine._turn_timings[project.id] = root._TurnTiming(scheduled=0.0, run_started=0.0)
+    progress = root._ProgressState(0.0, 0.0, project.updated_at, "")
+    await engine._run_with_failover(project, "继续", progress)
+    runtime.run_turn.assert_awaited_once()
+    assert read_ds_selection(project.context, "claude_code") == ("volcengine", "flash")
+    assert engine.store.ensure(project.id).native_thread_id == "working-thread"
 
 
 @pytest.mark.asyncio
@@ -398,17 +480,63 @@ async def test_quota_failure_without_alternative_keeps_project_unchanged(root_co
     session.add(project)
     session.commit()
     before = dict(project.context)
-    assert await engine._auto_switch_ds_channel(project, "402 Insufficient Balance") is False
+    observed = engine._backend_observation(project, "dsh")
+    assert await engine._auto_switch_quota(project, "402 Insufficient Balance", observed) is False
     assert engine.store.ensure("proj-root").native_thread_id == "keep-thread"
     assert session.get(Project, "proj-root").context == before
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["claude_code", "dsh"])
-async def test_ds_model_switch_rejects_busy_project(root_context, provider):
+async def test_ds_model_switch_saves_for_busy_project(root_context, provider):
     _, engine = root_context
     engine.settings = settings()
     engine.store.ensure("proj-root", provider=provider)
     engine.store.set_turn("proj-root", turn_id="active", status="running")
-    with pytest.raises(RuntimeError, match="仍在处理"):
-        await engine.set_lead_model("proj-root", "volcengine-flash")
+    await engine.set_lead_model("proj-root", "volcengine-flash")
+    row = engine.store.ensure("proj-root")
+    assert read_ds_selection(row.next_context({}), provider) == ("volcengine", "flash")
+    assert row.active_turn_id == "active"
+    assert read_ds_selection(engine.service.require_project("proj-root").context, provider) == (None, None)
+
+
+def test_provider_usage_window_exhaustion():
+    from mac_system.agents.ds_models import is_quota_failure
+    assert is_quota_failure("Request rejected (429) · You have exceeded the 5-hour usage quota.")
+    assert not is_quota_failure("Request rejected (429) · Please slow down.")
+
+
+@pytest.mark.asyncio
+async def test_saved_ds_choice_cannot_redirect_kimi_handoff_to_exhausted_channel(root_context):
+    from mac_system.core.provider_status import record_backend_status, unusable_backend
+
+    session, engine = root_context
+    engine.settings = settings(ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic",
+                               CLAUDE_MODEL="deepseek-v4-pro")
+    engine.store.ensure("proj-root", provider="kimi_code")
+    project = session.get(Project, "proj-root")
+    project.context = write_ds_selection(project.context, "claude_code", "volcengine", "flash")
+    record_backend_status(session, "claude_code", "deepseek", "quota_exhausted", model="deepseek-v4-pro")
+    record_backend_status(session, "claude_code", "volcengine", "quota_exhausted", model="deepseek-v4-flash")
+    observed = engine._backend_observation(project, "kimi_code")
+    assert await engine._auto_switch_quota(project, _KIMI_LIMIT_DETAIL, observed)
+    assert engine._backend_observation(project, "claude_code") == ("claude_code", "deepseek", "deepseek-v4-flash")
+    await engine.set_lead_provider(project.id, "claude_code")
+    assert unusable_backend(session, "claude_code", "deepseek", "deepseek-v4-pro")
+    assert unusable_backend(session, "claude_code", "volcengine", "deepseek-v4-flash")
+    await engine.set_lead_model(project.id, "volcengine-flash")
+    assert not unusable_backend(session, "claude_code", "volcengine", "deepseek-v4-flash")
+
+
+@pytest.mark.asyncio
+async def test_manual_dsh_default_preserves_block_on_named_models(root_context):
+    from mac_system.core.provider_status import record_backend_status, unusable_backend
+
+    session, engine = root_context
+    engine.settings = settings(DEEPSEEK_BASE_URL="https://ark.cn-beijing.volces.com/api/coding")
+    engine.store.ensure("proj-root", provider="codex")
+    record_backend_status(session, "dsh", "volcengine", "quota_exhausted")
+    await engine.set_lead_provider("proj-root", "dsh")
+    assert not unusable_backend(session, "dsh", "volcengine")
+    assert unusable_backend(session, "dsh", "volcengine", "deepseek-v4-flash")
+    assert unusable_backend(session, "dsh", "volcengine", "deepseek-v4-pro")

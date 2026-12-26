@@ -145,14 +145,13 @@ def test_explicit_provider_switch_rejects_active_turn(session):
 
 def test_terminal_turn_projection_overwrites_concurrent_event_session(session):
     store = RootSessionStore(session)
+    root = store.ensure("proj-1")
+    assert root.active_turn_id is None
     project = session.get(Project, "proj-1")
     assert project.execution_status == "idle"
 
     with Session(session.get_bind()) as event_session:
-        event_project = event_session.get(Project, "proj-1")
-        event_project.execution_status = "running"
-        event_session.add(event_project)
-        event_session.commit()
+        RootSessionStore(event_session).set_turn("proj-1", turn_id="native", status="running")
 
     # The owning Session still has the old idle value cached. The terminal
     # lifecycle boundary must nevertheless write idle over the event Session's
@@ -161,6 +160,8 @@ def test_terminal_turn_projection_overwrites_concurrent_event_session(session):
     session.expire_all()
 
     assert session.get(Project, "proj-1").execution_status == "idle"
+    assert root.active_turn_id is None and root.status == "idle"
+    assert store.switch_provider("proj-1", "kimi_code") == ("codex", "kimi_code")
 
 
 def test_service_restart_recovers_interrupted_native_turn(session):
@@ -720,3 +721,109 @@ def test_begin_turn_clears_queued_timestamp(session):
 
     assert session.get(Project, "proj-1").context.get("queued_user_request_ts") is None
     assert store.ensure("proj-1").last_user_request == "继续任务"
+
+
+def test_provider_metrics_match_provider_cloud_model_and_limit_each_route(session):
+    from datetime import datetime, timedelta
+
+    store = RootSessionStore(session)
+    root = store.ensure("proj-1")
+    route = ("codex", "openai", "gpt-5")
+    other = ("codex", "openai", "gpt-4")
+    samples = [route] * 21 + [other, ("codex", "azure", "gpt-5"),
+                              ("claude_code", "openai", "gpt-5"), ("codex", None, "gpt-5")]
+    for i, (provider, cloud, model) in enumerate(samples):
+        when = datetime(2026, 1, 1) + timedelta(seconds=i)
+        session.add(AgentSession(
+            id=str(i), task_name=str(i), project_id="proj-1", root_agent_session_id=root.id,
+            provider=provider, access="read_only", objective="task", status="completed",
+            created_at=when, updated_at=when + timedelta(seconds=10),
+            result={"cloud": cloud, "model": model, "tool_calls": [{}],
+                    "cost": {"estimated_cost_usd": 0 if i == 20 else 1}},
+        ))
+    session.commit()
+
+    missing = ("codex", "openai", "missing")
+    metrics = store.provider_metrics({route, other, missing})
+    assert metrics[route]["sample_count"] == metrics[route]["completed_count"] == 20
+    assert metrics[route]["average_cost_usd"] == 0.95
+    assert metrics[route]["cost_sample_count"] == 20
+    assert metrics[route]["average_tool_calls"] == 1
+    assert metrics[route]["average_duration_seconds"] == 10
+    assert metrics[other]["sample_count"] == 1
+    assert metrics[missing] == {"sample_count": 0}
+
+
+def test_provider_metrics_separates_task_completion_execution_and_unknown_cost(session):
+    store = RootSessionStore(session)
+    root = store.ensure("proj-1")
+    common = dict(
+        project_id="proj-1", root_agent_session_id=root.id, provider="kimi",
+        access="write", objective="task",
+    )
+    rows = [
+        AgentSession(id="delivered-bad", task_name="delivered-bad", status="conflict",
+            result={"cloud": "openrouter", "model": "m", "execution_success": True}, **common),
+        AgentSession(id="task-done", task_name="task-done", status="completed",
+            result={"cloud": "openrouter", "model": "m", "execution_success": True,
+                    "cost": {"estimated_cost_usd": 0}}, **common),
+        AgentSession(id="unknown-cost", task_name="unknown-cost", status="failed",
+            result={"cloud": "openrouter", "model": "m"}, **common),
+        AgentSession(id="no-channel", task_name="no-channel", status="completed",
+            result={"model": "m", "execution_success": True}, **common),
+    ]
+    session.add_all(rows)
+    session.commit()
+
+    route = ("kimi", "openrouter", "m")
+    metric = store.provider_metrics({route})[route]
+    assert metric["sample_count"] == 3
+    assert metric["completed_count"] == 1
+    assert metric["execution_completed_count"] == 2
+    assert metric["average_cost_usd"] == 0
+    assert metric["cost_sample_count"] == 1
+
+
+@pytest.mark.parametrize("phase", [
+    "idle", "running", "started", "stopped", "reset", "rebound", "unbound",
+])
+def test_queued_user_choice_crash_recovery(session, phase):
+    store = RootSessionStore(session)
+    service = ProjectService(session)
+    project = session.get(Project, "proj-1")
+    root = store.ensure(project.id)
+    if phase != "unbound":
+        store.set_native_thread(project.id, "thread")
+    if phase == "running":
+        store.begin_turn(project.id, user_request="原任务")
+        store.set_turn(project.id, turn_id="turn", status="running")
+    decision = service.create_project_decision(
+        project.id, request_item_id="report:answer", native_turn_id="previous", question="是否校准？",
+        options=[{"label": "校准", "action": "execute"}], decision="校准建议", rationale="", impact="",
+        reversible=True, confidence="high", answer_payload={}, context_refs=[], actor_model="owner",
+        status="requires_user", decision_type="advice",
+    )
+    request = "用户选择：校准"
+    choice = service.claim_owner_choice(decision.id, "校准", "user", "feishu", execution_request=request)
+    assert choice.execution_status == "user_queued"
+    assert not service.claim_owner_choice(decision.id, "校准", "user", "wechat", execution_request=request)
+    if phase == "started":
+        store.begin_turn(project.id, user_request="我选择：校准", parent_decision_id=decision.id)
+    elif phase == "stopped":
+        service.cancel_queued_user_choices(project.id)
+    elif phase == "reset":
+        project.context = {"runtime_reset_required": True}
+    elif phase == "rebound":
+        project.feishu_chat_id = "another"
+    session.commit()
+    with Session(session.get_bind()) as reopened:
+        for _ in range(2):
+            recover_interrupted_native_turns(reopened)
+            root = RootSessionStore(reopened).ensure("proj-1")
+            assert (root.last_user_request or "").count(request) == int(phase in {"idle", "running", "unbound"})
+            assert root.restart_recovery_pending == (phase in {"idle", "running", "started"})
+            if phase == "unbound":
+                assert reopened.get(Project, "proj-1").context["queued_user_request_ts"]
+            if phase == "running":
+                assert "原任务" in root.last_user_request
+            assert "queued_user_input" not in reopened.get(ProjectDecision, decision.id).answer_payload

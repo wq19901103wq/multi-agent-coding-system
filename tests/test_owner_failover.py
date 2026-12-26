@@ -1,16 +1,21 @@
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from sqlmodel import select
 
-from mac_system.agents.root_runtime import AgentEvent, AppServerProtocolError, TurnResult
+from mac_system.agents.codex_runtime import AppServerProtocolError
+from mac_system.agents import owner_adapters
+from mac_system.agents.root_runtime import AgentEvent, TurnResult
 from mac_system.config import Settings
 from mac_system.core.project_owner import (
-    ProjectOwner, ProjectOwnerRuntimeContext, ProjectOwnerRuntimeRegistry, _KimiOwnerThread,
+    ProjectOwner, ProjectOwnerRuntimeContext, ProjectOwnerRuntimeRegistry, default_project_owner_runtime_registry,
 )
-from mac_system.models import EventLog, NotificationOutbox
+from mac_system.core.provider_status import record_backend_status, unusable_backend
+from mac_system.core.root_agent import RootAgentEngine
+from mac_system.models import BackendStatus, EventLog, NotificationOutbox
 from tests.test_project_owner import owner_context, _question
 
 
@@ -24,11 +29,13 @@ def owner_takeover(owner_context):
     control = {'error': AppServerProtocolError('connection failed'), 'stage': 'run',
                'close_error': False, 'backup_error': False, 'invalid': False}
     decision = dict(outcome='defer', decision='', rationale='缺少用户依据',
+                    importance='unknown', wrong_choice_cost='unknown',
                     impact='保留原问题', reversible=False, confidence='low', answers=[])
 
     class Runtime:
         def __init__(self, provider, context):
-            self.provider = self.active_model = provider
+            self.provider = provider
+            self.active_model = context.model or provider
             self.thread_id = provider + '-owner'
             calls.append((provider, 'build'))
 
@@ -39,6 +46,8 @@ def owner_takeover(owner_context):
 
         async def run_turn(self, text, *, output_schema=None):
             calls.append((self.provider, 'run'))
+            if self.provider == 'codex' and control['stage'] == 'hang':
+                await asyncio.Event().wait()
             if self.provider == 'codex' and control['stage'] == 'run':
                 if isinstance(control['error'], Exception):
                     raise control['error']
@@ -72,6 +81,7 @@ def owner_multi_provider(owner_context):
     calls = []
     failing = {'codex', 'claude_code'}
     decision = dict(outcome='defer', decision='', rationale='缺少用户依据',
+                    importance='unknown', wrong_choice_cost='unknown',
                     impact='保留原问题', reversible=False, confidence='low', answers=[])
 
     class Runtime:
@@ -166,6 +176,117 @@ async def test_owner_failover_never_loops_or_ignores_cancellation(owner_takeover
 
 
 @pytest.mark.asyncio
+async def test_owner_hung_primary_leaves_backup_time_in_the_same_budget(owner_takeover, monkeypatch):
+    from mac_system.core import project_owner
+    owner, project, calls, control = owner_takeover
+    control["stage"] = "hang"
+    owner.settings.agent_timeout_seconds = 600
+    elapsed = 0
+    timeouts = []
+    wait_for = asyncio.wait_for
+
+    async def scaled(coro, *, timeout):
+        nonlocal elapsed
+        timeouts.append(timeout)
+        try:
+            return await wait_for(coro, 0.02)
+        except asyncio.TimeoutError:
+            elapsed += timeout
+            raise
+
+    monkeypatch.setattr(project_owner, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(project_owner.asyncio, "wait_for", scaled)
+    result = await owner.decide(project, [_question()])
+    assert result.outcome == "defer"
+    assert timeouts == [300, 300]
+    assert calls.index(("codex", "close")) < calls.index(("kimi_code", "build"))
+    assert calls.count(("kimi_code", "run")) == 1
+
+
+@pytest.mark.asyncio
+async def test_owner_keeps_sol_after_project_astra_restores_shared_quota(owner_context, monkeypatch):
+    service, project, _ = owner_context
+    settings = Settings(PROJECT_LEAD_FAILOVER_PROVIDER="", PROJECT_OWNER_PROVIDER="codex")
+    sol, astra = "gpt-6.2-sol", "gpt-6.3-astra"
+    project.context = {"execution_provider": "codex"}
+    record_backend_status(service.session, "codex", None, "quota_exhausted", "usage limit", model=sol)
+    lead = RootAgentEngine(service.session, Mock(), settings)
+    await lead.set_lead_model(project.id, astra)
+    assert unusable_backend(service.session, "codex", None, sol)
+    assert not unusable_backend(service.session, "codex", None, astra)
+    record_backend_status(service.session, "codex", None, "ok", model=astra)
+    starts = []
+
+    class ReviewThread:
+        def __init__(self, **kwargs):
+            self.active_model = kwargs["thread_config"]["model"]
+            assert kwargs["ephemeral"] and kwargs["sandbox"] == "read-only"
+            assert kwargs["approval_policy"] == "never"
+            starts.append(self.active_model)
+
+        async def create_thread(self):
+            return "isolated-thread"
+
+        async def run_turn(self, text, *, output_schema):
+            return TurnResult("isolated-thread", "review", "completed", json.dumps({
+                "outcome": "advise", "decision": "交付已完成", "rationale": "结果已送达",
+                "impact": "无后续工作", "reversible": True, "confidence": "high",
+                "answers": [], "continue_execution": False, "preference_observations": [],
+                "project_policy_observations": [], "user_options": [
+                    {"label": "记录结果", "description": "保留本次核对结果", "action": "record_only"}
+                ],
+            }), ())
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", ReviewThread)
+    owner = ProjectOwner(service, settings)
+    result = await owner.review_report(project, title="完成", content="已核对", user_request="核对一下")
+    assert starts == [sol] and result.model == sol
+    assert project.context["lead_model"] == astra
+    assert service.session.get(BackendStatus, f"codex:{astra}").status == "ok"
+    assert not unusable_backend(service.session, "codex", None, sol)
+    assert not unusable_backend(service.session, "codex", None, astra)
+
+    record_backend_status(service.session, "codex", None, "quota_exhausted", "usage limit", model=astra)
+    with pytest.raises(RuntimeError, match="账户级.*未发起"):
+        await owner.review_report(project, title="另一次", content="已核对", user_request="再核对")
+    assert starts == [sol]
+
+
+@pytest.mark.asyncio
+async def test_owner_keeps_terminal_quota_code_when_message_is_generic(owner_takeover):
+    owner, project, calls, control = owner_takeover
+    project.context = {"execution_provider": "codex", "lead_model": "gpt-6.3-astra"}
+    control["error"] = "usageLimitExceeded"
+    await owner.decide(project, [_question()])
+    mark = unusable_backend(owner.service.session, "codex", None, "gpt-6.3-astra")
+    assert mark and "usageLimitExceeded" in mark.detail
+    assert mark.id == "codex"
+    assert unusable_backend(owner.service.session, "codex", None, "gpt-6.2-sol")
+    assert calls.count(("kimi_code", "run")) == 1
+
+
+@pytest.mark.asyncio
+async def test_owner_transient_failure_never_blocks_codex(owner_takeover):
+    owner, project, _, control = owner_takeover
+    control["error"] = AppServerProtocolError("HTTP 429 Please slow down")
+    await owner.decide(project, [_question()])
+    assert not unusable_backend(owner.service.session, "codex", None, "gpt-6.2-sol")
+
+
+@pytest.mark.asyncio
+async def test_quota_mark_skips_owner_start_and_preserves_one_handoff(owner_takeover):
+    owner, project, calls, _ = owner_takeover
+    record_backend_status(owner.service.session, "codex", None, "quota_exhausted", model="gpt-6.2-sol")
+    result = await owner.decide(project, [_question()])
+    assert result.outcome == "defer"
+    assert [name for name, action in calls if action == "build"] == ["kimi_code"]
+    assert len(owner.service.session.exec(select(NotificationOutbox)).all()) == 1
+
+
+@pytest.mark.asyncio
 async def test_kimi_owner_invalid_schema_gets_bounded_correction(owner_takeover):
     owner, project, calls, control = owner_takeover
     control['invalid'] = True
@@ -239,7 +360,7 @@ async def test_kimi_owner_uses_empty_native_tools_and_explicit_empty_mcp(tmp_pat
         return process
 
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
-    runtime = _KimiOwnerThread(ProjectOwnerRuntimeContext(
+    runtime = default_project_owner_runtime_registry().create("kimi_code", ProjectOwnerRuntimeContext(
         settings=Settings(), owner_dir=tmp_path, tools=[], event_handler=lambda event: None,
     ))
     spec_dir = Path(runtime.agent_file).parent
@@ -261,3 +382,33 @@ async def test_kimi_owner_uses_empty_native_tools_and_explicit_empty_mcp(tmp_pat
     finally:
         await runtime.close()
     assert not spec_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_weekly_quota_hands_approval_to_backup_and_skips_exhausted_owner(owner_multi_provider, monkeypatch):
+    owner, project, calls, failing = owner_multi_provider
+    owner.settings.claude_model = "requested-flash"
+    owner.settings.anthropic_base_url = "https://ark.cn-beijing.volces.com/api/coding"
+    project.context = {"execution_provider": "claude_code"}
+    create = owner.runtime_registry.create
+
+    def runtime(provider, context):
+        value = create(provider, context)
+        if provider == "claude_code":
+            async def run(*args, **kwargs):
+                value.active_model = "dated-flash"
+                return TurnResult(value.thread_id, "turn", "failed", None, (
+                    AgentEvent("turn/completed", value.thread_id, "turn", {"turn": {"error": {
+                        "message": "API Error: Request rejected (429) · You have exceeded the weekly usage quota."
+                    }}}),
+                ))
+            value.run_turn = run
+        return value
+
+    monkeypatch.setattr(owner.runtime_registry, "create", runtime)
+    for _ in range(2):
+        assert (await owner.decide(project, [_question()])).outcome == "defer"
+    assert unusable_backend(owner.service.session, "claude_code", "volcengine", "requested-flash")
+    assert calls.count(("claude_code", "build")) == 1
+    assert calls.count(("kimi_code", "run")) == 2
+    assert calls.index(("claude_code", "close")) < calls.index(("kimi_code", "build"))

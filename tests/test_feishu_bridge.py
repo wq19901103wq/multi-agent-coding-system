@@ -8,6 +8,7 @@ from datetime import datetime
 import httpx
 import pytest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from mac_system.feishu import bridge as bridge_module
 from mac_system.feishu.bridge import FeishuBridge
@@ -20,6 +21,18 @@ from mac_system.feishu.ws_client import (
     _cap_sdk_reconnect_delay,
     _card_action_audit_detail,
 )
+
+
+@pytest.mark.asyncio
+async def test_urgent_app_only_targets_existing_message_and_rejects_invalid_recipient():
+    request = AsyncMock(return_value={"data": {"invalid_user_id_list": ["ou-owner"]}})
+    with pytest.raises(bridge_module.FeishuBridgeError):
+        await FeishuBridge.urgent_app(SimpleNamespace(_request=request), "om-card", "ou-owner")
+    request.assert_awaited_once_with(
+        "PATCH", "/open-apis/im/v1/messages/om-card/urgent_app",
+        params={"user_id_type": "open_id"}, json_data={"user_id_list": ["ou-owner"]},
+        max_retries=1,
+    )
 
 
 class _TokenResponse:

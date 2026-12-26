@@ -109,46 +109,10 @@ def _append_owner_review(
     decision_id = str(owner_review.get("decision_id") or "").strip()
     chat_id = owner_review.get("chat_id")
     chat_type = str(owner_review.get("chat_type") or "p2p")
-    visible_options = [
-        {
-            "label": str(item.get("label") or "").strip()[:80],
-            "description": str(item.get("description") or "").strip()[:240],
-        }
-        for item in (owner_review.get("options") or [])
-        if isinstance(item, dict) and str(item.get("label") or "").strip()
-    ]
-    if outcome in {"advise", "require_user"} and decision_id and visible_options:
-        for index, option in enumerate(visible_options):
-            if option["description"]:
-                elements.append(
-                    {
-                        "tag": "markdown",
-                        "content": (
-                            f"**{format_card_markdown(option['label'])}**："
-                            f"{format_card_markdown(option['description'])}"
-                        ),
-                    }
-                )
-            elements.append(
-                {
-                    "tag": "button",
-                    "text": _plain_text(option["label"]),
-                    "type": "primary_filled" if index == 0 else "default",
-                    "behaviors": [
-                        {
-                            "type": "callback",
-                            "value": {
-                                "approval_id": decision_id,
-                                "decision_id": decision_id,
-                                "action": "select_owner_option",
-                                "option_key": option["label"],
-                                "chat_id": chat_id,
-                                "chat_type": chat_type,
-                            },
-                        }
-                    ],
-                }
-            )
+    if outcome in {"advise", "require_user"} and decision_id:
+        _append_owner_options(elements, owner_review.get("options"), decision_id, chat_id, chat_type)
+    elif outcome == "resolved_by_user":
+        elements.append({"tag": "markdown", "content": _owner_choice_receipt(owner_review.get("execution_status"))})
     if (
         outcome == "decide"
         and decision_id
@@ -175,6 +139,49 @@ def _append_owner_review(
         )
 
 
+def _owner_choice_receipt(execution_status: str | None) -> str:
+    if execution_status in {"user_queued", "submitted"}:
+        return "已提交执行"
+    if execution_status == "not_applicable":
+        return "仅记录了你的选择，未启动新任务"
+    return "已收到你的选择"
+
+
+def _append_owner_options(elements, options, decision_id, chat_id, chat_type):
+    first = True
+    for item in options or ():
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()[:80]
+        if not label:
+            continue
+        description = str(item.get("description") or "").strip()[:240]
+        if description:
+            elements.append({
+                "tag": "markdown",
+                "content": f"**{format_card_markdown(label)}**：{format_card_markdown(description)}",
+            })
+        # Keep the original option key for callbacks from either channel.
+        prefix = {"execute": "执行 · ", "record_only": "仅记录 · "}.get(item.get("action"), "")
+        elements.append({
+            "tag": "button",
+            "text": _plain_text(prefix + label),
+            "type": "primary_filled" if first else "default",
+            "behaviors": [{
+                "type": "callback",
+                "value": {
+                    "approval_id": decision_id,
+                    "decision_id": decision_id,
+                    "action": "select_owner_option",
+                    "option_key": label,
+                    "chat_id": chat_id,
+                    "chat_type": chat_type,
+                },
+            }],
+        })
+        first = False
+
+
 def build_project_decision_card(
     decision_id: str,
     *,
@@ -195,6 +202,8 @@ def build_project_decision_card(
     details_expanded: bool = False,
     execution_status: str = "not_applicable",
     execution_rounds: int = 0,
+    via_wechat: bool = False,
+    jev_hint: dict | None = None,
 ) -> dict[str, Any]:
     """Render one durable, non-blocking AI Project Owner decision.
 
@@ -209,7 +218,7 @@ def build_project_decision_card(
         "awaiting_adjustment": "等待你说明要怎么调整",
         "adjustment_requested": "已收到你的调整要求",
         "application_failed": "决定未能应用，已改为询问你",
-        "resolved_by_user": "已按你的选择继续",
+        "resolved_by_user": _owner_choice_receipt(execution_status),
         "expired": "原问题已经失效",
         "superseded": "这项决定已被后续决定替代",
         "advice": "这是一条建议，等待你的选择",
@@ -278,50 +287,17 @@ def build_project_decision_card(
             _progress_panel("···", evidence_rows, expanded=details_expanded)
         )
 
-    visible_options = [
-        {
-            "label": str(item.get("label") or "").strip()[:80],
-            "description": str(item.get("description") or "").strip()[:240],
-        }
-        for item in (options or [])
-        if isinstance(item, dict) and str(item.get("label") or "").strip()
-    ]
-    if status in {"requires_user", "advice"} and visible_options:
+    if status in {"requires_user", "advice"} and options:
         elements.append({"tag": "hr"})
-        elements.append(
-            {"tag": "markdown", "content": "**请选择一项**"}
-        )
-        for index, option in enumerate(visible_options):
-            if option["description"]:
-                elements.append(
-                    {
-                        "tag": "markdown",
-                        "content": (
-                            f"**{format_card_markdown(option['label'])}**："
-                            f"{format_card_markdown(option['description'])}"
-                        ),
-                    }
-                )
-            elements.append(
-                {
-                    "tag": "button",
-                    "text": _plain_text(option["label"]),
-                    "type": "primary_filled" if index == 0 else "default",
-                    "behaviors": [
-                        {
-                            "type": "callback",
-                            "value": {
-                                "approval_id": decision_id,
-                                "decision_id": decision_id,
-                                "action": "select_owner_option",
-                                "option_key": option["label"],
-                                "chat_id": chat_id,
-                                "chat_type": chat_type,
-                            },
-                        }
-                    ],
-                }
-            )
+        if status == "advice" and jev_hint:
+            index = jev_hint["option"]
+            label = format_card_markdown(options[index - 1]["label"])
+            elements.append({
+                "tag": "markdown",
+                "content": f"**JEV 偏好预测** · 第 {index} 项 {label}（偏好分 {jev_hint['probability']:.1%}）",
+            })
+        elements.append({"tag": "markdown", "content": "**请选择一项**"})
+        _append_owner_options(elements, options, decision_id, chat_id, chat_type)
 
     agent_rows = [
         f"Project Owner{f' · {actor_model}' if actor_model else ' · 模型未报告'}"
@@ -359,17 +335,18 @@ def build_project_decision_card(
                 ],
             }
         )
+    summary_label = {
+        "advice": "AI 建议",
+        "requires_user": "需要你选择",
+        "resolved_by_user": status_text,
+    }.get(status, "AI 已替你决定")
     summary = re.sub(
         r"\s+",
         " ",
         re.sub(
             r"[`*_#>\[\]]",
             "",
-            (
-                f"{project_name} "
-                f"{'AI 建议' if status == 'advice' else '需要你选择' if status == 'requires_user' else '你的选择' if status == 'resolved_by_user' else 'AI 已替你决定'} "
-                f"{decision}"
-            ),
+            f"{project_name} {summary_label} {decision}",
         ),
     ).strip()[:500]
     return {
@@ -381,7 +358,7 @@ def build_project_decision_card(
                 if status == "advice"
                 else "需要你选择"
                 if status == "requires_user"
-                else "你的选择"
+                else ("微信已作答" if via_wechat else "你的选择")
                 if status == "resolved_by_user"
                 else "AI 决策记录"
             ),
@@ -517,6 +494,7 @@ def build_progress_card(
     title: str,
     current: str,
     *,
+    summary_prefix: str = "",
     steps: list[str] | None = None,
     activities: list[str] | None = None,
     hidden_steps: list[str] | None = None,
@@ -604,7 +582,8 @@ def build_progress_card(
             )
     _append_secondary_sections(elements, footer=footer, details=details)
     summary = re.sub(r"[`*_#>\[\]]", "", f"{title}\n{current}")
-    summary = re.sub(r"\s+", " ", summary).strip()[:500]
+    # The prefix is plain text. Preserve model IDs even when they contain underscores.
+    summary = re.sub(r"\s+", " ", f"{summary_prefix} {summary}").strip()[:500]
     return {
         "schema": "2.0",
         "config": {
@@ -729,12 +708,16 @@ def build_question_batch_card(
     inline_free_text_question_id: str | None = None,
     owner_decision: dict[str, Any] | None = None,
     owner_reviewing: bool = False,
+    via_wechat: bool = False,
+    checking_policy: bool = False,
+    executor_label: str | None = None,
 ) -> dict[str, Any]:
     """Render Codex `request_user_input` as a state-synchronized card."""
 
     selected_options = selected_options or {}
     submitted_answers = submitted_answers or {}
     is_native_approval = stage == "native_approval"
+    executor = executor_label or (agent if agent in {"Claude Code", "Kimi", "DeepSeek Harness"} else "Codex")
     is_submitted = bool(submitted_answers)
     all_submitted = is_submitted and all(
         (question.get("question_id") or question.get("db_id") or "")
@@ -849,7 +832,7 @@ def build_question_batch_card(
                 {
                     "tag": "markdown",
                     "content": (
-                        f"项目：{_compact_label(project_name)} · 执行：Codex"
+                        f"项目：{_compact_label(project_name)} · 执行：{executor}"
                     ),
                     "text_size": "notation",
                 }
@@ -890,7 +873,13 @@ def build_question_batch_card(
             {"tag": "markdown", "content": f"**影响说明**：{impact}"}
         )
     if not is_submitted:
-        if owner_reviewing:
+        if checking_policy:
+            notice = (
+                "正在本地核对项目授权，无需调用模型。" if owner_reviewing else
+                "项目授权有效时自动处理，无需操作。若授权已失效，请在本卡提交选择。"
+            )
+            elements.append({"tag": "markdown", "content": notice})
+        elif owner_reviewing:
             elements.append(
                 {
                     "tag": "markdown",
@@ -930,7 +919,10 @@ def build_question_batch_card(
         reason = str(question.get("reason") or "")
         if reason:
             text += f"\n{reason}"
-        if is_question_submitted:
+        if via_wechat and is_question_submitted:
+            text += f"\n**已通过微信选择** · {format_card_markdown(str(final_answer))}"
+            options = []
+        elif is_question_submitted:
             text += f"\n已提交：{final_answer}"
         elif selected:
             text += f"\n已选：{selected}"
@@ -1064,11 +1056,11 @@ def build_question_batch_card(
     # or ``root_agent`` into the card header.
     del agent, stage
     title = (
-        "已提交"
+        ("微信已作答" if via_wechat else "已提交")
         if all_submitted
         else (
-            "Owner 审阅中"
-            if owner_reviewing
+            ("自动审批中" if owner_reviewing else "操作审批") if checking_policy
+            else "Owner 审阅中" if owner_reviewing
             else f"需要确认 {len(questions)} 个问题"
         )
     )
@@ -1076,7 +1068,7 @@ def build_question_batch_card(
         elements.append(
             {
                 "tag": "markdown",
-                "content": f"项目：{_compact_label(project_name)} · 执行：Codex",
+                "content": f"项目：{_compact_label(project_name)} · 执行：{executor}",
                 "text_size": "notation",
             }
         )
@@ -1087,4 +1079,6 @@ def build_question_batch_card(
             "green" if all_submitted else ("blue" if owner_reviewing else "orange"),
         ),
     }
+    if via_wechat and all_submitted:
+        card["config"]["summary"] = {"content": ("微信已作答 · " + "、".join(submitted_answers.values()))[:500]}
     return {"schema": "2.0", **card, "body": {"elements": elements}}

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 
@@ -15,13 +16,13 @@ from mac_system.agents.runtime import (
 from mac_system.config import load_agent_config
 
 
-def test_configured_external_codex_uses_sol(tmp_path):
+def test_configured_external_codex_uses_luna(tmp_path):
     config = load_agent_config(Path(__file__).resolve().parents[1] / "agent_config.json")
     runtime = CodexRuntime(Path("/usr/bin/codex"), config["runtimes"]["codex"]["model"])
 
     command = runtime.build_command("read-only check", tmp_path, ["Read"])
 
-    assert command[command.index("--model") + 1] == "gpt-6.1-sol"
+    assert command[command.index("--model") + 1] == "gpt-6-luna"
 
 
 def test_optional_nulls_are_omitted_without_changing_required_values():
@@ -36,6 +37,43 @@ def test_optional_nulls_are_omitted_without_changing_required_values():
     assert normalize_optional_nulls(
         {"required": None, "optional": None}, schema
     ) == {"required": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer", [True, False])
+@pytest.mark.parametrize("shell", [True, False])
+async def test_claude_mcp_grants_only_callers_tools(tmp_path, monkeypatch, writer, shell):
+    runtime = ClaudeCodeRuntime(Path("claude"))
+    endpoint = {"headers": [{"value": "Bearer private-test-value"}], "url": "http://local.test"}
+
+    if shell:
+        endpoint["verify_shell"] = True
+
+    async def capture(*args, **kwargs):
+        assert "--dangerously-skip-permissions" not in args
+        assert args[args.index("--tools") + 1] == "Read"
+        assert args[args.index("--permission-mode") + 1] == "dontAsk"
+        assert "--strict-mcp-config" in args
+        expected = {"Read", "mcp__mac__list_agents", "mcp__mac__delegate_tasks"}
+        if shell:
+            expected.add("mcp__mac__verify_shell")
+        if writer:
+            expected.add("mcp__mac__write_file")
+        assert set(args[args.index("--allowedTools") + 1].split(",")) == expected
+        assert "private-test-value" not in " ".join(args)
+        assert kwargs["env"]["MAC_MCP_TOKEN"] == "private-test-value"
+        raise RuntimeError("command captured")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+
+    async def invoke(tools):
+        await runtime._run_session("external", "task", tmp_path / "s", tmp_path, None, tools, [], 30,
+                                   mcp_endpoint=endpoint)
+
+    with pytest.raises(ValueError, match="permissions"):
+        await invoke([])
+    with pytest.raises(RuntimeError, match="command captured"):
+        await invoke(["Read", "Edit", "Write", "Bash"] if writer else ["Read"])
 
 
 def test_claude_command_is_isolated_and_capability_scoped():
@@ -94,10 +132,17 @@ def test_kimi_command_and_event_parser():
 def test_kimi_tool_preface_is_not_a_final_answer():
     runtime = KimiCodeRuntime(Path('kimi'))
     final, tools, _, _ = runtime.parse_events([json.dumps({
-        'role': 'assistant', 'content': [{'type': 'text', 'text': 'I will read it'}],
+        'role': 'assistant', 'content': 'I will read it',
         'tool_calls': [{'id': 'read-1', 'function': {'name': 'ReadFile', 'arguments': '{}'}}],
     })])
     assert not final and tools
+    assert runtime.parse_events(['{"role":"assistant","content":"done"}'])[0] == "done"
+    _, calls, _, _ = runtime.parse_events([json.dumps({
+        'role': 'assistant', 'content': None,
+        'tool_calls': [{'function': {'name': 'write_file', 'arguments': {
+            'path': 'file', 'content': 'private', 'old_text': 'original'}}}],
+    })])
+    assert calls[0]["input"] == {"path": "file", "content_length": 7}
 
 
 def test_pi_is_ephemeral_and_capability_scoped():
@@ -294,3 +339,177 @@ async def test_fake_runtime_is_deterministic(tmp_path):
     )
     assert result.success
     assert result.output_json["reply"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_verification_shell_bounds_and_unavailable(tmp_path, monkeypatch):
+    from mac_system.agents import verification_shell as shell
+
+    if shell.AVAILABLE:
+        data = await shell.verify_shell(tmp_path, "python3 -c 'print(40000 * chr(97))'; exit 9", 10)
+        assert data["truncated"] and len(data["output"]) <= 32768 and data["exit_code"] == 9
+        with pytest.raises(ValueError, match="deadline"):
+            await shell.verify_shell(tmp_path, "sleep 10", 0.2)
+    monkeypatch.setattr(shell, "AVAILABLE", False)
+    with pytest.raises(ValueError, match="unavailable"):
+        await shell.verify_shell(tmp_path, "echo bad > bad", 1)
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize(("module", "name"), [
+    ("codex_worker", "CodexRuntime"),
+    ("claude_worker", "ClaudeCodeRuntime"),
+    ("pi_worker", "PiRuntime"),
+    ("kimi_worker", "KimiCodeRuntime"),
+])
+def test_worker_imports_before_runtime_and_keeps_legacy_import(module, name):
+    import subprocess
+    import sys
+
+    # Use fresh interpreters to exercise each possible first import.
+    code = (
+        f"from mac_system.agents.{module} import {name} as worker\n"
+        "from mac_system.agents import runtime\n"
+        f"assert runtime.{name} is worker\n"
+        "assert issubclass(worker, runtime.AgentRuntime)\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_shared_worker_result_helpers(tmp_path):
+    from mac_system.agents.runtime import parse_json_output, scan_output_files, strip_ansi
+
+    for text in ('{"ok": true}', 'noise\n{"ok": true}\n', '```json\n{"ok": true}\n```',
+                 json.dumps({"type": "result", "result": '{"ok": true}'})):
+        assert parse_json_output(text) == {"ok": True}
+    assert parse_json_output("not json") is None
+    assert strip_ansi("\x1b[31mmessage\x1b[0m") == "message"
+    for folder in (".git", ".mac", "output"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "report").touch()
+    assert scan_output_files(tmp_path) == [Path("output/report")]
+
+
+def test_claude_worker_helpers_are_compatible():
+    from mac_system.agents.claude_worker import (
+        api_failure_metadata, extract_api_error, extract_cost_info,
+    )
+
+    base = ClaudeCodeRuntime(Path("claude"), claude_model="model")
+    assert base.provider_for("external") == "claude_code"
+    env = base._env()
+    assert env["BASH_DEFAULT_TIMEOUT_MS"] == "180000"
+    assert env["MAC_TOOL_TOTAL_TIMEOUT_MS"] == "900000"
+    command = base.build_command(
+        task_prompt="objective",
+        system_prompt_file=Path("/tmp/system.md"),
+        worktree=Path("/tmp/workspace"),
+        output_schema=Path("/tmp/result.json"),
+        allowed_tools=["Read"],
+        readonly_dirs=[Path("/tmp/reference")],
+    )
+    assert command[0] == str(Path("claude"))
+    assert command[command.index("--setting-sources") + 1] == ""
+    assert command[command.index("--allowedTools") + 1] == "Read"
+    assert command[command.index("--json-schema") + 1] == "/tmp/result.json"
+
+    runtime = ClaudeCodeRuntime(Path("claude"))
+
+    # API error extraction, including the appended status and JSON unwrap.
+    event = {
+        "is_error": True,
+        "result": "API Error: 402 Insufficient Balance",
+        "api_error_status": 402,
+    }
+    # Status is already present in the message, so it must not be duplicated.
+    assert extract_api_error(event) == "API Error: 402 Insufficient Balance"
+    assert runtime._extract_api_error(event) == extract_api_error(event)
+
+    status_appended = {
+        "is_error": True,
+        "result": "API Error: rate limited",
+        "api_error_status": 429,
+    }
+    assert extract_api_error(status_appended) == "API Error: rate limited (status=429)"
+
+    wrapped = {"is_error": True, "result": json.dumps(
+        {"result": "API Error: 429 rate limit"})}
+    assert extract_api_error(wrapped) == "API Error: 429 rate limit"
+    assert extract_api_error({"is_error": False, "result": "ok"}) is None
+    assert extract_api_error(None) is None
+    assert extract_api_error("not a dict") is None
+
+    # Failure metadata classification without product-name routing.
+    assert api_failure_metadata({"api_error_status": 429}, "rate limited")["retryable"] is True
+    assert api_failure_metadata({"api_error_status": 402}, "Insufficient Balance")["retryable"] is False
+    assert api_failure_metadata({}, "API Error: 503 Service Unavailable") == {
+        "domain": "upstream_api",
+        "status_code": 503,
+        "retryable": True,
+        "suggested_resolver": "root_agent",
+    }
+    assert api_failure_metadata({}, "downstream")["retryable"] is True
+    assert runtime._api_failure_metadata({"api_error_status": 500}, "boom") == api_failure_metadata(
+        {"api_error_status": 500}, "boom"
+    )
+
+    # Cost extraction from a stream-json result event and legacy text.
+    cost_event = {
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "total_cost_usd": 0.03,
+        "modelUsage": {"id": "model"},
+    }
+    assert extract_cost_info(cost_event) == {
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "total_tokens": 15,
+        "estimated_cost_usd": 0.03,
+        "model_usage": {"id": "model"},
+    }
+    assert runtime._extract_cost_info(cost_event) == extract_cost_info(cost_event)
+    assert extract_cost_info("input tokens: 10 output tokens: 5 estimated cost: $0.02") == {
+        "input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+        "estimated_cost_usd": 0.02,
+    }
+    assert extract_cost_info(None) is None
+    assert extract_cost_info("no usage here") is None
+
+
+@pytest.mark.parametrize("provider", ["pi", "kimi_code"])
+def test_worker_resumes_only_its_own_session(provider, tmp_path, monkeypatch):
+    import hashlib
+    from uuid import uuid4
+    from mac_system.agents.runtime import WorkerSession
+
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    worker = PiRuntime(Path("pi")) if provider == "pi" else KimiCodeRuntime(Path("kimi"))
+    env = {"KIMI_SHARE_DIR": str(tmp_path / "kimi-test")}
+    recorded = []
+    first = WorkerSession(None, recorded.append, "task")
+    cmd = worker.build_command("work", tmp_path, [])
+    worker._configure_worker_session(cmd, first, env)
+    cwd = first.private_directory()
+    if provider == "pi":
+        assert "--no-session" not in cmd and cmd[cmd.index("--session-dir") + 1] == str(cwd)
+        worker._observe_worker_session(json.dumps({"type": "session", "id": str(uuid4())}), first)
+        target = cwd / f"time_{recorded[0]}.jsonl"
+    else:
+        assert cmd[cmd.index("--work-dir") + 1] == str(cwd)
+        assert cmd[cmd.index("--session") + 1] == recorded[0]
+        key = hashlib.md5(str(cwd).encode(), usedforsecurity=False).hexdigest()
+        target = Path(env["KIMI_SHARE_DIR"]) / "sessions" / key / recorded[0] / "context.jsonl"
+        target.parent.mkdir(parents=True)
+    again = WorkerSession(recorded[0], recorded.append, "task")
+    with pytest.raises(ValueError, match="unavailable"):
+        worker._configure_worker_session(worker.build_command("resume", tmp_path, []), again, env)
+    target.write_text("{}\n")
+    cmd = worker.build_command("resume", tmp_path, [])
+    worker._configure_worker_session(cmd, again, env)
+    assert cmd[cmd.index("--session") + 1] == (str(target) if provider == "pi" else recorded[0])
+    if provider == "pi":
+        worker._observe_worker_session(json.dumps({"type": "session", "id": recorded[0]}), again)
+    assert recorded == [recorded[0]] * 2
+    with pytest.raises(ValueError, match="private worker directory"):
+        WorkerSession(recorded[0], recorded.append, "other").private_directory()
+    again.close()
+    assert not cwd.exists()

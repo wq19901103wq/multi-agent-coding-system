@@ -1,7 +1,10 @@
+from mac_system.agents import owner_adapters
+
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import mac_system.core.project_owner as project_owner_module
+from mac_system.agents import claude_runtime
 from mac_system.agents.root_runtime import AgentEvent, TurnResult
 from mac_system.config import Settings
 from mac_system.core.project_owner import (
@@ -19,7 +22,7 @@ from mac_system.core.project_owner import (
 )
 from mac_system.core.project_service import ProjectService
 from mac_system.core.root_sessions import RootSessionStore
-from mac_system.models import EventLog, Project, ProjectUser
+from mac_system.models import EventLog, Project, ProjectOwnerReview, ProjectUser
 
 
 @pytest.fixture
@@ -59,6 +62,8 @@ def _submission(**overrides):
         "decision": "沿用现代简洁风格",
         "rationale": "用户可见的上一轮结果已经采用该风格。",
         "impact": "保持界面一致。",
+        "importance": "routine",
+        "wrong_choice_cost": "minor",
         "reversible": True,
         "confidence": "high",
         "answers": [{"question_id": "style", "answer": "现代简洁"}],
@@ -252,7 +257,7 @@ async def test_next_owner_review_reads_saved_choice_context(
         async def close(self):
             return None
 
-    monkeypatch.setattr(project_owner_module, "CodexAppServerThread", ChoiceOwnerThread)
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", ChoiceOwnerThread)
     settings = Settings(
         PROJECTS_DIR=tmp_path / "projects",
         PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=pilot_project_id,
@@ -275,9 +280,12 @@ async def test_next_owner_review_reads_saved_choice_context(
         assert "human_context" not in context
         assert "rationale" not in context
         assert "impact" not in context
-        assert captured["payload"]["authority"]["project_user_choices"][0]["context"] == context
+        assert captured["payload"]["authority"]["project_user_choices"] == []
+        assert captured["payload"]["authority"]["project_user_choice_count"] == 1
         assert captured["history_choices"][0]["context"] == context
         context = captured["choice_detail"]["choice_context"]
+    else:
+        assert captured["payload"]["authority"]["project_user_choices"][0]["context"] == context
     assert context["source_report"]["content"] == "手机阅读还不够清楚"
     assert context["human_context"][0]["text"] == "先让我选择下一步"
     assert [option["label"] for option in case["options"]] == ["改善手机布局", "增加动画"]
@@ -291,7 +299,7 @@ async def test_next_owner_review_reads_saved_choice_context(
 
 
 @pytest.mark.asyncio
-async def test_owner_retries_one_fresh_ephemeral_turn_after_empty_failure(
+async def test_owner_failed_turn_does_not_start_a_second_review(
     owner_context, monkeypatch, tmp_path
 ):
     service, project, _workspace = owner_context
@@ -322,41 +330,20 @@ async def test_owner_retries_one_fresh_ephemeral_turn_after_empty_failure(
                         ),
                     ),
                 )
-            return TurnResult(
-                thread_id="thread-owner-2",
-                turn_id="turn-owner-2",
-                status="completed",
-                final_message=project_owner_module.json.dumps(
-                    {
-                        **_submission(),
-                        "outcome": "defer",
-                        "decision": "",
-                        "rationale": "没有可回查的人类依据，保留原问题给用户。",
-                        "impact": "原问题继续等待用户回答。",
-                        "reversible": False,
-                        "confidence": "low",
-                        "answers": [],
-                    }
-                ),
-                events=(),
-            )
+            pytest.fail("failed provider was retried")
 
         async def close(self):
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", FlakyOwnerThread
+        owner_adapters, "CodexAppServerThread", FlakyOwnerThread
     )
 
-    result = await ProjectOwner(
-        service, Settings(PROJECTS_DIR=tmp_path / "projects")
-    ).decide(project, [_question()])
-
-    assert attempts == 2
-    # Retrying is transport recovery only. The second model response still
-    # cannot answer a business choice without traceable evidence and sources.
-    assert result.outcome == "defer"
-    assert result.answers == {}
+    with pytest.raises(RuntimeError, match="temporary capacity"):
+        await ProjectOwner(service, Settings(
+            PROJECTS_DIR=tmp_path / "projects", PROJECT_LEAD_FAILOVER_PROVIDER="",
+        )).decide(project, [_question()])
+    assert attempts == 1
 
 
 @pytest.mark.asyncio
@@ -401,11 +388,12 @@ async def test_owner_report_review_uses_full_execution_budget_not_180s_cap(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", DeadlineOwnerThread
+        owner_adapters, "CodexAppServerThread", DeadlineOwnerThread
     )
     await ProjectOwner(
         service,
-        Settings(PROJECTS_DIR=tmp_path / "projects", AGENT_TIMEOUT_SECONDS=600),
+        Settings(PROJECTS_DIR=tmp_path / "projects", AGENT_TIMEOUT_SECONDS=600,
+                 PROJECT_LEAD_FAILOVER_PROVIDER=""),
     ).review_report(
         project,
         title="本轮结果",
@@ -416,7 +404,7 @@ async def test_owner_report_review_uses_full_execution_budget_not_180s_cap(
     # Report reviews used to be capped at 180s while approvals got 600s;
     # nearly every background review failure was exactly a ~180s timeout.
     assert deadlines
-    assert all(deadline == 600 for deadline in deadlines)
+    assert all(599 < deadline <= 600 for deadline in deadlines)
 
 
 @pytest.mark.asyncio
@@ -462,14 +450,14 @@ async def test_owner_review_accepts_prose_before_json_in_final_message(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ProseThenJsonOwnerThread
+        owner_adapters, "CodexAppServerThread", ProseThenJsonOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
     ).review_report(
         project, title="本轮结果", content="结果内容", user_request="完成结果"
     )
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.decision == "保持当前结论"
 
 
@@ -534,7 +522,7 @@ async def test_owner_review_accepts_authority_refs_visible_in_history_snapshot(
         return ["report:turn-prior"]
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", QuotingOwnerThread
+        owner_adapters, "CodexAppServerThread", QuotingOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -546,7 +534,7 @@ async def test_owner_review_accepts_authority_refs_visible_in_history_snapshot(
         native_turn_id="turn-current",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
 
 
 @pytest.mark.asyncio
@@ -594,7 +582,7 @@ async def test_owner_review_still_rejects_hallucinated_authority_refs(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", HallucinatingOwnerThread
+        owner_adapters, "CodexAppServerThread", HallucinatingOwnerThread
     )
     with pytest.raises(RuntimeError, match="不可回查"):
         await ProjectOwner(
@@ -655,7 +643,7 @@ async def test_owner_empty_structured_output_gets_feedback_and_retries(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", EmptyThenValidOwnerThread
+        owner_adapters, "CodexAppServerThread", EmptyThenValidOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -666,15 +654,16 @@ async def test_owner_empty_structured_output_gets_feedback_and_retries(
         user_request="完成结果",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert attempts == 2
     assert len(prompts) == 2
     assert "上次输出没有产生可用的结构化结果" in prompts[1]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["advise", "require_user"])
 async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
-    owner_context, monkeypatch, tmp_path
+    owner_context, monkeypatch, tmp_path, outcome
 ):
     service, project, _workspace = owner_context
     prompts = []
@@ -689,7 +678,7 @@ async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
         async def run_turn(self, prompt, *, output_schema=None):
             prompts.append(prompt)
             payload = {
-                "outcome": "advise",
+                "outcome": outcome,
                 "decision": "下一步核对真实用户体验",
                 "rationale": "当前结果只覆盖了内部验证。",
                 "impact": "用户可以选择是否继续核对。",
@@ -722,7 +711,7 @@ async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", CorrectingOwnerThread
+        owner_adapters, "CodexAppServerThread", CorrectingOwnerThread
     )
 
     result = await ProjectOwner(
@@ -734,7 +723,8 @@ async def test_owner_retries_invalid_semantics_without_rewriting_the_outcome(
         user_request="完成这一轮并给出下一步建议。",
     )
 
-    assert result.outcome == "advise"
+    assert result.outcome == outcome
+    assert not result.continue_execution
     assert [option["label"] for option in result.user_options] == ["继续核对"]
     assert len(prompts) == 2
     assert "上次输出未通过确定性边界校验" in prompts[1]
@@ -831,6 +821,20 @@ def test_project_owner_validation_rejects_unsafe_or_invalid_decisions(
             context_refs=("visible-card",),
             model="test-model",
         )
+
+
+@pytest.mark.parametrize("risk", [
+    {"importance": "important"}, {"importance": "unknown"},
+    {"wrong_choice_cost": "substantial"}, {"wrong_choice_cost": "unknown"},
+    {"wrong_choice_cost": None},
+])
+def test_owner_leaves_consequential_or_uncertain_choices_to_user(risk):
+    question = {**_question(), "recommended_option": "现代简洁"}
+    result = ProjectOwner._validated_result(
+        _submission(**risk), [question], context_refs=(), model="test",
+    )
+    assert result.outcome == "defer"
+    assert not result.answers
 
 
 def test_project_owner_validation_accepts_complete_reversible_option():
@@ -941,7 +945,7 @@ def test_project_owner_question_answer_accepts_combined_multi_source_evidence():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason_length", [300, 13_000])
 @pytest.mark.parametrize("first_failure", [None, "startup_timeout", "turn_timeout", "transport"])
-async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
+async def test_owner_evaluation_cannot_answer_an_ordinary_approval(
     owner_context, monkeypatch, tmp_path, reason_length, first_failure
 ):
     service, project, _workspace = owner_context
@@ -986,8 +990,8 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
                 if first_failure == "transport":
                     raise OSError("temporary connection reset")
             instruction, data = prompt.split("数据：\n", 1)
-            assert "answer_approval" in instruction
-            assert "原生拒绝并继续" in instruction
+            assert "不能替用户回答或审批" in instruction
+            assert "使用 defer" in instruction
             assert "wait_for" not in instruction
             assert "advise" not in instruction
             payload = project_owner_module.json.loads(data)
@@ -1019,7 +1023,7 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
             self.closed = True
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ApprovalOwnerThread
+        owner_adapters, "CodexAppServerThread", ApprovalOwnerThread
     )
     question = {
         "question_id": "approval_decision",
@@ -1036,18 +1040,19 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
         ),
     }
 
-    result = await ProjectOwner(
-        service, Settings(
-            PROJECTS_DIR=tmp_path / "projects",
-            AGENT_TIMEOUT_SECONDS=600,
-            PROJECT_LEAD_FAILOVER_PROVIDER="",
-            PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id,
-        )
-    ).decide(project, [question])
-
-    assert len(runtimes) == (2 if first_failure else 1)
-    assert all(runtime.closed for runtime in runtimes)
-    assert deadlines == [600] * len(runtimes)
+    owner = ProjectOwner(service, Settings(
+        PROJECTS_DIR=tmp_path / "projects", AGENT_TIMEOUT_SECONDS=600,
+        PROJECT_LEAD_FAILOVER_PROVIDER="", PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id,
+    ))
+    if first_failure:
+        with pytest.raises(OSError if first_failure == "transport" else (TimeoutError, project_owner_module.asyncio.TimeoutError)):
+            await owner.decide(project, [question])
+        assert len(runtimes) == 1 and runtimes[0].closed
+        return
+    result = await owner.decide(project, [question])
+    assert len(runtimes) == 1 and runtimes[0].closed
+    assert len(deadlines) == len(runtimes)
+    assert all(599 < remaining <= 600 for remaining in deadlines)
     assert captured["task"]["kind"] == "answer_approval"
     owner_question = captured["task"]["current_questions"][0]
     assert len(owner_question["header"]) == 120
@@ -1062,9 +1067,8 @@ async def test_owner_treats_current_task_as_authority_for_ordinary_approval(
     assert captured["authority"]["current_human_instructions"][0]["text"] == (
         "修复登录故障并确认结果可用。"
     )
-    assert result.outcome == "decide"
-    assert result.answers == {"approval_decision": "允许本次"}
-    assert result.answer_source_refs["approval_decision"]
+    assert result.outcome == "defer"
+    assert result.answers == {} and not result.answer_source_refs
 
 
 @pytest.mark.parametrize("can_decline_and_continue", [True, False])
@@ -1112,7 +1116,7 @@ def test_owner_only_uses_decline_and_continue_when_native_request_offers_it(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result_kind", ["defer", "exhausted", "close_failure", "cancelled"])
-async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
+async def test_owner_approval_failure_preserves_human_choice_and_stop_boundaries(
     owner_context, monkeypatch, tmp_path, result_kind
 ):
     service, project, _workspace = owner_context
@@ -1131,7 +1135,7 @@ async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
         async def run_turn(self, _prompt, *, output_schema=None):
             if result_kind == "cancelled":
                 raise project_owner_module.asyncio.CancelledError()
-            if len(runtimes) == 1 or result_kind == "exhausted":
+            if result_kind in {"exhausted", "close_failure"}:
                 raise project_owner_module.asyncio.TimeoutError()
             return TurnResult(
                 thread_id="thread-owner",
@@ -1149,7 +1153,7 @@ async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
                 raise OSError("previous runtime has not stopped")
             self.closed = True
 
-    monkeypatch.setattr(project_owner_module, "CodexAppServerThread", FailingOwnerThread)
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", FailingOwnerThread)
     owner = ProjectOwner(service, Settings(
         PROJECTS_DIR=tmp_path / "projects", PROJECT_LEAD_FAILOVER_PROVIDER="",
     ))
@@ -1166,8 +1170,58 @@ async def test_owner_approval_retry_preserves_human_choice_and_stop_boundaries(
         }[result_kind]
         with pytest.raises(error_type):
             await owner.decide(project, [question])
-    assert len(runtimes) == (2 if result_kind in {"defer", "exhausted"} else 1)
+    assert len(runtimes) == 1
     assert all(runtime.closed for runtime in runtimes) == (result_kind != "close_failure")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_claude_owner_stops_after_wrapped_startup_timeout(
+    owner_context, monkeypatch, tmp_path, cleanup_fails
+):
+    service, project, _workspace = owner_context
+    RootSessionStore(service.session).begin_turn(
+        project.id, user_request="修复登录并运行本项目的回归测试。", request_origin="human",
+    )
+    clients = []
+
+    class StartupClient:
+        def __init__(self, _options):
+            assert all(client.closed for client in clients)
+            self.attempt = len(clients) + 1
+            self.closed = False
+            clients.append(self)
+
+        async def connect(self):
+            if self.attempt == 1:
+                raise Exception("Control request timeout: initialize") from TimeoutError()
+
+        async def disconnect(self):
+            if cleanup_fails:
+                raise OSError("Claude process has not stopped")
+            self.closed = True
+
+    monkeypatch.setattr(claude_runtime, "ClaudeSDKClient", StartupClient)
+    owner = ProjectOwner(service, Settings(
+        PROJECTS_DIR=tmp_path / "projects", PROJECT_OWNER_PROVIDER="claude_code",
+        PROJECT_LEAD_FAILOVER_PROVIDER="",
+    ))
+    question = {
+        "question_id": "approval_decision",
+        "question": "是否允许运行本项目的回归测试？",
+        "options": [{"label": "允许本次"}, {"label": "拒绝并停止"}],
+        "sensitivity": "internal",
+        "request_kind": "approval",
+    }
+    if cleanup_fails:
+        with pytest.raises(RuntimeError, match="startup cleanup failed"):
+            await owner.decide(project, [question])
+        assert len(clients) == 1
+    else:
+        with pytest.raises(RuntimeError, match="Control request timeout"):
+            await owner.decide(project, [question])
+        assert len(clients) == 1
+        assert all(client.closed for client in clients)
 
 
 @pytest.mark.asyncio
@@ -1249,7 +1303,7 @@ async def test_owner_continuation_keeps_parent_human_context_for_approval_scope(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ApprovalOwnerThread
+        owner_adapters, "CodexAppServerThread", ApprovalOwnerThread
     )
     question = {
         "question_id": "approval_decision",
@@ -1291,9 +1345,84 @@ async def test_owner_continuation_keeps_parent_human_context_for_approval_scope(
         }],
         "authority_rank": "project_owner_below_human",
     }
-    assert result.outcome == "decide"
-    assert result.answers == {"approval_decision": "允许本次"}
-    assert result.answer_source_refs["approval_decision"] == (parent.id,)
+    assert result.outcome == "defer"
+    assert result.answers == {} and not result.answer_source_refs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["continued", "compact", "corrected", "different_claim"])
+async def test_continued_review_checks_only_the_claimed_delivery_against_the_selected_scope(
+    owner_context, monkeypatch, tmp_path, case
+):
+    from unittest.mock import AsyncMock
+
+    service, project, _ = owner_context
+    store = RootSessionStore(service.session)
+    store.set_native_thread(project.id, "thread")
+    scope = "选中项说明：直接展示两版对照和各自依据，仅供查看"
+    store.begin_turn(
+        project.id, user_request="我选择：看对照",
+        reply_context={"kind": "decision", "subject_type": "project_decision",
+                       "subject_ref": "choice", "summary": scope},
+    )
+    original = service.record_project_history_report(
+        project.id, native_turn_id="first", title="对照", content="只列了新版依据",
+        report_ref="report:first",
+    )
+    ref = f"{original.id}:instruction:1"
+    observation = "两版均已展示，仍缺原版依据。"
+    service.session.add(ProjectOwnerReview(
+        id="check", project_id=project.id, request_item_id=original.report_ref,
+        native_turn_id="first", outcome="advise", continue_execution=True,
+        decision="补齐依据", rationale=observation,
+        input_payload={"history_round_id": original.id, "claimed_task": {
+            "source_ref": "other:instruction:1" if case == "different_claim" else ref,
+            "remaining_deliverables": ["原版依据"],
+        }},
+    ))
+    service.session.commit()
+    store.begin_turn(
+        project.id, user_request="续做原任务未完成的部分", request_origin="task_continuation",
+        reply_context={"kind": "continuation", "subject_type": "human_instruction", "subject_ref": ref},
+    )
+    if case == "corrected":
+        store.append_history_instruction(project.id, "不用补了", actor_open_id="ou-user")
+    report = "之前已完成，见本机文件。"
+    current = service.record_project_history_report(
+        project.id, native_turn_id="second", title="结果", content=report, report_ref="report:second",
+    )
+    runtime = AsyncMock(active_model="owner-test")
+    runtime.run_turn.return_value = TurnResult(
+        thread_id="owner", turn_id="review", status="completed", events=(),
+        final_message=project_owner_module.json.dumps(_submission(
+            outcome="advise", answers=[], decision="本轮未补交", rationale="没有新增展示",
+            user_options=[{"label": "记录", "description": "不继续执行", "action": "record_only"}],
+        )),
+    )
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", lambda **kwargs: runtime)
+    result = await ProjectOwner(service, Settings(
+        PROJECTS_DIR=tmp_path / "projects",
+        PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id if case == "compact" else "",
+    )).review_report(
+        project, title="结果", content=report, history_round_id=current.id,
+        native_turn_id="second", request_origin="task_continuation",
+    )
+    payload = project_owner_module.json.loads(runtime.run_turn.await_args.args[0].split("数据：\n", 1)[1])
+    latest = payload["human_mainline"]["latest_instruction"]
+    if case == "corrected":
+        assert latest["text"] == "不用补了"
+    else:
+        assert latest["source_ref"] == ref and latest["reply_to"]["summary"] == scope
+    if case in {"continued", "compact"}:
+        assert payload["evidence"]["previous_delivery_check"] == {
+            "instruction_ref": ref, "report_ref": original.report_ref, "observation": observation,
+            "remaining_deliverables": ["原版依据"],
+        }
+    else:
+        assert "previous_delivery_check" not in payload["evidence"]
+    assert observation not in str(payload["authority"]["current_human_instructions"])
+    assert payload["evidence"]["current_project_outcome"]["result"]["content"] == report
+    assert not result.unfinished_instruction_ref
 
 
 @pytest.mark.asyncio
@@ -1350,6 +1479,9 @@ async def test_owner_review_treats_same_turn_human_steer_as_current_authority(
             return "thread-owner-steer"
 
         async def run_turn(self, prompt, *, output_schema=None):
+            instruction = prompt.split("数据：\n", 1)[0]
+            assert "本轮完整汇报" in instruction
+            assert "不发起执行" in instruction
             captured.update(project_owner_module.json.loads(
                 prompt.split("数据：\n", 1)[1]
             ))
@@ -1373,7 +1505,7 @@ async def test_owner_review_treats_same_turn_human_steer_as_current_authority(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ReviewOwnerThread
+        owner_adapters, "CodexAppServerThread", ReviewOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -1398,7 +1530,7 @@ async def test_owner_review_treats_same_turn_human_steer_as_current_authority(
         captured["authority"]["current_human_instructions"][0]
     )
     assert "parent_decision" not in captured["task"]
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.continue_execution is False
 
 
@@ -1483,7 +1615,7 @@ async def test_owner_continuation_keeps_later_human_correction_ahead_of_parent(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", ReviewOwnerThread
+        owner_adapters, "CodexAppServerThread", ReviewOwnerThread
     )
     await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -1631,9 +1763,9 @@ def test_project_owner_validation_accepts_report_decision_without_answers():
         model="test-model",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.answers == {}
-    assert result.continue_execution is True
+    assert result.continue_execution is False
 
 
 def test_project_owner_validation_preserves_human_turn_decision_without_followup():
@@ -1644,7 +1776,7 @@ def test_project_owner_validation_preserves_human_turn_decision_without_followup
         model="test-model",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.answers == {}
     assert result.continue_execution is False
 
@@ -1680,8 +1812,9 @@ def test_project_owner_validation_rejects_unknown_followup_reference():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_waiting", [False, True])
+@pytest.mark.parametrize("pilot_enabled", [False, True])
 async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
-    owner_context, monkeypatch, tmp_path, has_waiting
+    owner_context, monkeypatch, tmp_path, has_waiting, pilot_enabled
 ):
     service, project, _workspace = owner_context
     commitments = {}
@@ -1698,7 +1831,7 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
             impact="完成当前目标",
             reversible=True,
             confidence="high",
-            answer_payload={},
+            answer_payload={"wait_for": "等正式版本发布"} if status == "waiting" else {},
             context_refs=[],
             actor_model="owner-model",
             decision_type="governance",
@@ -1710,20 +1843,21 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
     class FollowupOwnerThread:
         active_model = "owner-model"
 
-        def __init__(self, **_kwargs):
-            pass
+        def __init__(self, **kwargs):
+            self.tools = {tool.name: tool for tool in kwargs["tools"]}
 
         async def create_thread(self):
             return "thread-owner-followup"
 
         async def run_turn(self, prompt, *, output_schema=None):
             prompts.append(prompt)
-            field = output_schema["properties"]["followup_ref"]
-            assert field["enum"] == (["", waiting_ref] if has_waiting else [""])
-            # Also exercise MAC's fallback when a provider ignores the schema.
+            assert "followup_ref" not in output_schema["properties"]
+            assert "continue_execution" not in output_schema["properties"]
+            if pilot_enabled and has_waiting:
+                detail = self.tools["read_owner_evidence"].handler({"source_ref": waiting_ref})
+                assert detail["followup"]["rationale"] == "沿用已授权的工作"
+            # Existing commitments are evidence only, even for an old provider.
             followup_ref = waiting_ref
-            if not has_waiting and len(prompts) == 1:
-                followup_ref = commitments["active"]
             return TurnResult(
                 thread_id="thread-owner-followup",
                 turn_id="turn-owner-followup",
@@ -1737,9 +1871,12 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
         async def close(self):
             return None
 
-    monkeypatch.setattr(project_owner_module, "CodexAppServerThread", FollowupOwnerThread)
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", FollowupOwnerThread)
     result = await ProjectOwner(
-        service, Settings(PROJECTS_DIR=tmp_path / "projects")
+        service, Settings(
+            PROJECTS_DIR=tmp_path / "projects",
+            PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id if pilot_enabled else "",
+        )
     ).review_report(
         project,
         title="本轮结果",
@@ -1752,13 +1889,18 @@ async def test_owner_review_constrains_followup_to_visible_waiting_commitments(
     assert [item["source_ref"] for item in evidence["open_owner_followups"]] == (
         [waiting_ref] if has_waiting else []
     )
+    if has_waiting:
+        waiting = evidence["open_owner_followups"][0]
+        assert waiting["wait_for"] == "等正式版本发布"
+        assert ("rationale" in waiting) != pilot_enabled
+        if pilot_enabled:
+            assert waiting_ref in result.context_refs
     assert [item["source_ref"] for item in evidence["other_open_commitments"]] == [
         commitments["active"]
     ]
     assert result.followup_ref == waiting_ref
-    assert len(prompts) == (1 if has_waiting else 2)
-    if not has_waiting:
-        assert "本轮没有可引用的等待事项，followup_ref 必须为空字符串" in prompts[1]
+    assert len(prompts) == 1
+    assert result.outcome == "advise" and not result.continue_execution
 
 
 def test_owner_output_does_not_duplicate_parent_decision_state():
@@ -1774,14 +1916,14 @@ def test_owner_output_does_not_duplicate_parent_decision_state():
         has_parent_decision=False,
     )
 
-    assert result.outcome == "decide"
-    assert result.continue_execution is True
+    assert result.outcome == "advise"
+    assert result.continue_execution is False
     assert "parent_decision_status" not in project_owner_module._owner_output_schema(
         report_review=True
     )["properties"]
 
 
-def test_owner_generated_turn_may_continue_the_linked_commitment():
+def test_owner_generated_turn_cannot_continue_the_linked_commitment():
     result = ProjectOwner._validated_result(
         _submission(
             answers=[],
@@ -1794,8 +1936,8 @@ def test_owner_generated_turn_may_continue_the_linked_commitment():
         has_parent_decision=True,
     )
 
-    assert result.outcome == "decide"
-    assert result.continue_execution is True
+    assert result.outcome == "advise"
+    assert result.continue_execution is False
 
 
 def test_project_owner_validation_rejects_no_action_for_report_review():
@@ -1865,11 +2007,12 @@ def test_project_owner_validation_preserves_report_that_requires_user():
     assert result.answers == {}
 
 
-def test_project_owner_validation_does_not_fabricate_advice_option():
+@pytest.mark.parametrize("outcome", ["advise", "require_user"])
+def test_project_owner_report_requires_actual_choices(outcome):
     with pytest.raises(OwnerOutputValidationError, match="user_options"):
         ProjectOwner._validated_result(
             _submission(
-                outcome="advise",
+                outcome=outcome,
                 decision="明早首轮运行后核对浏览器导航和新增职位数",
                 rationale="修复尚未经过允许时段内的真实链路验证。",
                 answers=[],
@@ -1910,7 +2053,7 @@ def test_project_owner_validation_keeps_uncertain_advice_as_actionable_advice():
 
 
 @pytest.mark.parametrize("continue_execution", [True, False])
-def test_project_owner_validation_allows_decide_to_carry_user_options(
+def test_legacy_decide_preserves_options_without_execution(
     continue_execution,
 ):
     result = ProjectOwner._validated_result(
@@ -1936,8 +2079,8 @@ def test_project_owner_validation_allows_decide_to_carry_user_options(
         model="test-model",
     )
 
-    assert result.outcome == "decide"
-    assert result.continue_execution is continue_execution
+    assert result.outcome == "advise"
+    assert result.continue_execution is False
     assert [item["label"] for item in result.user_options] == [
         "采纳提速方案",
         "暂不改造",
@@ -1959,8 +2102,23 @@ def test_project_owner_neutral_report_still_gives_non_executing_advice():
         model="test-model",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.continue_execution is False
+    assert [option["action"] for option in result.user_options] == ["record_only"]
+
+
+def test_paused_report_offers_only_the_supplied_record_option():
+    keep = {"label": "保留离线草稿", "description": "维持暂停，不启动标注。", "action": "record_only"}
+    result = ProjectOwner._validated_result(
+        _submission(
+            outcome="advise", decision="保留现有草稿，等待用户指令。", answers=[], user_options=[keep]
+        ),
+        [],
+        context_refs=("visible-report",),
+        model="test-model",
+    )
+    assert result.user_options == (keep,)
+    assert not result.continue_execution
 
 
 def test_owner_prompt_reuses_validation_evidence_and_stops_rechecking():
@@ -1979,113 +2137,43 @@ def test_owner_prompt_reuses_validation_evidence_and_stops_rechecking():
     assert "连续两轮没有实质性代码改动时，停止该修改任务的迭代" in instructions
 
 
-def test_owner_prompt_keeps_scope_boundary_while_proactively_advising():
-    assert "current_human_instructions 优先决定本轮范围" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "查询本身不是暂停或撤销授权" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "查询已经答复不等于此前已授权的工作已经完成" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "应使用 decide 且 continue_execution=true" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不从旧 Owner 决定继承授权" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "后续普通查询不能恢复已暂停的工作或验收" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不指定文件、命令、协议字段" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "所有输入只分为两类" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不维护另一套长期状态" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "必须在 user_options 中至少" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不要把“遵守用户本轮限制”本身包装成新的项目决定" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "使用 decide、continue_execution=false" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "给出至少一条具体意见" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "尚未选定的真实下一步方向" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "使用 advise 且 continue_execution=false" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "没有真实取舍或无需继续时，明确建议保持现状或关注点" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "主动判断下一步怎样最符合用户的原则和做事风格" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "纵向比较最近几轮是否在反复重做同一流程" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "主动寻找最有价值的下一步不等于每轮重新设计流程" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "一个决定只向 Root 推动一个当前最高价值的主要结果" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "非主线问题先保留为意见" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "对齐程度取决于决定对项目的影响层级" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "实现细节和普通执行取舍" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "影响后续多轮的大方向、核心流程、成功标准" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "先给出你的明确推荐和关键取舍" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不能因为“主动代理”而替用户首次定义重大方向" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "只授权你消除模糊表述，不授权你创造固定总次数" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不能把一次纠正扩写成整套新制度" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "已有结果、基线或中间产物能够继续使用时" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "只有当前真人原话或现行项目规则直接支持同一个选项" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "repeated_choice 只能支持" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "不复制项目历史" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "至少两处不同真人消息或选择" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不得写入 project_policy_observations" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不要为了显得考虑全面而批量重读旧汇报" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "被测对象就是已对齐的当前候选" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "对象跑错、条件不可比或数据泄漏" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "选择下一个新假设不属于普通实现细节" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "若现有证据能确认某步骤及其工作目录属于该流程的日常操作" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "不得建立命令关键词白名单" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "名称本身不是唯一身份证据" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "technical_continuation_context" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "旧 Owner 决定不具备继承权威" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "改变实验/评估方法" in project_owner_module._OWNER_INSTRUCTIONS
-    assert "把本地或私有结果改为公网发布" in (
-        project_owner_module._OWNER_INSTRUCTIONS
-    )
-    assert "只使用 preference 的 memory_ref" in project_owner_module._OWNER_INSTRUCTIONS
+def test_owner_prompt_is_advisory_and_grounded_in_the_delivered_report():
+    instructions = project_owner_module._OWNER_INSTRUCTIONS
+    for phrase in (
+        "只有建议权", "本轮完整汇报", "本轮汇报中的一项具体事实", "旧 Owner 结论和未选的选项",
+        "先回应最新问题或目标", "中途追问", "独立判断汇报末尾的建议是否有依据",
+        "适用偏好和最近几轮的进展", "没有相关偏好就依据当前目标", "助手已回答的内容不再复述",
+        "只有用户明确选中 execute", "record_only 只记录选择", "后续普通查询不能恢复已暂停的工作",
+        "不要用 record_only 代替执行选项",
+        "用户不点会怎样", "只有一个有用方案就只给一个", "不重复提问",
+        "优先给出 2–3 个可以独立选择的方案", "即使把握高也不能替用户", "避免再次发生",
+        "选中项说明", "previous_delivery_check", "不足以证明已展示", "不得反复续办",
+        "不能用它承诺会修改、回滚", "避免把查明情况与另需授权的操作捆绑",
+        "至少两处不同真人消息或选择", "不得写入 project_policy_observations",
+        "即使正确原则已存在也要指明替换关系", "不要为了显得考虑全面而批量重读旧汇报",
+        "被测对象就是已对齐的当前候选", "对象跑错、条件不可比或数据泄漏",
+    ):
+        assert phrase in instructions
+    assert "continue_execution=true" not in instructions
+    fields = project_owner_module._owner_output_schema(report_review=True)["properties"]
+    assert fields["outcome"]["enum"] == ["advise", "require_user"]
+    assert "优先推荐下一步" in fields["decision"]["description"]
+    assert "用户偏好" in fields["rationale"]["description"]
+    assert "用户会选择首项" in fields["confidence"]["description"]
+    assert fields["user_options"]["minItems"] == 1
+    assert "2–3" in fields["user_options"]["description"]
+    assert "user_options 留空" not in instructions
+    assert {"continue_execution", "wait_for", "followup_ref", "answers"}.isdisjoint(fields)
+
+
+def test_owner_distinguishes_a_completed_delivery_from_a_new_project_step():
+    instructions = project_owner_module._OWNER_INSTRUCTIONS
+    assert "交付完成后，再看项目目标" in instructions
+    assert "第一项必须是写明目标和范围的 execute" in instructions
+    assert "新建议的 unfinished_instruction_ref 必须留空" in instructions
+    assert "没有值得推进的下一步时" in instructions
+    assert "目标已达到就建议收尾" not in instructions
+    assert "已有证据足以支持本轮结果时立即收尾" not in instructions
 
 
 def test_owner_runtime_registry_is_provider_neutral(tmp_path):
@@ -2128,8 +2216,8 @@ async def test_claude_owner_appends_structured_output_contract(tmp_path, monkeyp
         captured["schema"] = output_schema
         return "ok"
 
-    monkeypatch.setattr(project_owner_module.ClaudeCodeThread, "run_turn", fake_run)
-    owner = project_owner_module._ClaudeOwnerThread(
+    monkeypatch.setattr(owner_adapters.ClaudeCodeThread, "run_turn", fake_run)
+    owner = owner_adapters._ClaudeOwnerThread(
         claude_bin="claude", cwd=tmp_path, tools=[],
     )
     result = await owner.run_turn("PROMPT", output_schema={"type": "object"})
@@ -2508,7 +2596,7 @@ async def test_project_owner_runtime_receives_public_aliases_not_backend_ids(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", FakeOwnerThread
+        owner_adapters, "CodexAppServerThread", FakeOwnerThread
     )
     result = await ProjectOwner(
         service, Settings(PROJECTS_DIR=tmp_path / "projects")
@@ -2532,8 +2620,8 @@ async def test_project_owner_runtime_receives_public_aliases_not_backend_ids(
         },
     )
 
-    assert result.outcome == "decide"
-    assert result.answers == {"backend-internal-style-id": "现代简洁"}
+    assert result.outcome == "defer"
+    assert result.answers == {} and not result.answer_source_refs
     assert result.usage == {
         "inputTokens": 120,
         "cachedInputTokens": 80,
@@ -2573,8 +2661,9 @@ async def test_project_owner_runtime_receives_public_aliases_not_backend_ids(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pilot_enabled", [False, True])
 async def test_project_owner_reviews_current_report_in_isolated_public_context(
-    owner_context, monkeypatch, tmp_path
+    owner_context, monkeypatch, tmp_path, pilot_enabled
 ):
     service, project, workspace = owner_context
     service.session.add(
@@ -2744,6 +2833,14 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
             captured["memory_detail"] = self.tools[
                 "read_user_preferences"
             ].handler({"memory_ref": memory["memory_ref"], "limit": 1})
+            if pilot_enabled:
+                lookup = self.tools["read_owner_evidence"].handler
+                policy = payload["authority"]["project_policies"][0]
+                captured["sources"] = lookup({"source_ref": policy["policy_ref"]})["rule_source_contexts"]
+                assert "error" in lookup({"source_ref": "legacy-policy"})
+                assert not self.tools["read_user_preferences"].handler(
+                    {"memory_ref": "foreign-memory"}
+                )["policies"]
             payload = {
                 "outcome": "decide",
                 "decision": "采用 A 方案",
@@ -2767,11 +2864,14 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", FakeOwnerThread
+        owner_adapters, "CodexAppServerThread", FakeOwnerThread
     )
 
     result = await ProjectOwner(
-        service, Settings(PROJECTS_DIR=tmp_path / "projects")
+        service, Settings(
+            PROJECTS_DIR=tmp_path / "projects",
+            PROJECT_OWNER_COMPACT_CONTEXT_PROJECT_ID=project.id if pilot_enabled else "",
+        )
     ).review_report(
         project,
         title="本轮结果",
@@ -2780,10 +2880,10 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
         native_turn_id="turn-owner-review",
     )
 
-    assert result.outcome == "decide"
+    assert result.outcome == "advise"
     assert result.decision == "采用 A 方案"
     assert result.answers == {}
-    assert result.continue_execution is True
+    assert result.continue_execution is False
     context_log = service.session.exec(
         select(EventLog).where(
             EventLog.message == "Project Owner context snapshot"
@@ -2822,6 +2922,17 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
         item for item in preferences if item["content"] == "低风险且可撤销时由 AI 继续"
     )
     assert "historical_contexts" not in autonomy
+    authority = prompt_payload["authority"]
+    if pilot_enabled:
+        assert "rule_source_contexts" not in authority
+        assert "evidence" not in autonomy
+        assert "evidence" not in authority["project_policies"][0]
+        assert captured["memory_detail"]["choices"] == []
+        assert [row["original_text"] for row in captured["sources"]] == ["复用已有结果", "不要重复建设"]
+        assert authority["project_policies"][0]["kind"] == "inferred"
+    else:
+        assert len(authority["rule_source_contexts"]) == 2
+        assert "evidence" in autonomy
     assert captured["memory_detail"]["policies"][0]["historical_contexts"][0]["original_text"] == (
         "低风险且可撤销时由 AI 继续"
     )
@@ -2838,9 +2949,9 @@ async def test_project_owner_reviews_current_report_in_isolated_public_context(
     assert captured["kwargs"]["thread_config"]["model_reasoning_summary"] == "none"
     assert captured["kwargs"]["thread_config"]["model_providers.mac_openai_https"][
         "stream_max_retries"
-    ] == 10
+    ] == 1
+    assert captured["kwargs"]["continuation_max_attempts"] == 0
     assert captured["output_schema"]["properties"]["outcome"]["enum"] == [
-        "decide",
         "advise",
         "require_user",
     ]
@@ -2891,7 +3002,7 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
             request_item_id=f"report:turn-{sequence}",
             native_turn_id=f"turn-{sequence}",
             title=f"第 {sequence} 轮汇报",
-            content=f"汇报结果 {sequence}",
+            content=f"汇报结果 {sequence}" + (" ?sig=old-link" if sequence == 5 else ""),
             user_request=f"用户指令 {sequence}",
             report_card={"color": "blue"},
         )
@@ -2965,7 +3076,7 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
             return None
 
     monkeypatch.setattr(
-        project_owner_module, "CodexAppServerThread", HistoryOwnerThread
+        owner_adapters, "CodexAppServerThread", HistoryOwnerThread
     )
 
     await ProjectOwner(
@@ -2976,7 +3087,7 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
     ).review_report(
         project,
         title="第 8 轮汇报",
-        content="汇报结果 8",
+        content="汇报结果 8 [报告](https://example.test/files?sig=private-link)\n" + "对照数据" * 3200 + "\n末尾结论：尚未训练，token=private-result",
         user_request="用户指令 8",
         native_turn_id="turn-8",
         history_round_id=current_round_id,
@@ -3002,10 +3113,11 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
         "current_human_instructions",
         "recent_human_instructions",
     ]
-    assert (
-        evidence["current_project_outcome"]["result"]["outcome_excerpt"]
-        == "汇报结果 8"
-    )
+    current = evidence["current_project_outcome"]["result"]
+    assert current["content"].endswith("末尾结论：尚未训练，token=[REDACTED]")
+    assert "private-result" not in captured["prompt"] and "private-link" not in captured["prompt"]
+    assert "outcome_excerpt" not in current
+    assert list(payload)[:3] == ["human_mainline", "task", "evidence"]
     assert [row["sequence"] for row in evidence["recent_project_outcomes"]] == [7, 6, 5, 4, 3]
     assert evidence["recent_project_outcomes"][0]["user_instructions"][0][
         "reply_to"
@@ -3028,9 +3140,11 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
     recent_report = evidence["recent_project_outcomes"][0]["result"]
     history_reports = [row["report"] for row in captured["history_tool"]["rounds"]]
     assert recent_report["title"] == "第 7 轮汇报"
+    assert recent_report["outcome_excerpt"] == "汇报结果 7"
+    assert evidence["recent_project_outcomes"][2]["result"]["outcome_excerpt"] == "汇报结果 5 ?sig=[REDACTED]"
+    assert "old-link" not in captured["prompt"]
     assert history_reports[0]["content"] == "汇报结果 8"
     if pilot_enabled:
-        assert "outcome_excerpt" not in recent_report
         assert "content" not in history_reports[-1]
         assert history_reports[-1]["source_ref"] == oldest_ref
         assert "error" in captured["undisclosed"]
@@ -3039,7 +3153,6 @@ async def test_owner_context_marks_current_recent_and_paginated_older_rounds(
         assert captured["oldest_detail"]["report"]["content"] == "汇报结果 1"
     else:
         assert "read_owner_evidence" not in captured["tools"]
-        assert recent_report["outcome_excerpt"] == "汇报结果 7"
         assert history_reports[-1]["content"] == "汇报结果 1"
     assert [
         row["sequence"]

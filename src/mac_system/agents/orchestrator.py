@@ -11,8 +11,8 @@ from typing import Any, Callable
 from mac_system.agents.runtime import AgentRuntime
 from mac_system.config import get_settings, load_agent_config
 from mac_system.core.project_service import ProjectService
+from mac_system.core.delegation import worker_catalog
 from mac_system.core.root_agent import RootAgentEngine, schedule_root_turn
-from mac_system.core.root_sessions import RootSessionStore
 
 
 class OrchestratorError(Exception):
@@ -97,6 +97,16 @@ class AgentOrchestrator:
             expected_thread_id=expected_thread_id,
         )
 
+    def schedule_waiting_continuation(self, project, row) -> bool:
+        engine = self._engine()
+        if not engine.continuation_route(project, row):
+            return False
+        schedule_root_turn(
+            engine.bind, self.runtime, self.settings, project.id, "",
+            request_origin="system_recovery", continuation_id=row.active_history_round_id,
+        )
+        return True
+
     def provider_catalog(self) -> list[dict[str, Any]]:
         """Return configured coding backends and measured availability.
 
@@ -112,27 +122,30 @@ class AgentOrchestrator:
         available = set(self.runtime.available_providers())
         profiles = self.runtime.provider_profiles()
         names = sorted(set(configured) | available)
-        metrics = RootSessionStore(self.project_service.session).provider_metrics(names)
+        usable, metrics = worker_catalog(
+            self.project_service.session, self.settings, self.runtime, available
+        )
         catalog: list[dict[str, Any]] = []
         for name in names:
             raw = configured.get(name)
             raw = raw if isinstance(raw, dict) else {}
             enabled = raw.get("enabled", True) is True
-            actual = name in available
-            if actual:
-                status = "available"
-            elif not enabled or raw.get("mode") == "desktop_only":
+            profile = profiles.get(name) or {}
+            model = profile.get("model") or raw.get("model")
+            if not enabled or raw.get("mode") == "desktop_only":
                 status = "disabled"
+            elif name in usable and (not profile.get("models") or usable[name].get("model")):
+                # /agents reports the displayed default, even if an alternate is usable.
+                status = "available"
             else:
                 status = "unavailable"
-            profile = dict(profiles.get(name) or {})
             catalog.append(
                 {
                     "provider": name,
                     "status": status,
                     "description": profile.get("description")
                     or raw.get("description"),
-                    "model": profile.get("model") or raw.get("model"),
+                    "model": model,
                     "mode": profile.get("mode") or raw.get("mode"),
                     "metrics": metrics.get(name, {"sample_count": 0}),
                 }
@@ -191,6 +204,11 @@ class AgentOrchestrator:
 
         return await self._engine().set_lead_provider(project_id, provider)
 
+    async def root_multi_agent_mode(
+        self, project_id: str, action: str = "status"
+    ) -> tuple[str, bool]:
+        return await self._engine().multi_agent_mode(project_id, action)
+
     async def tick(self, project_id: str) -> None:
         await self.run_root_agent(project_id)
 
@@ -233,7 +251,7 @@ class AgentOrchestrator:
         except Exception:
             pass
 
-    async def stop_root_turn(self, project_id: str) -> bool:
+    async def stop_root_turn(self, project_id: str) -> tuple[bool, tuple[str, ...]]:
         """Interrupt current work while preserving the Project and Root thread."""
 
         running_task_ids = [
@@ -244,8 +262,10 @@ class AgentOrchestrator:
                 self.runtime.cancel(task_id)
             except Exception:
                 pass
-        interrupted = await self._engine().interrupt(project_id)
-        return interrupted
+        return await self._engine().stop_turn(project_id)
 
     async def reset_root_runtime(self, project_id: str) -> None:
         await self._engine().reset_project_runtime(project_id)
+
+    async def emergency_native(self, project_id: str) -> None:
+        await self._engine().emergency_native(project_id)

@@ -4,6 +4,7 @@ from datetime import datetime
 import re
 
 from mac_system.core.root_progress import (
+    _AgentExecution,
     _ProgressState,
     _progress_card_view,
     _progress_projection_key,
@@ -118,6 +119,64 @@ def test_progress_retains_unknown_usage_instead_of_inventing_zero():
     lines = _progress_usage_lines(state)
     assert any("Kimi：后端未报告" in line for line in lines)
     assert not any("可核验合计" in line for line in lines)
+
+
+def test_progress_card_shows_current_executor_model_and_root_fallback():
+    state = progress_state()
+    state.executor = "Codex Root"
+    state.model = None
+    state.root_model = "gpt-codex"
+    card = _render_progress_card("项目", state)
+    rendered = str(card)
+    assert "当前执行：Codex · gpt-codex" in rendered
+
+
+def test_progress_summary_keeps_lead_first_during_parallel_work():
+    state = progress_state()
+    state.root_model = "gpt-6.3-astra"
+    state.executor = "Codex"
+    state.model = "gpt-6-luna"
+    for index in range(11):
+        state.agent_executions[str(index)] = _AgentExecution(
+            display="Codex", kind="external", model=state.model, activity="核对数据" * 30,
+        )
+    card = _render_progress_card("[项目] 项目进展", state)
+    summary = card["config"]["summary"]["content"]
+    assert summary.startswith("主助手：Codex · gpt-6.3-astra 项目 项目进展")
+    assert len(summary) == 500
+    assert "Codex · gpt-6-luna" in card["body"]["elements"][0]["content"]
+
+
+def test_progress_summary_never_borrows_worker_model_and_tracks_lead_updates():
+    state = progress_state()
+    state.root_provider_name = "Claude Code"
+    state.executor = "Codex"
+    state.model = "gpt-6-luna"
+    card = _render_progress_card("项目进展", state)
+    assert card["config"]["summary"]["content"].startswith("主助手：Claude Code · 模型未报告")
+    state.root_model = "vendor/model_v2"
+    card = _render_progress_card("项目进展", state)
+    assert card["config"]["summary"]["content"].startswith("主助手：Claude Code · vendor/model_v2")
+
+
+def test_progress_card_shows_step_and_collaborator_models_without_fallbacks():
+    state = progress_state()
+    state.root_provider_name = "Codex"
+    state.root_model = "gpt-root"
+    _start_progress_big_step(state, "实现", executor="Codex Root", model="gpt-step")
+    _start_progress_big_step(state, "独立检查", executor="Codex", model="gpt-review")
+    state.agent_executions["review-1"] = _AgentExecution(
+        display="Codex", kind="native", model="gpt-review"
+    )
+    state.agent_executions["review-2"] = _AgentExecution(
+        display="Codex", kind="native"
+    )
+    card = _render_progress_card("项目", state)
+    rendered = str(card)
+    assert "独立检查 · Codex · gpt-review" in rendered
+    assert "- Codex · gpt-review" in rendered
+    assert "- Codex · 运行中" in rendered
+    assert "Codex · gpt-root · 运行中" not in rendered
 
 
 def test_progress_card_uses_existing_card_contract():

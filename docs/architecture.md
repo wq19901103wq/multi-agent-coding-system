@@ -7,39 +7,44 @@
 
 ## 结论
 
-MAC 的执行内核是一个持久 Project Lead Thread，不再另设 Coordinator Agent，也不再用状态机
-预先规定需求、架构、编码、测试和返工阶段。Project Lead runtime 是稳定接口，当前注册并默认
-使用 Codex adapter；项目执行循环不直接依赖 Codex 的构造方式。
+每个项目绑定一个持久会话。MAC 通过 `ProjectLeadRuntime` 统一处理消息、续接、中断、
+交互、进度和用量。会话入口与接单方都可以按任务需要继续派工。统一派工模式复用一组
+MCP 工具和授权检查，原生模式保留客户端自己的协作方式。
 
-Root Agent 是普通的完整 coding agent：它可以直接读取、修改和运行当前项目，也可以按
-Codex 原生规则调用 `spawn_agent`、`send_message`、`followup_task`、`interrupt_agent`、
-`wait_agent` 和 `list_agents`。何时自己完成、何时委派、是否并行，都由同一 Root Thread
-根据当前任务动态决定。
+跨助手的改进先放到公共接口和事件处理层。客户端构造、模型配置、原生协议及特有参数
+收在 `agents/`。每种助手在 [ADAPTERS](../src/mac_system/agents/adapters.py) 登记一次。
+MAC 据此生成会话入口、任务执行器和命令列表。工具定义是否随会话持久化、
+用量是否为累计值、是否有可记录的原生子任务事件由适配器声明。接入一个助手不会扩大
+原有的故障接管范围，也不会让它收到其他助手的卡片答复。详见[接入清单](coding-agent-integration.md)。
+
+## Harness 中立如何落地
+
+从一条“修复导出乱码”的消息看，项目、客户端会话和模型请求各有自己的生命周期。项目保留目录、授权、公开历史和交付记录。客户端拥有原生会话和执行循环。模型请求按所用渠道、账号和型号计费，能否再用这个实例依据实际调用结果判断。
 
 ```mermaid
-flowchart LR
-    U["用户 / 飞书"] <--> R["Project Lead Thread\n默认 Codex；持续对话、直接编码、动态委派"]
-    R <--> C["Codex 原生 Child Agent Threads"]
-    R <--> X["MAC 外部 coding-agent 适配器\nClaude Code / Codex / Kimi / Pi"]
-    R --> F["完整汇报卡\n始终先显示并保留"]
-    F --> O
-    R <--> Q["Codex request_user_input"]
-    Q --> C0["原问题 / 审批卡\n始终先显示"]
-    C0 --> O["隔离 Project Owner\n人类权威 + 项目证据"]
-    O -->|"低风险、可撤销、有依据"| C1["关闭旧交互"]
-    C1 --> D["最新位置追加 AI 决策卡"]
-    D --> Q
-    O -->|"汇报后可直接决定"| F
-    O -->|"需要用户选择"| S["最新位置追加建议 / 选择卡"]
-    S --> U
-    F -->|"决定需要执行"| R
-    O -->|"偏好 / 授权 / 外部事实 / 不可逆"| U
-    U --> Q
-    E["Codex app-server 事件"] --> P["MAC 持久化与飞书卡片投影"]
-    R --> E
-    C --> E
-    X --> E
+flowchart TD
+    U["飞书消息或卡片操作"] --> H["MAC 项目宿主"]
+    H -->|"项目选择和会话 ID"| S["项目会话适配器"]
+    S <--> R["当前 harness 的原生执行循环"]
+    R <-->|"原生模式，按能力使用"| N["原生子会话"]
+    R <-->|"按需派工模式，MCP"| D["MAC 派工和结果收取"]
+    D <-->|"同一注册表中的任务接口"| W["接单助手的独立会话"]
+    R -->|"公开事件"| P["MAC 任务记录和飞书投递"]
+    D --> P
+    P -->|"问题、审批和结果卡"| U
+    P -->|"完整汇报已送达，启用审阅"| O["Project Owner 独立判断"]
+    O -->|"保存决定和选项"| P
+    P -->|"决定送达且满足续推条件"| H
 ```
+
+| 发生的变化 | 复用什么 | 重新确认什么 |
+| --- | --- | --- |
+| 同一助手在服务重启后继续工作 | 持久项目、已交付的结果、符合条件的原生会话和任务副本 | 身份、权限、是否取消、是否还有时间、工作区基线 |
+| 用户切换助手 | 目录、项目设置和公开历史 | 目标助手的原生会话、能力与凭据。旧会话的审批答复只能返回原请求 |
+| 云端明确拒绝某个模型实例 | 同一客户端的其他可用配置 | 具体受限范围和是否已获接管授权 |
+| 飞书未确认送达 | 已保存的内容及投递标识 | 该投递是否仍有效、是否已有回执、能否安全补发 |
+
+[项目初衷与选型](../README.md#为什么做-mac) · [设计原则](mac-design-principles.md) · [Orca 和 Multica 的源码对照](orca-multica-dispatch-comparison-20261217.md)
 
 ## 系统全景
 
@@ -63,8 +68,8 @@ flowchart TB
     subgraph CORE["执行内核"]
         RA["RootAgentEngine<br/>持久 Project Lead Thread 宿主"]
         RT["ProjectLeadRuntime 注册表<br/>codex / kimi_code / claude_code / dsh"]
-        EXT["外部 CLI provider<br/>run_external_agent / _agents"]
-        CHILD["Codex 原生 Child Agent<br/>analyst / reviewer / git / delivery_acceptance"]
+        EXT["任务适配器与 MAC 派工<br/>list_agents / delegate_tasks"]
+        CHILD["原生模式<br/>按当前助手能力协作"]
     end
     subgraph AUTO["自治层（2026-12-11 停用）"]
         DD["demand_discovery<br/>v1 信号 → 提案卡"]
@@ -144,6 +149,8 @@ MAC 不重新实现以上控制语义。升级 Codex 版本时先更新源码映
 |---|---|---|
 | `api/main.py`、`feishu/handlers.py` | 应用组合、真人消息和显式命令入口 | 推测自然语言意图、替 Agent 规划任务 |
 | `core/root_agent.py` | 持久 thread 的宿主生命周期、原生交互和结果交付 | Provider 的模型 / 工具执行循环 |
+| [`core/delegation_tools.py`](../src/mac_system/core/delegation_tools.py) | 每个调用方独立的派工工具、权限核对、结果收取、补丁审阅与应用 | 重建原生会话或替用户改选助手 |
+| [`core/delegation.py`](../src/mac_system/core/delegation.py) | 批次计数、文件写入范围、任务记录、补丁回执、重启时的领取和结果还原 | 设置本地并发席位或自动重跑终态任务 |
 | `agents/root_runtime.py`、`agents/kimi_runtime.py` | 统一生命周期接口及各 Provider 原生协议适配 | 项目治理决策、飞书 UI 布局 |
 | `agents/runtime.py` | 显式调用的外部 CLI 桥接 | Project Lead 的执行调度和静默接管 |
 | `core/root_progress.py` | 进程内进度模型、用量摘要和卡片展示 | 数据库访问、发送卡片、调度或停止执行 |
@@ -156,7 +163,7 @@ MAC 不重新实现以上控制语义。升级 Codex 版本时先更新源码映
 | `core/demand_discovery.py`、`core/demand_mining.py`、`core/auto_delegation.py`（已停用） | 失败信号 / LLM 提炼 / 自动接续的提案与委派 | 执行循环、项目治理 |
 | `core/agent_work_items.py` | 提案台账（ledger）与结算 | 代替 Root 决策 |
 | `agents/proxy_recovery.py` | mihomo/clash 代理节点健康检查与切换 | 模型选择或执行调度 |
-| `core/provider_status.py` | 执行后端可用性注册表（TTL 30min） | 执行本身或项目状态 |
+| `core/provider_status.py` | 按助手、渠道和模型保存可用性，依据同实例成功或手动选择解除限制 | 执行本身或项目状态 |
 | `core/result_sanitize.py` | 结果卡投递前的 GateGuard 声明等过程噪音净化 | 修改 Agent 输出或重新决策 |
 | `core/lock_manager.py`、`core/workflow_links.py`、`core/project_workflow.py` | 项目级 asyncio 锁、协作链接与协作记录只读投影 | 另建工作流或替代 Root |
 
@@ -166,22 +173,25 @@ outbox 投递；展示模块只接收已观察到的内存状态，不解释协�
 
 | 组件 | 责任 |
 |---|---|
-| Project Lead runtime | 统一提供 thread 创建/续接、turn、steer、interrupt、压缩和关闭能力；具体 provider 由项目持久配置和注册表选择 |
+| Project Lead runtime | 统一创建、续接、运行、中断和关闭会话。当前助手支持时才使用原生追加和压缩 |
 | Codex Project Lead adapter | 当前默认实现；透明传输 app-server thread/turn/event/server-request，不解释业务阶段 |
-| Isolated Project Owner | 每次使用独立临时 Thread；先核对本轮真人指令、ProjectPolicy、用户策略和未完成承诺，再把执行汇报与项目历史作为证据，判断能否代答、纠正方向或推动用户结果；不读源码，不承担技术 Review/Test，不规划实现、不编码、不调度具体工具 |
+| Isolated Project Owner | 每次使用独立临时 Thread；先核对本轮真人指令、ProjectPolicy、用户策略和未完成承诺，再把执行汇报与项目历史作为证据，只提供审阅建议；不读源码，不承担技术 Review/Test，不规划实现、不编码、不调度具体工具 |
 | ProjectService | 保存项目、ProjectHistoryRound、Root thread identity、用户规则、Owner 决定、问题、通知、成本和展示投影 |
-| Feishu adapter | 把用户消息 steer 到活跃 turn，或启动新 turn；把原生问题和事件渲染为卡片 |
-| External agent adapter | 把 Claude Code、Codex、Kimi、Pi 等后端包装成 Root Agent 可调用的额外执行工具 |
+| Feishu adapter | 按能力把消息追加到当前轮或保留到下一轮，把原生问题和事件渲染为卡片 |
+| External agent adapter | 由同一份助手注册表构建独立任务执行器，按能力、权限、配置和可用性筛选接单者 |
 | Runtime/hosting | 单一受管服务进程、服务地址、日志、计费与恢复 |
 
-Owner 有两个边界清晰的观察点：Root 通过原生协议提出问题或审批时先尝试代答；完整结果已经展示后，
-审阅目标差距和是否继续推动。两者都使用独立临时 Thread，不进入 Root 的执行上下文。普通消息不先经过
-Owner；Root 只按需读取现有治理记录投影出的精简结果契约。
+Owner 在完整结果成功展示后独立审阅一次。模型只有建议权。用户明确选择执行或直接下达指令才启动下一步。
+服务重启时作废旧版尚未启动的 Owner 续推。原任务的恢复和投递重试沿用原机制。
+
+项目的 `approval_config.mode` 为 `auto` 且私聊、身份与授权范围匹配时，MAC 在原卡送达后本地审批，无需调用 Owner 模型。
+`commands` 仅覆盖 Codex 精确命令清单。`native_once` 允许原生单次操作，Codex 额外权限限本轮。Claude Code、Kimi、DSH 的回调只接受当前会话、当前轮次提供的单次选项。审批决定和飞书回执一并保存。
+Codex、Kimi 和 DSH 先登记待写入的决定，确认本机输入管道写入后才保存成功回执。写入结果不确定时保留记录，不报成功、不重发。Claude Code 通过 SDK 回调直接返回本次选择。
+条件未满足时保留原有审批流程。用户提问、下一步选择、完整汇报后的 Owner 审阅均不受影响。
 
 每次 Owner 判断实际看到的公开上下文，以及用户随后提交的明确选择，都会写入项目事件日志。选择记录保留问题、可见选项、最终答案、选择人和来源，便于后续分析用户的选择方向；它仍是带上下文的历史证据，不会自动变成硬规则。
 
-Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑问；MAC 先投影原问题卡，再由独立 Owner 判断能否
-依据已有原则代答。只有不同理解会实质改变结果含义、可信度、范围或验收口径时才询问用户，普通实现
+Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑问；MAC 投影原问题卡并等待用户回答。只有不同理解会实质改变结果含义、可信度、范围或验收口径时才询问用户，普通实现
 选择由 Root 自行处理。MAC 不据关键词触发咨询，也不把它扩展成 Coordinator、额外动态协议或状态机。
 
 不存在以下组件：
@@ -201,20 +211,27 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
 - `ProjectLeadRuntimeRegistry` 根据 `RootAgentSession.provider` 创建实现。新项目使用
   `PROJECT_LEAD_PROVIDER` 的默认值，当前为 `codex`；已有项目继续使用自己持久化的 provider，
   服务重启不能静默换后端或丢失 thread。
-- 接入新的 Project Lead 需要实现同一接口并在应用组合层注册；不能为它复制 Root 工作流、增加
+- 同一个助手通过 `session` 声明持久会话，通过 `task` 声明隔离执行。两项能力分别生效。
+  任务停用不影响项目会话。不能为它复制 Root 工作流、增加
   关键词路由或在 adapter 内静默 fallback。provider 的原生事件与审批必须由 adapter 映射到 MAC 的
   公共事件和交互边界。
 - 用户明确固定项目执行助手时，可在项目 context 设置 `execution_provider`。该项目的
-  新 Lead 会话、独立 Owner 和外部 CLI 目录/调用均以这一 provider 为首选，且 Lead 仍禁用
-  自动跨 provider 故障接管；未设置的项目仍沿用现有配置。独立 Owner 是例外：它在本次只读
+  新 Lead 会话、独立 Owner 和旧外部 CLI 目录/调用均以这一 provider 为首选。用户已授权的
+  故障接管适用于明确选过助手的项目。独立 Owner 在本次只读
   审阅的通道故障时仍可按故障接管顺序换道并公开通知，但不会把固定项写回项目，也不改变
   Root/CLI 的 provider。已有会话必须先确认旧 runtime 及写入子进程停止，显式归档接管记录并
   清除旧 provider 的 native thread ID，不能把旧 ID 交给另一 provider 续接。
 
 ### 用户授权的故障接管
 
-- `PROJECT_LEAD_FAILOVER_PROVIDER=kimi_code` 显式启用一次 Codex → Kimi 接管，默认留空。
-  一次指每个 Codex 执行周期；用户明确切回 Codex 后，旧接管记录归档，不阻挡新的故障接管。
+- `PROJECT_LEAD_FAILOVER_PROVIDER=kimi_code` 显式启用 Codex → Kimi 接管，默认留空。
+  同线程首次续跑仍失败时，宿主按本轮授权、可执行文件和实例状态检查接管目标。只有找到
+  可用目标才提前结束退避。重启续接同时检查已有授权的 Flash 备用渠道。无可用目标时，
+  原线程继续使用剩余重试预算，普通卡片答复始终留在原线程。
+  开启后 Kimi 明确遇到并发或额度拒绝时，宿主也可交给可用的 Codex。Claude Code 和 DSH
+  使用 DeepSeek 时优先找可用备用渠道，没有时可交给 Codex。每轮最多切换一次。
+  宿主按实例标记不可用，记录交接并通知。接管后沿用当前助手和渠道。其他项目的成功或手动选择
+  只影响实例的可用状态，不触发回切。用户仍可主动更换助手或模型。工具已执行的请求不得直接重放。
   同一开关也覆盖独立 Owner 审阅：runtime 构造、模型调用超时、连接失败或原生重试耗尽时，
   确认旧进程停止后，按「项目 `execution_provider`（或 `PROJECT_OWNER_PROVIDER`）→
   `PROJECT_LEAD_FAILOVER_PROVIDER` → 其余已注册 Owner provider」的顺序换道，每个 provider
@@ -231,9 +248,19 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
   工作区与完成状态，不重复已完成的外部或不可逆操作。
 - `KimiWireThread` 使用 Kimi CLI 原生 Wire 1.3、持久 session、工具、steer/cancel、审批和
   提问能力；不启用 `--yolo`。接管通知和最终答案走 outbox，答案发送失败只补发已保存结果。
-  服务重启复用同一 Kimi UUID；接管后的项目继续使用 Kimi，不自动切回或循环切换。
+  服务重启复用同一 Kimi UUID。连接故障与额度受限后的接管都遵循同一规则。
 - 此能力覆盖 Project Lead provider 故障，不替代 MAC 宿主的进程监护，也不保证全局网络故障
   时备用模型可用。备用失败原样展示；Project Owner 仍使用其独立后端。
+
+### 自动恢复与独立修复助手
+
+- 宿主沿用现有恢复扫描。启用自动接管后，原生轮次已确认结束、没有答案、重试确实耗尽且没有
+  可用接管目标时，保留未交付的原轮次并展示等待原因。原实例有更新的成功记录，或获准的备用
+  助手可用时，由原账号领取。领取前核对绑定、会话、指令、审阅状态和停止信号。
+  [续接条件与边界](codex-continuation-retry.md#重试耗尽后如何续接)。
+- [独立修复助手](mac-repair-agent.md)由外部按需运行。它只读故障统计，输出待审阅的代码和回归
+  测试补丁。主服务不启动、不导入、不等待这个助手。助手停用、调用超时或崩溃均不影响原有
+  进程监护、任务恢复、卡片投递及 Owner 审阅。
 
 ## Agent / 渠道 / 模型 关系
 
@@ -246,10 +273,18 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
 | 外部 CLI 任务 provider | claude_code / kimi_code / codex / pi / zcode | `agent_config.json` runtimes | 每次调用独立进程，模型固定写在配置里 |
 | Codex 原生子 Agent 角色 | analyst / reviewer / delivery_acceptance / git | `codex_agent_roles` | 不是 provider，是 codex 原生 multi-agent 角色 |
 
-渠道（channel）只挂在 Claude Code 和 DSH 两个执行助手下，是计费账户而非执行者：
+Claude Code 执行轮以当前会话的真人请求原生结果为依据。普通轮次收到原生结果后，
+如果输入已回显，且没有待处理请求、工具或后续活动，可以在短暂等候空闲通知后结束本轮。
+有追加输入、主动中断或后台活动时，继续等待原生空闲通知。只有回复正文时，仍需等候
+原生结果。超时日志会记录结果是否到达、最后的会话状态和待确认输入数。
+
+云渠道决定模型请求发送到哪个端点、使用哪份凭据和计费规则。当前 Claude Code 和 DSH 的项目会话提供渠道选择。
 
 - `deepseek` 官方（`api.deepseek.com/anthropic`）与 `volcengine` 火山方舟（ark coding 端点）。
-- 凭证回退链：`DEEPSEEK_API_KEY` → 兼容既有 `ANTHROPIC_*` 官方配置 → DSH 原生凭据存储。
+- `openrouter` 用于 Claude Code。项目主助手须手动选择；独立任务仅在配置有效且开启免费优先时默认使用免费模型（`FREE_MODELS`），
+  付费 DeepSeek（`PAID_MODELS`）只能由主助手显式选择。固定使用 OpenRouter Messages 端点和登记的模型清单。
+  限流、额度及图片能力错误均不触发自动替换或付费替换。巡检按账号区分免费目录，密钥文件通过 `OPENROUTER_KEY_FILE` 指定。
+- 官方渠道优先用绑定官方端点的 `DEEPSEEK_API_KEY`，也可使用独立的 `ANTHROPIC_*` 官方配置。显式密钥属于火山或其他端点时，禁止转发给官方渠道。没有显式密钥时 DSH 可使用原生凭据存储。
 - 无显式 `/model` 选择时，默认渠道由 `.env` 的 base URL 域名推断，推断只发生在
   `ds_models.effective_channel()` 这一个入口。
 - 渠道欠费（402/QUOTA 类）时自动切换与告警见 [README](../README.md) `/model` 段。
@@ -257,7 +292,7 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
 模型选择按助手分两类，持久化在 `project.context`：
 
 - Codex：真·模型选择（gpt-6.x 目录），key 为 `lead_model`，内置默认 `gpt-6.2-sol`。
-- Claude/DSH：模型恒为 `deepseek-v4-{flash,pro}`（`ds_models.ds_model_name()` 派生），
+- Claude/DSH：DeepSeek 模型为 `deepseek-v4-{flash,pro}`，Claude 的 OpenRouter 选项由 `openrouter.MODELS` 映射至原生 ID。
   选择的实际是"渠道+规格"组合，持久化为两个 key：`lead_channel_{provider}` 与
   `lead_size_{provider}`；两 key 缺失表示"助手默认接口和模型"（由 `.env` 决定）。
   旧组合 key `lead_model_{provider}` 已废弃：`ds_models.read_ds_selection()` 读取端兼容，
@@ -265,8 +300,8 @@ Root 通过 Codex 原生 `request_user_input` 表达执行中发现的实质疑�
   `scripts/migrate_ds_selection_keys.py --apply` 一次性迁完。
 - 飞书选项卡上的 `"{channel}-{size}"` 只是边界线格式（选项 id），不进存储；
   解析与构造只允许走 `ds_models.parse_ds_choice()` / `compose_ds_choice()` 这一对 API，
-  `selection_to_choice()` 负责存储态到线格式的转换。`DS_MODELS` 是渠道、规格的唯一映射。
-- Kimi 不支持 `/model`。外部 CLI 任务 provider 的模型不在此机制内，固定于各自配置。
+  `selection_to_choice()` 负责存储态到线格式的转换。`DS_MODELS` 只映射 DeepSeek 渠道和规格。
+- Kimi 不支持 `/model`。独立任务可从执行者实际可用的型号中选择，默认值与项目主助手分开。
 
 ## 生命周期
 
@@ -276,8 +311,7 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
 执行姿态只有：
 
 - `running`：Root turn 或原生 Child Agent 正在工作；
-- `owner_reviewing`：原问题卡已经展示，隔离的 Project Owner 正在判断是否能代答；用户仍可
-  直接选择，先完成的有效回答生效；
+- `owner_reviewing` 表示独立审阅已送达的项目汇报。
 - `waiting_user`：Codex 原生 `request_user_input` 正在等待答案；
 - `waiting_external`：明确等待系统外部事件；
 - `idle`：当前没有运行中的 turn，随时可继续。
@@ -295,10 +329,16 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
 - 一个项目对应一个持久 Root thread id；每条项目消息进入或 steer 到该 thread。
 - 服务进程内复用同一个 app-server client 和已连接的 Root thread；turn 结束只释放本轮状态，
   不重复启动进程或回放历史。服务重启时才使用持久 thread id 恢复。
-- Codex 自己负责 rollout、历史截断、compaction 和 Child Agent `fork_turns`。MAC 在创建和
-  恢复 thread 时传入相同的 8 万 Token 自动压缩配置，用户原文直接进入原生 turn；宿主不在
-  turn 前另行启动或等待手动压缩，也不读取、重写或自行摘要对话历史。压缩 item 完成不等于
-  用户 turn 完成；成功、失败和中断都以原生 `turn/completed` 为准。
+- Codex 自己负责 rollout、历史截断、compaction 和 Child Agent `fork_turns`。在
+  `/multi proactive` 下，创建和恢复 thread 时均由 Codex 根据所选模型和原生配置确定
+  自动压缩门槛与计数范围。模型窗口和预留空间仍生效。较大的窗口可能降低压缩频率，
+  也可能增加单次输入量和等待时间。`/multi native` 切回原生派工和此前的 8 万 Token 门槛。
+- 服务准备发重启预告时停止排队旧进度快照，允许在途发送收尾。各执行线程并行确认暂停，
+  2 秒内未确认时只跳过对应项目的预告，仍按原流程处理续接。已持久保存续接的中断
+  由恢复进度接替，手动停止、真实完成和失败仍独立报告。无回执的旧卡不自动重发。
+- 用户原文直接进入原生 turn。宿主不在 turn 前另行启动或等待手动压缩，也不读取、重写或
+  自行摘要对话历史。压缩 item 完成不等于用户 turn 完成。成功、失败和中断都以原生
+  `turn/completed` 为准。
 - 一轮累计 Token 会在每次工具往返时重复计算并大量命中缓存，只用于用量展示；上下文大小
   展示使用 app-server 的 `tokenUsage.last.inputTokens`，不得拿累计输入误判会话长度或触发
   宿主维护。原生压缩用量计入本轮累计差值一次。
@@ -315,26 +355,22 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
 
 - Root Agent 是唯一智能对话身份，但不是一个特殊的 Coordinator 类型。
 - 系统能读取、推导或验证的信息由 Agent 自己取得。
-- 只有偏好、授权或系统无法取得的外部事实才询问用户。
-- `request_user_input` 始终先投影原问题/审批卡，再由隔离执行的 Project Owner 评估。只有依据
-  充分、风险低且可撤销的选择才能由 AI 代答；偏好、授权、凭证、真实费用、外部事实和不可逆操作
-  仍交给用户。
-- AI 代答时，必须关闭原问题/审批交互，把决定、依据、影响和调整入口作为后来事件追加在时间线
-  最新位置；不得将选择和提交状态补写回更早的卡片。原卡无法撤回时保持历史内容不变，持久状态
-  负责拒绝迟到回调。
-- 每份完整 Root 结果汇报成功展示后统一触发一次 Owner 审阅。长汇报只审阅一次；Owner 有充分依据
-  直接决定时，把决定追加在同一结果卡；需要用户选择时，先结束结果卡，再在时间线最新位置发送
-  可操作的建议/选择卡。需要继续执行时只把已经公开的决定送回同一 Root Thread。无未决事项时
-  不生成选择卡，也不启动额外 Turn。
+- `request_user_input` 和原生审批先展示原卡。审批命中当前项目、用户和机器人绑定的授权时自动处理。
+  其他问题和审批由用户在原卡回答。
+- 每份完整 Root 结果汇报成功展示后，已启用的 Owner 审阅一次。收尾意见附在结果卡下方，有可执行建议或需要用户决定时才另发选择卡。回执只确认送达。
 - 汇报送达后先持久化 Owner 审阅任务，再释放项目执行锁；Owner 的独立模型调用不得阻塞用户下一轮
-  消息。最后一张汇报卡原地投影审阅中/已审阅/失败状态；无需继续执行的具体意见留在原汇报卡。服务重启时只恢复
+  消息。汇报末页仍在时间线末尾时原地更新审阅状态。若其间插入其他卡，沿用同一投递记录，
+  在最新位置重发带审阅意见或失败原因的汇报末页，补发时也不生成单独的审阅卡。服务重启时只恢复
   未完成的审阅任务，不重放已经完成的 Root Turn 或结果卡。若审阅完成前已有更新轮次，旧审阅
   标记为被后续消息接管，不得再修改 Owner 状态、发决定或推动执行。
 - Owner 开关按 Project 持久化。关闭时不创建新的汇报审阅任务，也不参与原生问题或审批；已有问题
   仍按原协议直接等待用户。已经在执行的 Owner 结果若在关闭后返回，只能作废，不能晚到发卡或改状态。
-- Owner 对方向存在有意义但低把握的建议时，不生成纯文字建议；结构化返回至少一项具体建议，有真实取舍时返回实际存在的互斥选项，由同一张
-  选择卡承载；提交前可在原卡暂存选项，提交后关闭原卡，在时间线最新位置追加选择结果，
-  并将其作为新用户指令交给 Root。
+- Owner 普通建议只展示能启动具体工作的 `execute`。有实际取舍时，优先提供 2–3 个可独立选择的方案，写清各自的交付范围、成本或风险。推荐项排第一，由用户决定。只有一个有用方案就只给一个。收尾或暂停时只返回 `record_only`，结论附在汇报里，不创建待选记录或单独的选择卡。确实需要用户明确决定时，`require_user` 保留拒绝选项。
+- 宿主先用完整原始选项判断未完原任务能否续做，再过滤普通建议的按钮。飞书、微信和选择记录使用同一份实际展示的选项，过滤不会给任何操作增加授权。
+  提交前可在原卡暂存选项，提交后关闭原卡，在时间线最新位置追加选择结果。
+  只有用户明确提交 `execute` 选项才将该选择作为新用户指令交给 Root。建议和执行前确认的选中项说明随请求和公开回复上下文保留。多方案时，推荐项不会覆盖用户选择。置信度、历史偏好和沉默都不能授权新工作。
+- 宿主续办未完原任务时只按真人原指令执行。后续审阅将同一项目、会话和原指令对应的上轮审阅依据单列为证据，对照选中项说明和公开汇报核实欠交内容。用户要求直接查看的内容要有展示或可访问的交付凭据。
+- 同一真人指令再次自动续做前，宿主核对上次实际领取的欠交清单。剩余项必须是上次清单的非空真子集，新增交付的引文须出现在本轮公开汇报中且上轮没有。缺少清单或证据时停止自动续做，在原报告上说明原因。重启补投和领取任务时执行相同检查。用户追加的新指令单独判断。
 - Project Owner 不是 Root 动态工具、Coordinator 或第二条工作流。每次判断使用独立临时 Thread，
   不读取 Root 隐藏对话、reasoning、工具日志或其他项目内容；进程 cwd 位于项目目录之外。它可以
   读取已成功送达用户的结果/决策卡、同一用户明确选择的带时间历史和白名单只读管理工具；Owner
@@ -368,27 +404,17 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
   和原文上下文的人类规则，加上项目历史和未完成公开决定；无法可靠解决冲突时询问用户。
 - 项目决定、承诺和结果引用按 Project 隔离。ProjectHistoryRound 从用户指令开始，在同一 Turn 接受
   steer 补充，并在汇报成功展示后记录最终结果；`/new` 只替换 provider Thread，不删除项目历史。
-  Owner 的输入先按权威层提供本轮真人指令、ProjectPolicy、全部生效用户策略和未完成
-  承诺，再按证据层提供当前与最近 5 轮的结果级摘要；完整汇报和更早轮次可通过 `read_project_history` 查看，历史真人
-  指令可通过 `read_user_authority_history` 单独读取。汇报是待审查声明，不得覆盖目标或人类权威记录。
+  Owner 先对照最新真人指令和本轮完整公开汇报，再参考项目原则、用户偏好和最近五轮摘要。更早历史按需通过只读工具读取。
 - 汇报审阅同时接收请求来源。只有 `human` 来源的本轮用户原话是新增范围和授权证据；
   `project_owner` 和 `system_recovery` 产生的执行文字不得被再次解释为用户授权。旧决定和历史证据不能让
   状态查询、解释或只读请求意外恢复历史工作；继续执行必须与本轮请求和已展示汇报一致。
-- 同一 Root Turn 内已经展示并生效的问题/审批决定属于下一份结果审阅的必要上下文；Owner 不得
-  对同一事项重复决定。每轮汇报后的 Owner 都至少给出一条具体意见；只有 `continue_execution=true`
-  才会交回 Root 执行，不需要继续时明确建议保持现状、关注点或下一次最值得做的事。
-- 汇报决定交回 Root 时可以携带内部关联 ID 用于去重和定位，但该 ID 不表达父子决定，也不把旧 Owner
-  判断继承为用户权威。每次后续审阅都重新从最新真人原话、有效用户原则和项目历史判断下一步；执行结果
-  作为新事件追加，不回写原决定卡。
-- 用户和 Owner 可能同时处理同一问题。后台以持久化的原子认领保证第一个有效回答生效；Owner
-  应用失败时释放认领，原问题卡继续等待用户；答案已经原子落库后，卡片发送失败由 outbox 重试，
-  不得回滚已返回 Codex 的答案，也不得在落库前显示假成功。
-- `ProjectOwnerReview` 保存决定、依据、影响、是否续推、用户偏好更新和项目原则更新；
+- 同轮已经生效的选择作为参考。用户选中 `execute` 才能通过建议卡启动工作。`record_only`、静默和历史授权均不推进下一轮。
+- `ProjectOwnerReview` 保存建议、依据、影响、用户偏好和项目原则更新。旧版续推字段只用于历史记录。
   `ProjectOwnerState` 仅保留为旧数据库迁移输入，新运行路径不再写入，避免同一状态存在两份权威副本。
 - Owner 执行后端通过 provider registry 构造；当前默认注册 Codex 实现，但治理协议、数据模型和卡片不
   依赖 Codex 类型。新增后端应实现同一隔离、只读、结构化输出契约，而不是改 Owner 业务流程。
 - Owner 默认预载当前真人指令、全部 ProjectPolicy、未完成承诺、全部生效用户策略，
-  以及当前/最近 5 轮的结果摘要、三条近期决定和最近 5 条跨项目真人选择；用户策略默认只携带结论、
+  以及本轮完整汇报、最近 5 轮的结果摘要、三条近期决定和最近 5 条跨项目真人选择；用户策略默认只携带结论、
   适用范围、置信度和来源引用。完整技术汇报、偏好原始证据、
   更早选择、原始用户历史与链接按需通过只读管理
   工具读取。Owner 对 Root 只表达用户价值、优先级、结果和边界，不输出文件、命令、协议字段或排查
@@ -433,7 +459,11 @@ Project 只表达长期项目关系：`active / paused / cancelled`。一次 Roo
   用量放在默认折叠的详情中。成功结果卡汇总本轮参与者及其返回状态，最多列出四位参与者。
   最终采用哪些结果由 Project Lead 在交付正文中说明。
 
-## 外部 provider 选择
+## MAC MCP 派工与外部 provider 选择
+
+项目持久会话是用户入口。通过 MAC MCP 接单的任何执行者都可以查询 `list_agents`，选择合适的同事，用 `delegate_tasks` 并行交办和逐级收回结果。固定项目入口不影响明确选择其他执行器接单，项目会话仍留在原入口。MAC 统一校验权限、任务期限和批次预算，跟踪父任务，为写任务预约文件并生成隔离补丁。见[接入与冲突处理](coding-agent-integration.md)。
+
+以下是保留的手动 CLI 兼容接口。
 
 - `run_external_agent` 的 `provider` 由 Root Agent 在调用时显式选择，runtime 严格执行该
   provider，不静默 fallback。

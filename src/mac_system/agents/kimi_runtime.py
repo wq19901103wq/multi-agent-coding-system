@@ -11,14 +11,23 @@ import inspect
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 from uuid import uuid4
 
+try:
+    import tomllib
+except ImportError:  # Python 3.10
+    import tomli as tomllib
+
 from mac_system.agents.process_lifecycle import stop_process_tree
+from mac_system.agents.approval_adapter import UserInputRequest, operation_approval
+from mac_system.agents.local_mcp import MacMCP
 from mac_system.agents.root_runtime import (
-    AgentEvent, ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext,
-    TurnResult, _isolated_project_process_env,
+    NativeApprovalHandler, ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext, request_wire_approval,
+    TurnResult, _DELEGATION_GUIDANCE, _isolated_project_process_env, finish_cleanup,
 )
+from mac_system.utils.redaction import redact_text
 
 
 logger = logging.getLogger(__name__)
@@ -28,13 +37,77 @@ class KimiWireError(ProjectLeadRuntimeError):
     pass
 
 
+KIMI_FLASH = "k3.2-flash"
+KIMI_FLASH_KEY = f"kimi-code/{KIMI_FLASH}"
+
+
+def _flash_profile(env: dict[str, str]) -> str:
+    """Bind Flash to the CLI's own Kimi Code account, even with a stale model list."""
+    share_dir = Path(env.get("KIMI_SHARE_DIR") or Path.home() / ".kimi").absolute()
+    try:
+        with (share_dir / "config.toml").open("rb") as stream:
+            data = tomllib.load(stream)
+    except (OSError, ValueError) as exc:
+        raise KimiWireError("无法读取 Kimi Code 配置，请用 Kimi CLI 登录后重试。") from exc
+    provider = "managed:kimi-code"
+    providers = data.get("providers")
+    profile = providers.get(provider) if isinstance(providers, dict) else None
+    if (not isinstance(profile, dict) or profile.get("type") != "kimi"
+            or not profile.get("oauth")
+            or str(profile.get("base_url", "")).rstrip("/") != "https://api.kimi.com/coding/v1"):
+        raise KimiWireError("缺少 Kimi Code 官方登录配置，请用 Kimi CLI 登录后重试。")
+    # CLI 1.17 resolves --model against its local table *before* applying
+    # KIMI_MODEL_NAME. The older entry supplies only the same account binding.
+    models = data.get("models")
+    if not isinstance(models, dict):
+        models = {}
+    key = KIMI_FLASH_KEY if KIMI_FLASH_KEY in models else "kimi-code/kimi-for-coding"
+    model = models.get(key)
+    if not isinstance(model, dict) or model.get("provider") != provider:
+        raise KimiWireError("请在 Kimi CLI 中使用 /model 刷新 Kimi Code 模型目录。")
+    for name in ("KIMI_BASE_URL", "KIMI_API_KEY"):
+        env.pop(name, None)
+    env.update(KIMI_SHARE_DIR=str(share_dir), KIMI_MODEL_NAME=KIMI_FLASH, KIMI_MODEL_MAX_CONTEXT_SIZE="1048576",
+               KIMI_MODEL_CAPABILITIES="thinking,image_in,video_in")
+    return key
+
+
+def kimi_mcp_options(directory: Path, endpoint: dict, *, worker: bool) -> list[str]:
+    """A per-process agent spec and MCP file replace native delegation in managed mode."""
+    spec = directory / "agent.yaml"
+    config = directory / "mcp.json"
+    if worker:
+        # No native filesystem, shell, subagents, global MCP servers or skills.
+        (directory / "system.md").write_text("Follow the supplied task contract.", encoding="utf-8")
+        skills = directory / "skills"
+        skills.mkdir()
+        agent = {"name": "mac-worker", "system_prompt_path": "system.md", "tools": [], "subagents": {}}
+    else:
+        agent = {
+            "extend": "default", "subagents": {},
+            "exclude_tools": ["kimi_cli.tools.multiagent:Task", "kimi_cli.tools.multiagent:CreateSubagent"],
+            "system_prompt_args": {"ROLE_ADDITIONAL": _DELEGATION_GUIDANCE},
+        }
+    spec.write_text(json.dumps({"version": 1, "agent": agent}), encoding="utf-8")
+    server = {"url": endpoint["url"], "headers": {
+        entry["name"]: entry["value"] for entry in endpoint["headers"]
+    }}
+    with config.open("x", encoding="utf-8") as handle:
+        config.chmod(0o600)
+        json.dump({"mcpServers": {"mac": server}}, handle)
+    options = ["--agent-file", str(spec), "--mcp-config-file", str(config)]
+    if worker:
+        options.extend(["--skills-dir", str(skills)])
+    return options
+
+
 class KimiWireThread(ProjectLeadRuntime):
     provider_id = "kimi_code"
     display_name = "Kimi"
 
     def __init__(self, *, kimi_bin, cwd, tools, event_handler=None,
                  server_request_handler=None, model=None, request_timeout_seconds=60,
-                 silence_timeout_seconds=300, agent_file=None, mcp_config_file=None):
+                 silence_timeout_seconds=300, tool_timeout_seconds=600, agent_file=None, mcp_config_file=None):
         self.kimi_bin = str(kimi_bin)
         self.cwd = Path(cwd)
         self.active_model = model
@@ -42,8 +115,11 @@ class KimiWireThread(ProjectLeadRuntime):
         self.active_turn_id = None
         self.request_timeout_seconds = request_timeout_seconds
         self.silence_timeout_seconds = silence_timeout_seconds
+        self.tool_timeout_seconds = max(silence_timeout_seconds, tool_timeout_seconds)
         self.agent_file = agent_file
         self.mcp_config_file = mcp_config_file
+        self._mcp = self._launch_dir = None
+        self._requests = 0
         self.update_bindings(tools=tools, event_handler=event_handler,
                              server_request_handler=server_request_handler)
         self._process = None
@@ -51,8 +127,10 @@ class KimiWireThread(ProjectLeadRuntime):
         self._stderr = None
         self._pending = {}
         self._closing = False
+        self._interrupted = False
         self._sequence = 0
         self._prompt_id = None
+        self._prompt_start: asyncio.Event | None = None
         self._inbound = asyncio.Queue()
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
@@ -73,6 +151,7 @@ class KimiWireThread(ProjectLeadRuntime):
             await self.close()
         self.thread_id = thread_id
         self._inbound = asyncio.Queue()
+        self._closing = False
         # --yolo keeps parity with the Codex (approval_policy="never") and
         # Claude (--dangerously-skip-permissions) links: MAC centrally owns
         # approval surfacing, so the Kimi process must not emit an
@@ -83,11 +162,19 @@ class KimiWireThread(ProjectLeadRuntime):
             command += ["--agent-file", str(self.agent_file)]
         if self.mcp_config_file is not None:
             command += ["--mcp-config-file", str(self.mcp_config_file)]
+        env = _isolated_project_process_env(os.environ)
         if self.active_model:
-            command += ["--model", self.active_model]
+            profile = _flash_profile(env) if self.active_model == KIMI_FLASH else self.active_model
+            command += ["--model", profile]
         try:
+            if any(tool.mcp_only for tool in self.tools.values()):
+                if self.agent_file is not None or self.mcp_config_file is not None:
+                    raise KimiWireError("Cannot override an isolated Kimi agent profile")
+                self._launch_dir = tempfile.TemporaryDirectory(prefix="mac-kimi-lead-")
+                self._mcp = MacMCP(self, extensions_only=True)
+                command += kimi_mcp_options(Path(self._launch_dir.name), await self._mcp.start(), worker=False)
             self._process = await asyncio.create_subprocess_exec(
-                *command, cwd=str(self.cwd), env=_isolated_project_process_env(os.environ),
+                *command, cwd=str(self.cwd), env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, start_new_session=True,
                 limit=16 * 1024 * 1024,
@@ -98,7 +185,7 @@ class KimiWireThread(ProjectLeadRuntime):
                 "protocol_version": "1.3", "client": {"name": "mac-system", "version": "1.0"},
                 "capabilities": {"supports_question": True},
                 "external_tools": [{"name": t.name, "description": t.description,
-                                    "parameters": t.input_schema} for t in self.tools.values()],
+                                    "parameters": t.input_schema} for t in self.tools.values() if not t.mcp_only],
             })
             if (result.get("external_tools") or {}).get("rejected"):
                 raise KimiWireError("Kimi rejected MAC extension tools")
@@ -113,10 +200,18 @@ class KimiWireThread(ProjectLeadRuntime):
 
     async def _write(self, message):
         async with self._write_lock:
+            if message.get("method") == "prompt" and self._prompt_start is not None:
+                if self._prompt_start.is_set():
+                    return False
+                # No await before stdin.write. Interrupts after the write
+                # must cancel the provider's turn instead.
+                self.check_turn_start()
+                self._prompt_start = None
             if self._process is None or self._process.returncode is not None:
                 raise KimiWireError("Kimi process is not running")
             self._process.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
             await self._process.stdin.drain()
+            return True
 
     async def _request(self, method, params=None):
         request_id = self._next_id()
@@ -168,28 +263,34 @@ class KimiWireThread(ProjectLeadRuntime):
         # Native structured errors are surfaced through prompt responses.
         # Unstructured stderr (crashes, auth/balance errors) must reach MAC
         # logs; previously a silent exit left "wire closed" with no reason.
+        mcp = self._mcp
         while line := await self._process.stderr.readline():
-            logger.warning("kimi stderr: %s", line.decode(errors="replace").rstrip())
-
-    async def _emit(self, kind, payload, events):
-        event = AgentEvent(kind, self.thread_id, self.active_turn_id, payload)
-        events.append(event)
-        if self.event_handler:
-            value = self.event_handler(event)
-            if inspect.isawaitable(value):
-                await value
+            line_text = line.decode(errors="replace").rstrip()
+            if mcp:
+                line_text = line_text.replace(mcp.token, "[REDACTED]")
+            logger.warning("kimi stderr: %s", redact_text(line_text))
 
     async def run_turn(self, text, *, output_schema=None):
         if output_schema is not None:
             raise KimiWireError("Kimi Wire does not support native output schemas")
         async with self._turn_lock:
-            if (self._process is None or self._process.returncode is not None
-                    or (self._reader is not None and self._reader.done())):
-                # Recover only before submitting a new request. resume_thread
-                # stops the old writers and keeps the native session; never
-                # replay a prompt that may already have executed tools.
-                await self.resume_thread(self.thread_id or str(uuid4()))
+            start_cancelled = self._prompt_start = asyncio.Event()
+            try:
+                if (self._process is None or self._process.returncode is not None
+                        or (self._reader is not None and self._reader.done())):
+                    # Reconnect before submitting a new request, without
+                    # replaying a prompt that may have executed tools.
+                    await self.resume_thread(self.thread_id or str(uuid4()))
+            except Exception:
+                if not start_cancelled.is_set():
+                    raise
+            finally:
+                self._prompt_start = None
+            if start_cancelled.is_set():
+                return TurnResult(self.thread_id or "", "", "interrupted", None, ())
+            self._prompt_start = start_cancelled
             self.active_turn_id = str(uuid4())
+            self._interrupted = False
             turn_id = self.active_turn_id
             self._terminal.clear()
             events, parts, requests, tool_ids = [], [], set(), {}
@@ -198,33 +299,34 @@ class KimiWireThread(ProjectLeadRuntime):
             async def complete_public_message(phase):
                 nonlocal message_id
                 if message_id is not None:
-                    await self._emit("item/completed", {
-                        "threadId": self.thread_id, "turnId": turn_id,
-                        "item": {"id": message_id, "type": "agentMessage",
-                                 "text": "".join(parts).strip(), "phase": phase},
-                    }, events)
+                    await self.report_activity(events, {"id": message_id, "type": "agentMessage",
+                                 "text": "".join(parts).strip(), "phase": phase}, completed=True)
                 parts.clear()
                 message_id = None
 
             self._prompt_id = self._next_id()
             try:
-                await self._emit("turn/started", {
-                    "threadId": self.thread_id, "turn": {"id": turn_id, "status": "inProgress"},
-                }, events)
-                await self._write({"id": self._prompt_id, "method": "prompt",
-                                   "params": {"user_input": text}})
+                await self.report_turn(events)
+                prompt = {"id": self._prompt_id, "method": "prompt",
+                          "params": {"user_input": text}}
+                if start_cancelled.is_set() or not await self._write(prompt):
+                    await self.report_turn(events, terminal={"id": turn_id, "status": "interrupted"})
+                    return TurnResult(self.thread_id, turn_id, "interrupted", None, tuple(events))
                 while True:
                     try:
                         message = await asyncio.wait_for(
-                            self._inbound.get(), self.silence_timeout_seconds,
+                            self._inbound.get(),
+                            self.tool_timeout_seconds if tool_ids else self.silence_timeout_seconds,
                         )
                     except asyncio.TimeoutError as exc:
                         for task in list(requests):
                             if task.done():
                                 requests.remove(task)
                                 task.result()
-                        if requests or tool_ids:
+                        if requests or self._requests:
                             continue
+                        if tool_ids:
+                            raise KimiWireError("Kimi tool stopped responding") from exc
                         raise KimiWireError("Kimi model stream stopped responding") from exc
                     if "closed" in message:
                         raise KimiWireError(message["closed"])
@@ -238,7 +340,7 @@ class KimiWireThread(ProjectLeadRuntime):
                         final = "".join(parts).strip()
                         status = ("interrupted" if native_status == "cancelled" else
                                   "completed" if native_status == "finished" and final
-                                  and not error and not tool_ids and not requests
+                                  and not error and not tool_ids and not requests and not self._requests
                                   else "failed")
                         payload = {"id": turn_id, "status": status}
                         if status == "failed":
@@ -246,7 +348,7 @@ class KimiWireThread(ProjectLeadRuntime):
                                 reason = str(error)
                             elif native_status != "finished":
                                 reason = f"Kimi returned terminal status: {native_status or 'no status'}"
-                            elif tool_ids or requests:
+                            elif tool_ids or requests or self._requests:
                                 reason = ("Kimi finished with unfinished tool calls or host requests; "
                                           "completion could not be confirmed")
                             else:
@@ -255,9 +357,7 @@ class KimiWireThread(ProjectLeadRuntime):
                         await complete_public_message(
                             "final_answer" if status == "completed" else "commentary"
                         )
-                        await self._emit("turn/completed", {
-                            "threadId": self.thread_id, "turn": payload,
-                        }, events)
+                        await self.report_turn(events, terminal=payload)
                         return TurnResult(self.thread_id, turn_id, status,
                                           final if status == "completed" else None, tuple(events))
                     envelope = message.get("params") or {}
@@ -274,33 +374,26 @@ class KimiWireThread(ProjectLeadRuntime):
                             continue
                         if message_id is None:
                             message_id = f"{turn_id}:message:{uuid4()}"
-                            await self._emit("item/started", {
-                                "threadId": self.thread_id, "turnId": turn_id,
-                                "item": {"id": message_id, "type": "agentMessage", "text": ""},
-                            }, events)
+                            await self.report_activity(events, {"id": message_id, "type": "agentMessage", "text": ""}, completed=False)
                         parts.append(delta)
-                        await self._emit("item/agentMessage/delta", {
-                            "threadId": self.thread_id, "turnId": turn_id,
-                            "itemId": message_id, "delta": delta,
-                        }, events)
+                        await self.report_text(events, message_id, delta)
                     elif kind == "ToolCall":
                         await complete_public_message("commentary")
                         name = (payload.get("function") or {}).get("name")
                         item_type = ("dynamicToolCall" if name in {"run_external_agent", "run_external_agents"}
                                      else "nativeToolCall")
                         tool_ids[payload["id"]] = (item_type, name)
-                        await self._emit("item/started", {"item": {
+                        await self.report_activity(events, {
                             "id": payload["id"], "type": item_type, "tool": name,
-                        }}, events)
+                        }, completed=False)
                     elif kind == "ToolResult":
                         item_type, name = tool_ids.pop(payload.get("tool_call_id"), ("nativeToolCall", None))
-                        await self._emit("item/completed", {"item": {
+                        await self.report_activity(events, {
                             "id": payload.get("tool_call_id"), "type": item_type, "tool": name,
                             "status": "failed" if (payload.get("return_value") or {}).get("is_error") else "completed",
-                        }}, events)
+                        }, completed=True)
                     elif kind in {"CompactionBegin", "CompactionEnd"}:
-                        await self._emit("item/started" if kind == "CompactionBegin" else "item/completed",
-                                         {"item": {"id": "compaction", "type": "contextCompaction"}}, events)
+                        await self.report_activity(events, {"id": "compaction", "type": "contextCompaction"}, completed=kind == "CompactionEnd")
                     # Other ContentParts include private thinking. Never
                     # persist them, SubagentEvent, or raw tool outputs.
                     for task in list(requests):
@@ -308,22 +401,26 @@ class KimiWireThread(ProjectLeadRuntime):
                             requests.remove(task)
                             task.result()
             finally:
+                self._prompt_start = None
+                self.active_turn_id = None
+                if self._mcp:
+                    await self._mcp.cancel_and_wait()
                 for task in requests:
                     task.cancel()
                 await asyncio.gather(*requests, return_exceptions=True)
                 self._prompt_id = None
-                self.active_turn_id = None
                 self._terminal.set()
 
     async def _answer(self, message):
         request_id = message["id"]
         envelope = message["params"]
         kind, payload = envelope["type"], envelope["payload"]
-        common = {"threadId": self.thread_id, "turnId": self.active_turn_id,
-                  "itemId": f"kimi:{self.thread_id}:{request_id}", "provider": "Kimi"}
+        item_id = f"kimi:{self.thread_id}:{request_id}"
         try:
             if kind == "ToolCallRequest":
                 tool = self.tools[payload["name"]]
+                if tool.mcp_only:
+                    raise KimiWireError("Use the private MAC MCP endpoint for this tool")
                 arguments = payload.get("arguments") or "{}"
                 arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
                 context = ToolContext(self.thread_id, self.active_turn_id,
@@ -337,12 +434,19 @@ class KimiWireThread(ProjectLeadRuntime):
                     "message": "", "display": [],
                 }}
             elif kind == "ApprovalRequest":
-                response = await self.server_request_handler("item/commandExecution/requestApproval", {
-                    **common, "approvalId": common["itemId"], "cwd": str(self.cwd),
-                    "command": str(payload.get("description") or payload.get("action") or ""),
-                    "reason": "Kimi 请求授权：" + str(payload.get("sender") or ""),
-                    "availableDecisions": ["accept", "acceptForSession", "decline"],
+                request = operation_approval(
+                    runtime=self, pending=lambda: not self._closing and not self._interrupted
+                    and self._process is not None and self._process.returncode is None,
+                    item_id=item_id, cwd=str(self.cwd),
+                    command=str(payload.get("description") or payload.get("action") or ""),
+                    reason="Kimi 请求授权：" + str(payload.get("sender") or ""),
+                    choices=("accept", "acceptForSession", "decline"),
+                )
+                response = await request_wire_approval(self, request, {
+                    "id": request_id, "result": {"request_id": payload["id"], "response": "approve"},
                 })
+                if response is None:
+                    return
                 decision = {"accept": "approve", "acceptForSession": "approve_for_session"}.get(
                     response.get("decision"), "reject")
                 result = {"request_id": payload["id"], "response": decision}
@@ -357,9 +461,7 @@ class KimiWireThread(ProjectLeadRuntime):
                     questions.append({"id": str(index), "question": text,
                                       "header": q.get("header", ""), "isOther": True,
                                       "options": [] if multi else q.get("options", [])})
-                response = await self.server_request_handler("item/tool/requestUserInput", {
-                    **common, "questions": questions,
-                })
+                response = await self._host_request(UserInputRequest(item_id, questions))
                 result = {"request_id": payload["id"], "answers": {
                     q["question"]: ",".join((response.get("answers", {}).get(str(i)) or {}).get("answers", []))
                     for i, q in enumerate(payload["questions"])
@@ -370,7 +472,16 @@ class KimiWireThread(ProjectLeadRuntime):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if kind == "ApprovalRequest" and isinstance(self.server_request_handler, NativeApprovalHandler):
+                # The pipe may already have accepted the response. Never reply twice.
+                await self._inbound.put({"closed": f"Kimi approval response failed: {exc}"})
+                return
             await self._write({"id": request_id, "error": {"code": -32603, "message": str(exc)}})
+
+    async def notify_completion(self, thread_id, turn_id, text):
+        # The turn drains its own MCP tasks before a new prompt can start.
+        if self._mcp and turn_id and (thread_id, turn_id) == (self.thread_id, self.active_turn_id):
+            await self.steer(turn_id, text)
 
     async def steer(self, turn_id, text):
         if not self.active_turn_id or turn_id != self.active_turn_id:
@@ -378,10 +489,14 @@ class KimiWireThread(ProjectLeadRuntime):
         await self._request("steer", {"user_input": text})
 
     async def interrupt(self, turn_id=None):
+        if self.active_turn_id and turn_id is not None and turn_id != self.active_turn_id:
+            raise KimiWireError("Kimi turn changed before interrupt")
+        if self._prompt_start is not None:
+            self._prompt_start.set()
+            return True
         if not self.active_turn_id:
             return True
-        if turn_id is not None and turn_id != self.active_turn_id:
-            raise KimiWireError("Kimi turn changed before interrupt")
+        self._interrupted = True
         await self._request("cancel")
         try:
             await asyncio.wait_for(self._terminal.wait(), self.request_timeout_seconds)
@@ -390,11 +505,18 @@ class KimiWireThread(ProjectLeadRuntime):
             return False
 
     async def close(self):
+        self._closing = True
         async with self._close_lock:
-            await self._close()
+            await finish_cleanup(self._close())
 
     async def _close(self):
         process = self._process
+        if self._mcp:
+            await self._mcp.close()
+            self._mcp = None
+        if self._launch_dir:
+            self._launch_dir.cleanup()
+            self._launch_dir = None
         if process is not None and process.returncode is None:
             # Mark a controlled shutdown so _read's EOF does not log a
             # misleading "wire closed"; a process that already crashed keeps

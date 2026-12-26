@@ -16,10 +16,9 @@ from mac_system.models import Project
 
 
 _MARKDOWN_LINK_RE = re.compile(
-    r"(?P<prefix>!?\[[^\]\n]*\]\()"
-    r"(?P<destination><[^>\n]+>|[^)\s]+)"
-    r"(?P<title>\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?"
-    r"(?P<suffix>\))"
+    r"(?P<image>!)?\[(?P<label>[^\]\n]*)\]\("
+    r"(?P<destination><[^>\n]+>|(?:[^()\n]|\([^()\n]*\))*?)"
+    r"(?P<title>[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'))?\)"
 )
 _LINE_SUFFIX_RE = re.compile(r"^(?P<path>.+?):\d+(?::\d+)?$")
 _VISUALIZE_ARTIFACT_RE = re.compile(r"visualize(?P<payload>\{.*?\})")
@@ -133,7 +132,7 @@ def rewrite_project_file_links(
     project: Project,
     settings: Settings,
 ) -> str:
-    """Rewrite only Markdown links that resolve to files in this project."""
+    """Sign project links and render report images as mobile links for Feishu."""
 
     if not text:
         return text
@@ -157,29 +156,49 @@ def rewrite_project_file_links(
     text = _VISUALIZE_ARTIFACT_RE.sub(rewrite_visualize, text)
 
     def replace(match: re.Match[str]) -> str:
+        image = bool(match.group("image"))
+        label = match.group("label")
         wrapped = match.group("destination")
-        destination = wrapped[1:-1] if wrapped.startswith("<") else wrapped
-        parsed = urlparse(destination)
+        if image:
+            wrapped = wrapped.strip()
+        if wrapped.startswith("<") and wrapped.endswith(">"):
+            destination = wrapped[1:-1]
+        elif not image and (not wrapped or re.search(r"\s", wrapped)):
+            return match.group(0)
+        else:
+            destination = wrapped
+        # Feishu interprets Markdown image targets as uploaded image keys.
+        # A URL (even a signed one) in that position rejects the entire card.
+        if image:
+            label = label.strip() or "查看图片"
+            if re.fullmatch(r"img_(?:v\d+_)?[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+", destination):
+                return match.group(0)
+            if not destination:
+                return unpublished(label)
+        try:
+            parsed = urlparse(destination)
+        except ValueError:
+            return unpublished(label) if image else match.group(0)
         if parsed.scheme in {"http", "https"}:
             host = (parsed.hostname or "").lower()
             if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
-                label = match.group("prefix").split("[", 1)[-1].rsplit("]", 1)[0]
                 return unpublished(label)
-            return match.group(0)
-        if destination.startswith(("mailto:", "#")):
-            return match.group(0)
-        requested_path = _path_without_line_suffix(project, destination)
-        public_url = build_project_file_url(project, requested_path, settings)
+            return f"[{label}]({destination})" if image else match.group(0)
+        if destination.startswith(("mailto:", "#")) or (image and parsed.scheme not in {"", "file"}):
+            return unpublished(label) if image else match.group(0)
+        try:
+            requested_path = _path_without_line_suffix(project, destination)
+            public_url = build_project_file_url(project, requested_path, settings)
+        except (OSError, RuntimeError, ValueError):
+            # Unresolvable paths should not prevent the rest of the report.
+            return unpublished(label)
         if public_url is None:
             candidate = destination[7:] if destination.startswith("file://") else destination
-            if Path(candidate).expanduser().is_absolute():
-                label = match.group("prefix").split("[", 1)[-1].rsplit("]", 1)[0]
+            if image or Path(candidate).expanduser().is_absolute():
                 return unpublished(label)
             return match.group(0)
-        return (
-            f"{match.group('prefix')}{public_url}"
-            f"{match.group('title') or ''}{match.group('suffix')}"
-        )
+        title = "" if image else match.group("title") or ""
+        return f"[{label}]({public_url}{title})"
 
     text = _MARKDOWN_LINK_RE.sub(replace, text)
 

@@ -120,5 +120,13 @@ def test_repository_license_matches_metadata_and_source_candidate(tmp_path):
         assert manifest["license_status"] == "selected"
         assert manifest["license"] == metadata["project"]["license"]
         assert archive.extractfile("mac-system-source/LICENSE").read() == license_text
+        for path in (
+            "src/mac_system/agents/skills/multi-agent/SKILL.md",
+            "scripts/run_daily_documentation_audit.py",
+            "scripts/run_mac_delivery_acceptance.py",
+            "scripts/run_mac_user_research.py",
+            "agent_roles/delivery_acceptance.toml",
+        ):
+            assert archive.extractfile(f"mac-system-source/{path}").read() == (root / path).read_bytes()
         license_entry = next(item for item in manifest["files"] if item["path"] == "LICENSE")
         assert license_entry["sha256"] == hashlib.sha256(license_text).hexdigest()

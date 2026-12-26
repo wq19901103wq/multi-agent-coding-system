@@ -65,6 +65,66 @@ def api(tmp_path):
     session.close()
 
 
+@pytest.mark.asyncio
+async def test_restart_preserves_live_forms_and_repairs_only_matching_withdrawals(api, monkeypatch):
+    from mac_system.core.root_sessions import RootSessionStore, recover_interrupted_native_turns
+    from mac_system.models import ASYNC_USER_INPUT_STAGE, CardProjection, Project
+
+    _, service, _ = api
+    session = service.session
+    project = Project(id="p", name="demo", workspace_path="/tmp/demo", feishu_chat_id="oc-chat")
+    session.add(project)
+    session.commit()
+    store = RootSessionStore(session)
+    store.set_native_thread("p", "thread")
+    store.begin_turn("p", user_request="继续")
+    store.set_turn("p", turn_id="turn", status="running")
+    forms = {}
+    for name in ("live", "withdrawn", "replaced", "obsolete", "answered"):
+        form = await service.create_question_interaction(
+            "p", None, 1, "ACTIVE", "root_agent", ASYNC_USER_INPUT_STAGE,
+            "old-thread" if name == "obsolete" else "thread",
+            [{"question_id": "1", "question": "继续吗？"}],
+        )
+        forms[name] = form
+        form.card_message_id = "new" if name == "replaced" else name
+        if name == "answered":
+            form.status = "answered"
+        # Seed historical rows directly, before the live recall hook existed.
+        session.add(CardProjection(
+            id=name, projection_key=f"question:{form.id}", project_id="p",
+            subject_type="question_interaction", subject_id=form.id, card_kind="question",
+            provider_message_id=name,
+            lifecycle_status="pending" if name in ("live", "obsolete") else "recalled",
+        ))
+        session.commit()
+
+    recovered = recover_interrupted_native_turns(session)
+    assert service.expire_recalled_questions() == 1
+    assert service.expire_recalled_questions() == 0
+    session.commit()
+
+    @contextmanager
+    def scope():
+        yield session
+
+    bridge = AsyncMock()
+    monkeypatch.setattr(api_main, "session_scope", scope)
+    monkeypatch.setattr(api_main, "get_feishu_bot_accounts", lambda _: {"default": object()})
+    monkeypatch.setattr(api_main, "create_feishu_bridge", lambda *_: bridge)
+    await api_main._reconcile_interrupted_root_cards(recovered)
+    bridge.delete_message.assert_awaited_once_with("obsolete")
+    assert forms["live"].status == forms["replaced"].status == "pending"
+    assert forms["answered"].status == "answered"
+    withdrawn = forms["withdrawn"]
+    assert withdrawn.status == "expired" and withdrawn.answered_at is None
+    assert service.get_questions_for_interaction(withdrawn.id)[0].status == "expired"
+    assert not service.claim_question_interaction(withdrawn.id, resolution_source="user:owner")
+    assert service.claim_question_interaction(forms["live"].id, resolution_source="user:owner")
+    assert await api_main._reconcile_closed_interaction_projections() == 0
+    bridge.delete_message.assert_awaited_once_with("obsolete")
+
+
 def test_health_reports_startup_version(api, monkeypatch):
     client, _, _ = api
     expected = source_version()
@@ -196,7 +256,15 @@ async def test_restart_keeps_root_and_owner_in_account_process(api, monkeypatch,
         monkeypatch.setattr(api_main, name, AsyncMock(return_value=0))
     monkeypatch.setattr(runtime_module, "build_agent_runtime", lambda *args: object())
     monkeypatch.setattr(root_agent, "register_root_service_loop", Mock())
-    monkeypatch.setattr(root_agent, "close_root_threads", AsyncMock())
+    shutdown = []
+    async def pause():
+        shutdown.append("pause")
+        return {"unconfirmed"}
+
+    monkeypatch.setattr(root_agent, "pause_root_progress_for_restart", pause)
+    monkeypatch.setattr(api_main, "_send_shutdown_forecast_cards",
+                        AsyncMock(side_effect=lambda skip: shutdown.append(("forecast", skip))))
+    monkeypatch.setattr(root_agent, "close_root_threads", AsyncMock(side_effect=lambda: shutdown.append("close")))
     local_root, local_owner = Mock(), Mock()
     monkeypatch.setattr(root_agent, "schedule_root_turn", local_root)
     monkeypatch.setattr(root_agent, "schedule_project_owner_review", local_owner)
@@ -210,6 +278,7 @@ async def test_restart_keeps_root_and_owner_in_account_process(api, monkeypatch,
             assert not clients
             service.session.expire_all()
             assert store.get_restart_recovery(project.id) is not None
+    assert shutdown == ["pause", ("forecast", {"unconfirmed"}), "close"]
     assert sorted(stopped) == (["bot-a", "bot-b"] if account_available else [])
 
 
@@ -620,9 +689,15 @@ async def test_disconnected_recovery_drain_schedules_system_recovery_turn(
     scheduled = []
 
     class FakeOrchestrator:
+        def __init__(self, session):
+            self.session = session
+
         def schedule_root_agent(
             self, project_id, trigger, *, visible_request=None, request_origin=None
         ):
+            store = RootSessionStore(self.session)
+            store.begin_turn(project_id, user_request=trigger)
+            store.set_turn(project_id, turn_id="started", status="running")
             scheduled.append(
                 {
                     "project_id": project_id,
@@ -648,7 +723,7 @@ async def test_disconnected_recovery_drain_schedules_system_recovery_turn(
         },
     )
     monkeypatch.setattr(
-        api_main, "_build_orchestrator", lambda _session: FakeOrchestrator()
+        api_main, "_build_orchestrator", FakeOrchestrator
     )
 
     with pytest.raises(asyncio.CancelledError):
@@ -661,53 +736,24 @@ async def test_disconnected_recovery_drain_schedules_system_recovery_turn(
     assert "继续量子计算任务" in scheduled[0]["trigger"]
 
 
-def test_recovery_drain_respects_cooldown(api):
+def test_recovery_scan_has_no_project_cap_or_previous_attempt_delay(api):
     from mac_system.core import auto_recovery
     from mac_system.core.root_sessions import RootSessionStore
     from mac_system.models import Project
 
     _, service, _ = api
-    project = Project(
-        id="cooldown-proj",
-        name="cooldown",
-        task_type="feature",
-        description="cooldown",
-        status="active",
-        execution_status="idle",
-        workspace_path="/tmp/cooldown-proj",
-        context={
-            "orchestration_mode": "root_agent",
-            "queued_user_request_ts": datetime.utcnow().isoformat(),
-        },
-    )
-    service.session.add(project)
-    service.session.commit()
-    RootSessionStore(service.session).ensure("cooldown-proj")
-    service.session.commit()
-    config = {"cooldown_seconds": 1800, "max_per_scan": 3, "failed_round_window_hours": 6}
     session = service.session
-
-    project.context = {
-        **(project.context or {}),
-        auto_recovery.LAST_ATTEMPT_KEY: (
-            datetime.utcnow() - timedelta(seconds=100)
-        ).isoformat(),
-    }
-    session.add(project)
-    session.commit()
-    assert auto_recovery.list_disconnected_candidates(session, config) == []
-
-    project.context = {
-        **(project.context or {}),
-        auto_recovery.LAST_ATTEMPT_KEY: (
-            datetime.utcnow() - timedelta(hours=2)
-        ).isoformat(),
-    }
-    session.add(project)
-    session.commit()
-    assert [
-        p.id for p, _ in auto_recovery.list_disconnected_candidates(session, config)
-    ] == ["cooldown-proj"]
+    for n in range(5):
+        pid = f"queued-{n}"
+        session.add(Project(
+            id=pid, name=pid, status="active", workspace_path=f"/tmp/{pid}",
+            context={"auto_recovery_last_attempt_ts": datetime.utcnow().isoformat()},
+        ))
+        session.commit()
+        RootSessionStore(session).pend_queued_request(pid, "new input")
+    legacy = {"max_per_scan": 3, "cooldown_seconds": 1800}
+    found = auto_recovery.list_disconnected_candidates(session, legacy)
+    assert {p.id for p, _ in found} == {f"queued-{n}" for n in range(5)}
 
 
 def test_recovery_drain_skips_running_and_waiting_user(api):
@@ -751,3 +797,129 @@ def test_recovery_drain_skips_running_and_waiting_user(api):
     ]
 
     assert ids == ["qualified"]
+
+
+def test_recovery_drain_rescues_stuck_running_sessions(api):
+    """begin_turn-realistic stuck state: execution_status running, queued consumed,
+    last_error cleared, no turn ever bound, row.updated_at frozen (no events)."""
+    from mac_system.core import auto_recovery
+    from mac_system.core.root_sessions import RootSessionStore
+    from mac_system.models import Project
+
+    _, service, _ = api
+    session = service.session
+
+    def add(project_id, user_request="继续"):
+        session.add(
+            Project(
+                id=project_id,
+                name=project_id,
+                task_type="feature",
+                description=project_id,
+                status="active",
+                execution_status="idle",
+                workspace_path=f"/tmp/{project_id}",
+                context={"queued_user_request_ts": datetime.utcnow().isoformat()},
+            )
+        )
+        session.commit()
+        store = RootSessionStore(session)
+        # Mirrors the real begin_turn: consumes the queued stamp, clears
+        # last_error and projects execution_status="running" with no turn id.
+        # TURN_STARTED never bound because the native thread no longer matches.
+        store.begin_turn(project_id, user_request=user_request)
+        return store
+
+    stale = datetime.utcnow() - timedelta(minutes=30)
+    fresh = datetime.utcnow()
+    add("stuck-stale")
+    row = RootSessionStore(session).ensure("stuck-stale")
+    row.updated_at = stale
+    session.add(row)
+    add("stuck-fresh")
+    row = RootSessionStore(session).ensure("stuck-fresh")
+    row.updated_at = fresh
+    session.add(row)
+    add("bound")
+    row = RootSessionStore(session).ensure("bound")
+    row.active_turn_id = "turn-1"
+    row.updated_at = stale
+    session.add(row)
+    session.commit()
+    store = RootSessionStore(session).ensure("stuck-stale")
+    assert store.status == "running" and store.active_turn_id is None
+    project = session.get(Project, "stuck-stale")
+    assert project.execution_status == "running"
+    assert not (project.context or {}).get("queued_user_request_ts")
+    assert not (project.context or {}).get("last_error")
+    config = {
+        "cooldown_seconds": 1800,
+        "max_per_scan": 3,
+        "failed_round_window_hours": 6,
+        "stale_running_grace_seconds": 900,
+    }
+    ids = [
+        p.id
+        for p, _ in auto_recovery.list_disconnected_candidates(session, config)
+    ]
+
+    assert set(ids) == {"stuck-stale", "stuck-fresh"}
+
+    # A turn that binds between scan and claim voids the recovery claim based
+    # on the stale snapshot: the row EXISTS guard must reject it even though
+    # Project.updated_at is unchanged.
+    scanned = session.get(Project, "stuck-stale").updated_at
+    row = RootSessionStore(session).ensure("stuck-stale")
+    row.active_turn_id = "new-turn"
+    session.add(row)
+    session.commit()
+    project = session.get(Project, "stuck-stale")
+    assert auto_recovery.stamp_recovery_attempt(
+        session, project, scanned, row=RootSessionStore(session).ensure("stuck-stale")
+    ) is False
+
+
+def test_create_project_cannot_enable_automatic_approval(api):
+    client, service, _ = api
+    response = client.post("/projects", json={
+        "description": "A project with no operator authorization",
+        "approval_mode": "auto",
+    })
+    assert response.status_code == 400
+    assert service.list_projects() == []
+    assert list(service.settings.projects_dir.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_account_recovery_claims_once_only_in_idle_owning_process(api, monkeypatch):
+    from contextlib import asynccontextmanager
+    from mac_system.core import root_agent
+    from mac_system.core.root_sessions import RootSessionStore
+    from mac_system.feishu import ws_client
+    from mac_system.models import Project
+    from unittest.mock import Mock
+
+    _, service, _ = api
+    project = Project(id="recover", name="recover", status="active", workspace_path="/tmp/recover")
+    service.session.add(project)
+    service.session.commit()
+    store = RootSessionStore(service.session)
+    store.pend_queued_request(project.id, "continue once")
+    snapshot = {"project_at": project.updated_at, "session_at": store.ensure(project.id).updated_at}
+    target = Mock()
+
+    @asynccontextmanager
+    async def context(*args):
+        yield SimpleNamespace(service=service, orchestrator=target)
+
+    monkeypatch.setattr(ws_client, "_WsHandlerContext", context)
+    account = SimpleNamespace(id=project.bot_account_id)
+    async with root_agent._project_work(project.id):
+        await ws_client._schedule_account_recovery(account, project.id, snapshot)
+    target.schedule_root_agent.assert_not_called()
+    await ws_client._schedule_account_recovery(account, project.id, snapshot)
+    await ws_client._schedule_account_recovery(account, project.id, snapshot)
+    target.schedule_root_agent.assert_called_once()
+    call = target.schedule_root_agent.call_args
+    assert call.kwargs["request_origin"] == "system_recovery"
+    assert "continue once" in call.args[1]

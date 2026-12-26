@@ -1,3 +1,4 @@
+from mac_system.agents import owner_adapters
 import json
 from pathlib import Path
 
@@ -47,7 +48,7 @@ async def test_owner_memory_operations_use_sol(monkeypatch, operation, arguments
         async def close(self):
             captured["closed"] = True
 
-    monkeypatch.setattr(owner_memory_import, "CodexAppServerThread", FakeRuntime)
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", FakeRuntime)
 
     result = await getattr(owner_memory_import, operation)(
         *arguments, settings=Settings(_env_file=None)
@@ -58,6 +59,10 @@ async def test_owner_memory_operations_use_sol(monkeypatch, operation, arguments
     assert captured["thread_config"]["model_reasoning_effort"] == "xhigh"
     assert captured["ephemeral"] is True
     assert captured["sandbox"] == "read-only"
+    assert captured["tools"] == []
+    assert captured["environments"] == []
+    assert captured["approval_policy"] == "never"
+    assert captured["codex_home"] == captured["cwd"] / "codex-home"
     assert captured["closed"] is True
 
 

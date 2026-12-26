@@ -14,13 +14,16 @@ import tarfile
 TOP_LEVEL_FILES = (
     ".env.example", ".gitignore", "README.md", "CURRENT_STATE.md",
     "SECURITY.md", "CONTRIBUTING.md", "LICENSE", "pyproject.toml", "logging.yaml",
-    "agent_config.json",
+    "agent_config.json", "src/mac_system/agents/skills/multi-agent/SKILL.md",
+    "agent_roles/delivery_acceptance.toml", "agent_roles/git.toml",
 )
 DOC_FILES = (
     "architecture.md", "feishu_onboarding.md", "mac-design-principles.md",
     "testing-taxonomy.md", "interaction-spec.md", "release-readiness.md",
     "source-candidate-kimi-review-20261011.md", "long-conversation-maintenance.md",
     "architecture-review-20261012.md",
+    "chrome-browser.md", "coding-agent-integration.md", "mac-delivery-acceptance.md",
+    "daily-documentation-audit.md", "mac-user-research-sop.md",
 )
 SCRIPT_FILES = (
     "start_server.sh", "stop_server.sh", "run_server.sh",
@@ -29,6 +32,9 @@ SCRIPT_FILES = (
     "feishu_e2e.py", "evaluate_project_owner.py", "import_owner_preferences.py",
     "import_cc_connect_feishu_accounts.py", "prepare_source_release.py",
     "deploy_long_conversation_once.py",
+    "migrate_ds_selection_keys.py", "prepare_mac_followup_jobs.py",
+    "run_daily_documentation_audit.py", "run_mac_delivery_acceptance.py",
+    "run_mac_user_research.py",
 )
 
 

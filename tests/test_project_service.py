@@ -197,7 +197,7 @@ async def test_two_bot_accounts_can_use_same_directory_with_isolated_projects(
 
 
 @pytest.mark.asyncio
-async def test_retried_failed_root_report_closes_history_and_enqueues_owner_review(service):
+async def test_retried_failed_root_report_closes_history_without_owner_review(service):
     project = await service.create_project("retry-report", "feature", "完成项目")
     store = RootSessionStore(service.session)
     store.set_native_thread(project.id, "thread-retry")
@@ -236,9 +236,31 @@ async def test_retried_failed_root_report_closes_history_and_enqueues_owner_revi
     service.session.refresh(pending_history)
     assert pending_history.report_status == "failed"
     assert pending_history.report_content == "网络请求失败"
-    assert review is not None and review.status == "pending"
-    assert review.request_item_id == "report:turn-retry"
-    assert review.input_payload["history_round_id"] == pending_history.id
+    assert review is None
+    assert not service.list_recoverable_project_owner_reviews()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["project-owner-source-status:old:failed", "root-result:old:1"])
+async def test_receipt_cannot_reopen_failed_owner_or_replace_delivered_report(service, key):
+    project = await service.create_project("receipt", "feature", "report")
+    job = service.ensure_project_owner_review_job(
+        project.id, request_item_id="report:old", native_turn_id="old",
+        title="result", content="original", user_request="task",
+    )
+    service.fail_project_owner_review(job.id, "unavailable")
+    notice = service.enqueue_notification(
+        dedupe_key=key, recipient_id="oc-chat", recipient_type="chat_id",
+        intent_type="report", project_id=project.id,
+        payload={"card": build_content_card("status", "failed update"),
+                 "subject_type": "root_turn", "subject_id": "old",
+                 "lifecycle_status": "owner_review_failed"},
+    )
+    assert reconcile_retried_root_report(service, notice, message_id="om-update") is None
+    service.session.expire_all()
+    assert service.session.get(ProjectHistoryRound, job.input_payload["history_round_id"]).report_content == "original"
+    assert job.status == "failed"
+    assert service.mark_project_owner_review_running(job.id) is None
 
 
 @pytest.mark.asyncio
@@ -477,6 +499,39 @@ async def test_project_history_backfills_legacy_owner_review_without_execution_d
     assert rounds[0].report_content == "历史结果已展示。"
     assert "hidden_tool_output" not in str(rounds[0].model_dump())
     assert len(service.session.exec(select(ProjectHistoryRound)).all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_history_bootstrap_skips_archived_reviews_per_project(service):
+    from sqlalchemy import event
+
+    here = await service.create_project("here", "feature", "项目甲")
+    other = await service.create_project("other", "feature", "项目乙")
+    project_id = here.id
+    session = service.session
+    for n, (pid, turn) in enumerate([(project_id, "archived"), (project_id, None), (other.id, "missing")]):
+        session.add(ProjectHistoryRound(id=f"prior-{n}", project_id=pid, sequence=n + 1, native_turn_id=turn))
+    for n, turn in enumerate(["archived", "missing", "missing"]):
+        session.add(ProjectOwnerReview(
+            id=f"review-{n}", project_id=project_id, request_item_id=f"report:test-{n}",
+            native_turn_id=turn, outcome="completed", status="completed",
+            input_payload={"user_request": "补回旧指令", "content": "原汇报"},
+        ))
+    session.commit()
+    session.expunge_all()
+    loaded = []
+
+    @event.listens_for(session, "loaded_as_persistent")
+    def track_review(_, row):
+        if isinstance(row, ProjectOwnerReview):
+            loaded.append(row.native_turn_id)
+
+    rows = service.get_project_history_rounds(project_id)
+    assert [r.native_turn_id for r in rows] == ["archived", None, "missing"]
+    assert rows[-1].report_content == "原汇报" and "archived" not in loaded
+    loaded.clear()
+    assert len(service.get_project_history_rounds(project_id)) == 3
+    assert not loaded
 
 
 @pytest.mark.asyncio
@@ -1650,6 +1705,64 @@ async def test_project_policy_keeps_all_generalization_sources(service):
     assert policy.kind == "inferred"
     assert policy.strength == "default"
     assert policy.source_context["supporting_sources"] == supporting_sources
+
+
+@pytest.mark.asyncio
+async def test_reaffirmed_policy_retires_only_referenced_conflicts(service):
+    project = await service.create_project("scope", "feature", "demo")
+    other = await service.create_project("other", "feature", "demo")
+    grant = {"policy": "本组审批全部自动处理", "evidence": "这些审批都授权"}
+    stale, wait, current = service.add_project_policies(
+        project.id,
+        [
+            {"policy": "本组仅日常审批自动处理", "evidence": "旧摘要"},
+            {"policy": "本组费用审批单独确认", "evidence": "旧费用规则"},
+            grant,
+        ],
+        source_ref="old",
+    )
+    foreign = service.add_project_policies(other.id, [grant], source_ref="other")[0]
+    correction = {
+        **grant,
+        "replaces": [stale.id, current.id, foreign.id, wait.id],
+        "source_context": {"supporting_sources": [
+            {"source_ref": "new", "original_text": grant["evidence"]}
+        ]},
+    }
+    assert not service.add_project_policies(
+        project.id, [{**correction, "kind": "inferred"}], source_ref="guess"
+    )
+    assert stale.status == wait.status == "active"
+    assert not service.add_project_policies(project.id, [correction], source_ref="new")
+    service.session.expire_all()
+    assert [p.id for p in service.get_project_policies(project.id)] == [current.id]
+    assert current.supersedes_refs == [stale.id, wait.id]
+    assert [s["source_ref"] for s in current.source_context["supporting_sources"]] == [
+        "old", "new"
+    ]
+    assert stale.status == wait.status == "superseded"
+    assert foreign.status == "active"
+
+
+@pytest.mark.asyncio
+async def test_reaffirmed_preference_keeps_correction_in_its_scope(service):
+    project = await service.create_project("preference", "feature", "demo")
+    old = {"scope": "project", "preference": "重启前再确认", "evidence": "旧规则"}
+    grant = {"scope": "project", "preference": "已授权重启直接执行", "evidence": "直接重启"}
+    stale, current, broader = service.add_owner_memories(
+        "ou-owner", [old, grant, {**old, "scope": "global"}],
+        project_id=project.id, source_ref="old",
+    )
+    assert not service.add_owner_memories(
+        "ou-owner",
+        [{**grant, "replaces": ref} for ref in (current.id, broader.id, old["preference"])],
+        project_id=project.id, source_ref="new",
+    )
+    service.session.expire_all()
+    assert stale.status == "superseded"
+    assert current.status == broader.status == "active"
+    assert current.supersedes_id == stale.id
+    assert current.source_refs == ["old", "new"]
 
 
 @pytest.mark.asyncio

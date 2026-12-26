@@ -1,11 +1,14 @@
 import asyncio
-import json
 import logging
+import os
 
 import pytest
 
+from mac_system.agents.adapters import build_kimi
 from mac_system.agents.kimi_runtime import KimiWireThread, KimiWireError
-from mac_system.agents.root_runtime import DynamicTool
+from mac_system.agents.approval_adapter import ApprovalRequest
+from mac_system.agents.root_runtime import DynamicTool, ProjectLeadRuntimeContext
+from mac_system.config import Settings
 from tests.test_root_runtime import _FakeProcess
 
 
@@ -45,6 +48,7 @@ async def wire(monkeypatch, tmp_path):
         assert '--wire' in args and '--yolo' in args
         assert kwargs['start_new_session'] is True
         process.command = args
+        process.env = kwargs['env']
         return process
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
     runtime = KimiWireThread(kimi_bin='kimi', cwd=tmp_path, tools=[],
@@ -59,6 +63,53 @@ async def started(runtime, process):
     while not hasattr(process, 'prompt_id'):
         await asyncio.sleep(0)
     return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cached', [False, True])
+async def test_kimi_flash_uses_member_profile_only_in_selected_process(wire, tmp_path, monkeypatch, cached):
+    _, process = wire
+    profile = 'kimi-code/k3.2-flash' if cached else 'kimi-code/kimi-for-coding'
+    config = tmp_path / 'config.toml'
+    original = (
+        '[providers."managed:kimi-code"]\ntype = "kimi"\n'
+        'base_url = "https://api.kimi.com/coding/v1"\noauth = { storage = "file", key = "test" }\n'
+        f'[models."{profile}"]\nprovider = "managed:kimi-code"\n'
+    )
+    config.write_text(original)
+    monkeypatch.setenv('KIMI_SHARE_DIR', str(tmp_path))
+    monkeypatch.setenv('KIMI_BASE_URL', 'https://other.invalid')
+    monkeypatch.setenv('KIMI_API_KEY', 'other-credential')
+    monkeypatch.setenv('KIMI_MODEL_NAME', 'other-model')
+    runtime = build_kimi(Settings(), {}, ProjectLeadRuntimeContext(
+        cwd=tmp_path, tools=(), lead_model='k3.2-flash',
+    ))
+    try:
+        await runtime.resume_thread('kimi-session-uuid')
+        assert process.command[process.command.index('--model') + 1] == profile
+        assert process.env['KIMI_MODEL_NAME'] == runtime.active_model == 'k3.2-flash'
+        assert process.env['KIMI_MODEL_MAX_CONTEXT_SIZE'] == '1048576'
+        assert 'KIMI_API_KEY' not in process.env and 'KIMI_BASE_URL' not in process.env
+        assert os.environ['KIMI_MODEL_NAME'] == 'other-model'
+        assert os.environ['KIMI_API_KEY'] == 'other-credential'
+        assert config.read_text() == original
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_kimi_flash_rejects_untrusted_profile_before_spawn(wire, tmp_path, monkeypatch):
+    runtime, process = wire
+    monkeypatch.setenv('KIMI_SHARE_DIR', str(tmp_path))
+    (tmp_path / 'config.toml').write_text(
+        '[providers."managed:kimi-code"]\ntype = "kimi"\nbase_url = "https://other.invalid"\n'
+        'oauth = { storage = "file", key = "test" }\n'
+        '[models."kimi-code/k3.2-flash"]\nprovider = "managed:kimi-code"\n'
+    )
+    runtime.active_model = 'k3.2-flash'
+    with pytest.raises(KimiWireError, match='官方登录'):
+        await runtime.create_thread()
+    assert not hasattr(process, 'command')
 
 
 @pytest.mark.asyncio
@@ -82,6 +133,8 @@ async def test_wire_native_content_final_and_hidden_thinking(wire):
     assert any(e.kind == 'item/completed' and e.payload['item'].get('phase') == 'commentary'
                and e.payload['item']['text'] == 'progress only' for e in result.events)
     assert process.command[process.command.index('--session') + 1] == 'kimi-session-uuid'
+    assert '--model' not in process.command
+    assert process.env.get('KIMI_MODEL_NAME') == os.environ.get('KIMI_MODEL_NAME')
     await runtime.close()
 
 
@@ -205,7 +258,7 @@ async def test_wire_terminal_checks_pending_host_requests(wire, answered):
     runtime, process = wire
     entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def handler(_method, _params):
+    async def handler(request):
         entered.set()
         try:
             await release.wait()
@@ -318,15 +371,40 @@ async def test_wire_native_steer_and_cancel(wire):
 
 
 @pytest.mark.asyncio
+async def test_wire_mcp_notifications_and_turn_cleanup(wire):
+    runtime, process = wire
+    runtime.silence_timeout_seconds = 3
+    runtime.update_bindings(tools=[DynamicTool("delegate_tasks", "delegate", {"type": "object"},
+                                               lambda _: {}, mcp_only=True)],
+                            event_handler=None, server_request_handler=None)
+    task = await started(runtime, process)
+    assert process.messages[0]["params"]["external_tools"] == []
+    await runtime.notify_completion("old", runtime.active_turn_id, "wrong thread")
+    await runtime.notify_completion(runtime.thread_id, "old", "wrong turn")
+    await runtime.notify_completion(runtime.thread_id, runtime.active_turn_id, "ready")
+    assert [m["params"]["user_input"] for m in process.messages if m.get("method") == "steer"] == ["ready"]
+    background = asyncio.create_task(asyncio.Event().wait())
+    runtime._mcp.inflight.add(background)
+    background.add_done_callback(runtime._mcp.inflight.discard)
+    assert await runtime.interrupt(runtime.active_turn_id)
+    assert (await task).status == "interrupted"
+    assert background.cancelled() and not runtime._mcp.inflight
+
+
+@pytest.mark.asyncio
 async def test_wire_parallel_requests_approval_question_tool(wire):
     runtime, process = wire
     release = asyncio.Event()
     observed = []
-    async def handler(method, params):
-        observed.append((method, params))
+    async def handler(request):
+        observed.append(request)
         await release.wait()
-        if method.endswith('requestApproval'):
-            return {'decision': 'acceptForSession'}
+        if isinstance(request, ApprovalRequest):
+            questions, build = request.describe("Kimi", None)
+            assert "本会话允许" in [o["key"] for o in questions[0]["options"]]
+            answer = build({"approval_decision": "本会话允许"})
+            assert not request.matches_grant(answer)
+            return answer
         return {'answers': {'0': {'answers': ['A']}}}
     runtime.server_request_handler = handler
     runtime.tools = {'status': DynamicTool('status', 'status', {'type': 'object'},
@@ -415,3 +493,27 @@ async def test_wire_unexpected_exit_logs_exit_code(monkeypatch, tmp_path):
     process.stdout.feed_eof()
     await runtime._reader
     assert any('kimi exited with code -9' in str(message) for message in warnings)
+
+
+async def test_interrupt_before_prompt_cannot_write_to_kimi(wire):
+    runtime, process = wire
+    await runtime.resume_thread('kimi-session-uuid')
+    async def cancel_before_submission(event):
+        if event.kind == 'turn/started':
+            assert await runtime.interrupt(event.turn_id)
+    runtime.event_handler = cancel_before_submission
+    result = await runtime.run_turn('do not start')
+    assert not hasattr(process, 'prompt_id')
+    assert [e.kind for e in result.events] == ['turn/started', 'turn/completed']
+    assert result.status == 'interrupted'
+
+
+@pytest.mark.asyncio
+async def test_lost_tool_result_cannot_hold_kimi_forever(wire):
+    runtime, process = wire
+    runtime.tool_timeout_seconds = 0.06
+    task = await started(runtime, process)
+    process.event('ToolCall', {'id': 'lost', 'function': {'name': 'Shell'}})
+    with pytest.raises(KimiWireError, match="tool stopped responding"):
+        await asyncio.wait_for(task, 1)
+    await runtime.close()
