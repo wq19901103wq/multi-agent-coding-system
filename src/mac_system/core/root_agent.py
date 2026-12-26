@@ -51,7 +51,8 @@ from mac_system.agents.adapters import build_lead_registry, worker_display
 from mac_system.agents.lead_adapters import (
     ASYNC_CARD_PROVIDER, HANDOFF_SOURCE, HANDOFF_TARGET, QUOTA_FALLBACKS, VISION_TARGET,
     alternate_model, backend_channel, changed_model_context,
-    classify_handoff, lead_backend_model, lead_models, native_error_info, quota_fallback, selected_model,
+    classify_handoff, lead_backend_model, lead_models, native_error_info, native_failure_message,
+    observed_backend_model, quota_fallback, selected_model,
     worker_channel, worker_model,
 )
 from mac_system.agents.ds_models import DS_PROVIDERS, is_quota_failure, is_vision_failure
@@ -60,7 +61,7 @@ from mac_system.agents.runtime import AgentRuntime, WorkerSession
 from mac_system.config import Settings, load_agent_config
 from mac_system.core.lock_manager import ProjectLockManager, get_default_lock_manager
 from mac_system.core.provider_status import (
-    backend_key, clear_backend_marks, record_backend_status, unusable_backend,
+    backend_key, clear_backend_marks, describe_backend_block, record_backend_status, unusable_backend,
 )
 from mac_system.core.auto_recovery import (
     PENDING_CONTINUATION, exhausted_without_answer, open_continuation, stamp_recovery_attempt,
@@ -1361,10 +1362,9 @@ def _turn_failure_detail(result: TurnResult) -> str | None:
             turn = event.payload.get("turn")
             if isinstance(turn, dict):
                 error = turn.get("error")
-        elif event.kind == "error":
+        elif event.kind == "error" and event.payload.get("willRetry") is not True:
             error = event.payload.get("error")
-        if isinstance(error, dict):
-            error = error.get("message") or native_error_info(error)
+        error = native_failure_message(error)
         detail = _compact_text(redact_text(str(error or "")), limit=1_200)
         if detail:
             return detail
@@ -2708,18 +2708,19 @@ class RootAgentEngine:
                 observed = self._backend_observation(project, provider_now, active_model)
                 stale = unusable_backend(self.session, *observed)
                 if stale is not None:
+                    blocked_reason = describe_backend_block(stale)
                     if channel_retried or starting_handoff:
-                        raise ProjectLeadRuntimeError(f"{provider_now} 接管目标已受限，本轮停止。")
+                        raise ProjectLeadRuntimeError(f"{blocked_reason}，本轮未向接管目标发起请求。")
                     if provider_now == HANDOFF_SOURCE and self._can_failover(project.id):
                         return await run_handoff(
                             self._handoff_public_context(project, text),
-                            reason=stale.detail,
+                            reason=blocked_reason,
                         )
                     if await self._auto_switch_quota(project, stale.detail or "额度或并发受限", observed, text):
                         channel_retried = True
                         pending = self.store.ensure(project.id).provider_handoff
                         return await run_handoff(pending["public_context"], pending=pending)
-                    raise ProjectLeadRuntimeError(f"{provider_now} 已标记额度受限，当前无可用接管目标。")
+                    raise ProjectLeadRuntimeError(f"{blocked_reason}，本轮未发起请求，当前无可用接管目标。")
             if starting_handoff:
                 with _ROOT_THREADS_GUARD:
                     if not handoff_round_is_active():
@@ -2765,7 +2766,8 @@ class RootAgentEngine:
                     timing.dispatch_recovery = None
                     await recovery.close()
             # Some clients first report their model during the turn.
-            progress_state.root_model = getattr(root, "active_model", None) or progress_state.root_model
+            active_model = getattr(root, "active_model", None) or active_model
+            progress_state.root_model = active_model or progress_state.root_model
             if progress_state.executor == f"{provider_name} Root":
                 progress_state.model = progress_state.root_model
             quota_detail = str(runtime_error) if runtime_error is not None else (
@@ -2816,7 +2818,7 @@ class RootAgentEngine:
                 return root, replace(exhausted, status="waiting_external")
             if runtime_error is not None:
                 raise runtime_error
-            if result.status == "completed":
+            if result.status == "completed" and (result.final_message or "").strip():
                 observed = self._backend_observation(
                     project, self.store.ensure(project.id).provider, active_model)
                 record_backend_status(self.session, *observed[:2], "ok", model=observed[2], commit=False)
@@ -2897,11 +2899,13 @@ class RootAgentEngine:
 
         if recovery_thread_id and not expected_thread_id:
             observed = self._backend_observation(project, durable.provider)
-            if resume_on_backup or unusable_backend(self.session, *observed):
+            blocked = unusable_backend(self.session, *observed)
+            if resume_on_backup or blocked:
                 replacement = await transfer_recovery()
                 if replacement:
                     return replacement
-                raise ProjectLeadRuntimeError("原助手额度受限，当前没有可用的接管助手。")
+                cause = describe_backend_block(blocked) if blocked else "原会话未能恢复"
+                raise ProjectLeadRuntimeError(f"{cause}，当前没有可用的接管助手。")
 
         try:
             root, result = await execute(trigger)
@@ -3060,9 +3064,8 @@ class RootAgentEngine:
     ) -> tuple[str, str | None, str | None]:
         """Provider + effective DS channel + model identifying the backend instance."""
 
-        name = model.strip() if isinstance(model, str) else None
         configured = lead_backend_model(self.settings, provider, project.context)
-        model_id = (name or configured) if provider == HANDOFF_SOURCE else (configured or name)
+        model_id = observed_backend_model(provider, configured, model)
         return provider, backend_channel(self.settings, provider, project.context), model_id
 
     def _backend_unavailable(self, provider, channel):
@@ -3105,6 +3108,13 @@ class RootAgentEngine:
         return await self._switch_backend(
             project, row, source, round_id, target, choice, trigger, thread_id=thread_id)
 
+    def _backend_rejection_reason(self, observed, detail=""):
+        blocked = unusable_backend(self.session, *observed)
+        if blocked:
+            return describe_backend_block(blocked)
+        suffix = f"（{_compact_text(redact_text(detail), limit=300)}）" if detail else ""
+        return f"{worker_display(observed[0])} 本次请求受限{suffix}"
+
     async def _auto_switch_quota(self, project, detail, observed, trigger=""):
         """Choose one eligible replacement. Codex-origin handoffs use run_handoff."""
         provider, channel, _ = observed
@@ -3134,8 +3144,8 @@ class RootAgentEngine:
                     await self._publish_ds_quota_alert(project, provider, detail)
                 else:
                     await self._publish_switch_notice(
-                        project, f"quota-unavailable:{provider}", "助手额度或并发受限",
-                        f"{worker_display(provider)} 已受限，当前没有可用的接管助手。本轮已停止。",
+                        project, f"quota-unavailable:{provider}", "当前请求受限",
+                        f"{self._backend_rejection_reason(observed, detail)}，当前没有可用的接管助手。本轮已停止。",
                     )
                 return False
             target, choice = replacement
@@ -3173,13 +3183,14 @@ class RootAgentEngine:
             {"from_provider": provider, "from_channel": channel, "from_model": model,
              "to_provider": target, "choice": choice, "history_round_id": round_id},
         )
-        cause = "原会话未能恢复" if thread_id else "额度或并发受限"
+        cause = (f"{worker_display(provider)} 原会话未能恢复" if thread_id
+                 else self._backend_rejection_reason(observed))
         target_label = worker_display(target) + (f"（{choice}）" if choice else "")
         # The handoff ID survives a restart before the new runtime assigns a thread.
         handoff_id = generate_id("handoff")
         notice = self._stage_switch_notice(
             project, "provider-handoff", f"[{self._project_display_name(project)}] {target_label} 接管",
-            f"{worker_display(provider)} {cause}。{target_label} 将接续未完成的工作。"
+            f"{cause}。{target_label} 将接续未完成的工作。"
             "后续沿用当前选择，可用 `/agent` 或 `/model` 手动更换。",
             handoff_id=handoff_id,
         )
@@ -3311,11 +3322,11 @@ class RootAgentEngine:
 
     async def _publish_ds_quota_alert(self, project, provider, quota_detail):
         assistant = self.lead_runtime_registry.display_name(provider)
+        cause = self._backend_rejection_reason(self._backend_observation(project, provider), quota_detail)
         await self._publish_switch_notice(
             project, f"ds-quota-alert:{provider}:None",
-            f"[{self._project_display_name(project)}] {assistant} 额度受限",
-            f"当前渠道额度受限（{_compact_text(redact_text(quota_detail), limit=300)}），"
-            "且没有其他已配置的可用渠道。\n额度恢复后可重试，也可以用 `/model` 选择其他可用渠道。",
+            f"[{self._project_display_name(project)}] {assistant} 请求受限",
+            f"{cause}，未找到可自动接管的渠道。\n可用 `/model` 手动选择模型或渠道。",
         )
 
     async def _root_thread(
@@ -3975,8 +3986,9 @@ class RootAgentEngine:
         model = self.runtime.resolve_worker_model(provider, requested)
         name = model or worker_model(provider, self.runtime.provider_profiles().get(provider) or {}, self.settings)
         with Session(self.bind) as session:
-            if unusable_backend(session, provider, worker_channel(self.settings, provider, name), name):
-                raise ValueError("Model unavailable after quota rejection. Refresh the agent list and choose an available model.")
+            blocked = unusable_backend(session, provider, worker_channel(self.settings, provider, name), name)
+            if blocked:
+                raise ValueError(f"Model unavailable: {describe_backend_block(blocked)}。请刷新助手列表后选择可用模型。")
         return model
 
     def _delegation_tools(self, project: Project, scope: DispatchScope | None = None,

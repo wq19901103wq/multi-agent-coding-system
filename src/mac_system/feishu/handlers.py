@@ -1487,7 +1487,7 @@ async def _handle_command(
                 ctx, open_id, "当前项目执行助手",
                 f"**项目**：{project.name or project.id}\n\n"
                 f"**当前**：{_lead_label(settings, current, project.context)}\n\n{saved}"
-                "**后端状态**（额度/限流自动记录，成功运行或手动切换后解除）：\n"
+                "**后端状态**（按历史记录显示，手动重选仅允许该项重试）\n"
                 + "\n".join(backend_lines)
                 + f"\n\n发送 {choices} 切换后续消息。"
                 "`/agents` 查看外部 Coding-Agent。",

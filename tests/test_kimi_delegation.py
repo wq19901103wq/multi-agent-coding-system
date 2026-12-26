@@ -116,6 +116,8 @@ _USAGE = "Error code: 429 - You've reached your 5-hour usage limit."
 
 @pytest.mark.parametrize(("stdout", "message", "answer"), [
     (_CONCURRENT + " private provider detail", _CONCURRENT, None),
+    ("Error code: 403 - Concurrency limit triggered: private provider detail",
+     "Error code: 403 - Concurrency limit triggered.", None),
     ('Error code: 429 - ' + repr({"error": {"type": "rate_limit_error",
         "message": "You've reached your 5-hour usage limit. private provider detail"}}),
      _USAGE, None),
@@ -144,5 +146,7 @@ async def test_kimi_worker_terminal_diagnostic(tmp_path, monkeypatch, stdout, me
         assert result.failure is None
     else:
         assert result.failure == {"provider": "kimi_code", "message": message}
-        assert is_quota_failure(result.failure["message"]) == (message in {_CONCURRENT, _USAGE})
+        assert is_quota_failure(result.failure["message"]) == (
+            message in {_CONCURRENT, _USAGE, "Error code: 403 - Concurrency limit triggered."}
+        )
     assert "private" not in result.logs

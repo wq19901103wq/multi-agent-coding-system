@@ -2392,6 +2392,39 @@ def _seed_turn_state(engine, project_id="proj-root"):
 
 
 @pytest.mark.asyncio
+async def test_terminal_quota_applies_to_native_account_after_late_model_report(root_context, monkeypatch):
+    session, engine = root_context
+    engine.settings.project_lead_failover_provider = ""
+    project = session.get(Project, "proj-root")
+
+    class LateModel(_AlwaysFailedRoot):
+        error_code = "usageLimitExceeded"
+
+        async def run_turn(self, text):
+            self.turns += 1
+            self.active_model = "gpt-6.3-astra"
+            return await super().run_turn(text)
+
+    runtime = LateModel()
+    runtime.active_model = None
+
+    async def root_thread(_project, **_kwargs):
+        return runtime
+
+    monkeypatch.setattr(engine, "_root_thread", root_thread)
+    _seed_turn_state(engine)
+    progress = _ProgressState(0.0, 0.0, datetime.now().astimezone(), "正在续接")
+    _, result = await engine._run_with_failover(project, "检查", progress)
+    assert result.status == "failed"
+    assert session.get(BackendStatus, "codex:gpt-6.2-sol") is None
+    assert session.get(BackendStatus, "codex:gpt-6.3-astra") is None
+    assert "usageLimitExceeded" in session.get(BackendStatus, "codex").detail
+    with pytest.raises(root_agent_module.ProjectLeadRuntimeError, match="账户级.*未发起"):
+        await engine._run_with_failover(project, "再次检查", progress)
+    assert runtime.turns == 1
+
+
+@pytest.mark.asyncio
 async def test_quota_failure_fails_over_despite_pinned_execution_provider(
     root_context, monkeypatch
 ):
@@ -2428,7 +2461,7 @@ async def test_quota_failure_fails_over_despite_pinned_execution_provider(
     context = session.get(Project, "proj-root").context
     assert context["execution_provider"] == "kimi_code"
     assert "quota_failover" not in context
-    mark = session.get(BackendStatus, "codex:gpt-6.1-sol")
+    mark = session.get(BackendStatus, "codex")
     assert mark is not None and mark.status == "quota_exhausted"
     assert result.status == "completed"
     assert any("自动接管" in str(card) for _recipient, _kind, card in cards)
@@ -3664,6 +3697,16 @@ def test_native_turn_terminal_status_closes_shared_progress_projection():
         "red",
         "failed",
     )
+
+
+def test_retryable_quota_signal_does_not_replace_terminal_error():
+    result = TurnResult("thread", "turn", "failed", None, (
+        AgentEvent("error", "thread", "turn", {
+            "error": {"codexErrorInfo": "usageLimitExceeded"}, "willRetry": True,
+        }),
+        AgentEvent("turn/completed", "thread", "turn", {"turn": {"status": "failed"}}),
+    ))
+    assert root_agent_module._turn_failure_detail(result) is None
 
 
 def test_native_turn_failure_detail_reads_authoritative_completion_error():

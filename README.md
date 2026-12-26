@@ -483,7 +483,11 @@ MAC_ALLOWED_BIND_ROOTS="/Users/yourname/workspace,/Users/yourname/another-repo"
 命令只需发送一次。能立即生效的操作立即执行。项目执行中也可发送 `/multi`、`/agent`、`/model` 和 `/new`。
 MAC 当场保存设置，当前轮继续执行，下一轮自动应用。同一项以最后一次有效设置为准。
 
-`/model` 支持在切换助手后直接选择该助手的模型。Codex 从原生目录选择模型。Claude Code 和 DSH 可在 DeepSeek
+`/model` 支持在切换助手后直接选择该助手的模型。Codex 从原生目录选择模型。
+Codex Owner 独立使用 `gpt-6.2-sol`。同一 Codex 登录下的 Astra、Sol、Luna 共用订阅额度。
+例如 Sol 用完共享额度后，手动选 Astra 可以发起重试。Astra 调用成功，Sol 和 Luna 也能继续使用。
+具体模型单独触发的限制仍保留。可用 `/agent` 查看[各类限制的影响范围](docs/agent-models-20261217.md#如何判断可用性)。
+Claude Code 和 DSH 可在 DeepSeek
 官方与火山方舟之间选择计费渠道，并选择 Flash 或 Pro 规格。
 使用 `/agent kimi` 后，可在 `/model` 点选 **Kimi K3.2 Flash**，或发送 `/model k3.2-flash`。
 该选项仅对当前项目生效，使用 Kimi Code 会员额度。用 `/model default` 恢复 Kimi CLI 默认模型。

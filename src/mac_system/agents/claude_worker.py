@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from mac_system.agents import openrouter, verification_shell
-from mac_system.agents.ds_models import is_quota_failure
+from mac_system.agents.ds_models import backend_failure_kind
 from mac_system.agents.runtime import (
     AgentRuntimeResult, WorkerSession, _ProcessRuntime, _ACTIVE_PROCESSES, _ACTIVE_PROCESS_LOCK,
     _DetachedToolProcessGuard, _STREAM_READER_LIMIT, normalize_optional_nulls,
@@ -59,7 +59,7 @@ def extract_api_error(result_event: dict[str, Any]) -> str | None:
                 result_text = inner["result"]
         except json.JSONDecodeError:
             pass
-    if "API Error" in result_text or "Insufficient Balance" in result_text:
+    if "API Error" in result_text or backend_failure_kind(result_text):
         message = result_text.strip()
         if api_status and str(api_status) not in message:
             message = f"{message} (status={api_status})"
@@ -87,7 +87,7 @@ def api_failure_metadata(
     except (TypeError, ValueError):
         status = None
     if status is None:
-        match = re.search(r"\b([1-5]\d{2})\b", str(message))
+        match = re.search(r"\bAPI Error:\s*([1-5]\d{2})\b", str(message), re.IGNORECASE)
         if match:
             status = int(match.group(1))
 
@@ -96,12 +96,20 @@ def api_failure_metadata(
         or status in {408, 409, 425, 429}
         or 500 <= status <= 599
     )
-    exhausted = is_quota_failure(message)
+    kind = backend_failure_kind(message)
+    # Preserve the denial category across the worker boundary without sending
+    # the upstream response body (which can contain account information).
+    safe_message = {
+        "balance": "Insufficient balance", "concurrency": "Concurrent request limit",
+        "access": "access_terminated_error", "billing": "billing_error",
+        "model_quota": "Model quota exceeded", "quota": "Provider quota exceeded",
+        "plan_quota": "Plan usage quota exceeded",
+    }.get(kind)
     return {
         "domain": "upstream_api",
         "status_code": status,
-        "retryable": retryable and not exhausted,
-        **({"message": "Provider quota exceeded"} if exhausted else {}),
+        "retryable": retryable and not kind,
+        **({"message": safe_message} if safe_message else {}),
         "suggested_resolver": "root_agent",
     }
 

@@ -2795,6 +2795,7 @@ async def test_model_command_shows_current_model_without_argument(ctx):
 
     assert "当前默认模型" in str(ctx.bridge.cards[-1][2])
     assert "gpt-6.2-sol" in str(ctx.bridge.cards[-1][2])
+    assert "Owner 模型不变" in str(ctx.bridge.cards[-1][2])
     assert ctx.orchestrator.models_set == []
 
 
@@ -2850,6 +2851,7 @@ async def test_model_command_switches_and_restores_default(ctx):
     assert ctx.orchestrator.models_set == [(project.id, "gpt-6-astra")]
     assert "模型已切换" in str(ctx.bridge.cards[-1][2])
     assert "`gpt-6.2-sol` → `gpt-6-astra`" in str(ctx.bridge.cards[-1][2])
+    assert "Owner 审阅模型不受影响" in str(ctx.bridge.cards[-1][2])
 
     await handle_text_message(ctx, message("/model default"))
 

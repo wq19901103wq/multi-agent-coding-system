@@ -95,6 +95,8 @@ class KimiCodeRuntime(_McpOnlyCliRuntime):
             error = body.get("error", body) if isinstance(body, dict) else None
             message = error.get("message") if isinstance(error, dict) else None
         if isinstance(message, str):
+            if re.match(r"Concurrency limit triggered(?:[:.]|$)", message, re.IGNORECASE):
+                return f"{prefix} - Concurrency limit triggered."
             match = re.match(r"You've reached your (?:concurrent request|(?:\d+-(?:hour|day)|weekly|monthly) usage) limit(?=\.|$)", message)
             if match:
                 return f"{prefix} - {match[0]}."

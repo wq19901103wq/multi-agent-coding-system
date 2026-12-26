@@ -342,9 +342,7 @@ async def test_quota_is_visible_before_slow_card_returns(root_context, router, m
         await asyncio.wait_for(engine._progress_flush_events.setdefault("proj-root", asyncio.Event()).wait(), 3)
         row = session.exec(select(AgentSession)).one()
         assert row.status == "failed" and row.result["cloud"] == "openai"
-        agent = next(a for a in roster({}, ctx)["agents"] if a["id"] == "codex")
-        assert agent["profile"]["models"] == [SOL, ASTRA]
-        assert agent["recent_metrics"]["sample_count"] == 0
+        assert all(a["id"] != "codex" for a in roster({}, ctx)["agents"])
         catalog = AgentOrchestrator(engine.service, router).provider_catalog()
         entry = next(a for a in catalog if a["provider"] == "codex")
         assert entry["model"] == LUNA and entry["status"] == "unavailable"
@@ -358,7 +356,7 @@ async def test_quota_is_visible_before_slow_card_returns(root_context, router, m
 
 
 @pytest.mark.asyncio
-async def test_quota_settles_attempt_and_hides_only_rejected_model(root_context, router, monkeypatch):
+async def test_plan_quota_hides_channel_but_model_refusal_stays_local(root_context, router, monkeypatch):
     from mac_system.agents.claude_worker import api_failure_metadata
     from mac_system.core.provider_status import record_backend_status, unusable_backend
 
@@ -383,7 +381,7 @@ async def test_quota_settles_attempt_and_hides_only_rejected_model(root_context,
     session.expire_all()
     assert unusable_backend(session, "claude_code", "volcengine", ARK_FLASH)
     assert not unusable_backend(session, "claude_code", "deepseek", ARK_FLASH)
-    assert not unusable_backend(session, "claude_code", "volcengine", PRO)
+    assert unusable_backend(session, "claude_code", "volcengine", PRO)
     record_backend_status(session, "codex", None, "quota_exhausted", model=LUNA)
     for entries in [roster({}, ctx)["agents"], (await engine._list_external_agents(project, {}, ctx))["providers"]]:
         profiles = {item["id"]: item["profile"] for item in entries}

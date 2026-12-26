@@ -148,22 +148,54 @@ def ds_model_catalog(settings) -> list[dict]:
     ]
 
 
-_QUOTA_MARKERS = (
-    "insufficient balance", "billing_error", "billing error", "quota exceeded",
-    "concurrent request limit", "access_terminated_error",
-    '"status": 402', "'status': 402", "http 402",
-    '"code":"quota"', '"code": "quota"', "'code': 'quota'",
-    "usage limit", "usagelimitexceeded",
-)
+def backend_failure_kind(detail: str) -> str:
+    """Classify explicit billing or concurrency denials without retaining text."""
+
+    text = (detail or "").lower()
+    if any(marker in text for marker in (
+        "insufficient balance", "credit balance is insufficient", "extra usage balance has run out",
+    )) or re.search(
+        r"""(?:^\s*|\bhttp\s+|\b(?:api error|error code|status(?:_code)?["']?)\s*:\s*)402\b""", text
+    ):
+        return "balance"
+    if ("concurrent request limit" in text or "concurrency limit triggered" in text
+            or "concurrency limit exceeded" in text):
+        return "concurrency"
+    if "access_terminated_error" in text:
+        return "access"
+    if "billing_error" in text or "billing error" in text:
+        return "billing"
+    if ("setlimitexceeded" in text or "model quota exceeded" in text
+            or "model-specific usage limit" in text or "model usage limit" in text
+            or re.search(r"usage limit for (?:the |this )?(?:[^\s]+ )?model\b", text)):
+        return "model_quota"
+    if ("plan usage quota exceeded" in text or re.search(
+            r"\bexceeded (?:your |the )?(?:\d+[- ]hour|weekly|monthly) usage quota\b", text)):
+        return "plan_quota"
+    if ("usagelimitexceeded" in text or "usage_limit_reached" in text
+            or "usage limit" in text or "quota exceeded" in text
+            or re.search(r"""["']code["']\s*:\s*["']quota["']""", text)
+            or re.search(r"\bexceeded (?:your |the )?(?:(?:\d+[- ]\w+|daily|weekly|monthly) )?usage quota\b", text)):
+        return "quota"
+    return ""
+
+
+def shared_backend_limit(provider: str, channel: str | None, detail: str) -> bool:
+    """Scope known account/plan denials. Do not widen an unspecified model failure."""
+    kind = backend_failure_kind(detail)
+    if provider == "codex" and channel is None:
+        return kind in {"quota", "plan_quota"}
+    if provider == "kimi_code" and channel is None:
+        return kind in {"quota", "plan_quota", "balance", "concurrency"}
+    if channel and kind == "balance":
+        return True
+    return channel == "volcengine" and kind == "plan_quota"
 
 
 def is_quota_failure(detail: str) -> bool:
-    """Recognize provider billing/quota exhaustion across Claude/DSH error text."""
+    """Compatibility predicate for explicit exhausted/blocked backend failures."""
 
-    text = (detail or "").lower()
-    return any(marker in text for marker in _QUOTA_MARKERS) or bool(
-        re.search(r"\bexceeded (?:your |the )?(?:(?:\d+[- ]\w+|daily|weekly|monthly) )?usage quota\b", text)
-    )
+    return bool(backend_failure_kind(detail))
 
 
 _VISION_MARKERS = (

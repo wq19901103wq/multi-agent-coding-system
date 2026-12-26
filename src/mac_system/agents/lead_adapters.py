@@ -32,6 +32,18 @@ def native_error_info(error):
     return error.get("codexErrorInfo") if isinstance(error, dict) else None
 
 
+def native_failure_message(error):
+    """Keep the terminal quota code even when its localized message is opaque."""
+    if not isinstance(error, dict):
+        return error
+    info = native_error_info(error)
+    message = error.get("message")
+    if message and (info == "usageLimitExceeded" or
+                    isinstance(info, dict) and "usageLimitExceeded" in info):
+        return f"usageLimitExceeded: {message}"
+    return message or info
+
+
 def selected_model(provider, context):
     if provider in DS_PROVIDERS:
         return selection_to_choice(read_ds_selection(context, provider))
@@ -148,6 +160,12 @@ def lead_backend_model(settings, provider, context):
             return ds_model_name(size)
         return settings.claude_model if provider == ClaudeCodeThread.provider_id else None
     return selected_model(provider, context) or model_default(provider)
+
+
+def observed_backend_model(provider, configured, reported):
+    """Codex reports its active model. Other clients may report a dated alias."""
+    name = reported.strip() if isinstance(reported, str) else None
+    return (name or configured) if provider == CodexAppServerThread.provider_id else (configured or name)
 
 
 def alternate_model(settings, provider, context, unavailable):

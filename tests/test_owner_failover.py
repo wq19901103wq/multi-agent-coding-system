@@ -1,17 +1,21 @@
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from sqlmodel import select
 
 from mac_system.agents.codex_runtime import AppServerProtocolError
+from mac_system.agents import owner_adapters
 from mac_system.agents.root_runtime import AgentEvent, TurnResult
 from mac_system.config import Settings
 from mac_system.core.project_owner import (
     ProjectOwner, ProjectOwnerRuntimeContext, ProjectOwnerRuntimeRegistry, default_project_owner_runtime_registry,
 )
-from mac_system.models import EventLog, NotificationOutbox
+from mac_system.core.provider_status import record_backend_status, unusable_backend
+from mac_system.core.root_agent import RootAgentEngine
+from mac_system.models import BackendStatus, EventLog, NotificationOutbox
 from tests.test_project_owner import owner_context, _question
 
 
@@ -30,7 +34,8 @@ def owner_takeover(owner_context):
 
     class Runtime:
         def __init__(self, provider, context):
-            self.provider = self.active_model = provider
+            self.provider = provider
+            self.active_model = context.model or provider
             self.thread_id = provider + '-owner'
             calls.append((provider, 'build'))
 
@@ -199,8 +204,80 @@ async def test_owner_hung_primary_leaves_backup_time_in_the_same_budget(owner_ta
 
 
 @pytest.mark.asyncio
+async def test_owner_keeps_sol_after_project_astra_restores_shared_quota(owner_context, monkeypatch):
+    service, project, _ = owner_context
+    settings = Settings(PROJECT_LEAD_FAILOVER_PROVIDER="", PROJECT_OWNER_PROVIDER="codex")
+    sol, astra = "gpt-6.2-sol", "gpt-6.3-astra"
+    project.context = {"execution_provider": "codex"}
+    record_backend_status(service.session, "codex", None, "quota_exhausted", "usage limit", model=sol)
+    lead = RootAgentEngine(service.session, Mock(), settings)
+    await lead.set_lead_model(project.id, astra)
+    assert unusable_backend(service.session, "codex", None, sol)
+    assert not unusable_backend(service.session, "codex", None, astra)
+    record_backend_status(service.session, "codex", None, "ok", model=astra)
+    starts = []
+
+    class ReviewThread:
+        def __init__(self, **kwargs):
+            self.active_model = kwargs["thread_config"]["model"]
+            assert kwargs["ephemeral"] and kwargs["sandbox"] == "read-only"
+            assert kwargs["approval_policy"] == "never"
+            starts.append(self.active_model)
+
+        async def create_thread(self):
+            return "isolated-thread"
+
+        async def run_turn(self, text, *, output_schema):
+            return TurnResult("isolated-thread", "review", "completed", json.dumps({
+                "outcome": "advise", "decision": "交付已完成", "rationale": "结果已送达",
+                "impact": "无后续工作", "reversible": True, "confidence": "high",
+                "answers": [], "continue_execution": False, "preference_observations": [],
+                "project_policy_observations": [], "user_options": [
+                    {"label": "记录结果", "description": "保留本次核对结果", "action": "record_only"}
+                ],
+            }), ())
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(owner_adapters, "CodexAppServerThread", ReviewThread)
+    owner = ProjectOwner(service, settings)
+    result = await owner.review_report(project, title="完成", content="已核对", user_request="核对一下")
+    assert starts == [sol] and result.model == sol
+    assert project.context["lead_model"] == astra
+    assert service.session.get(BackendStatus, f"codex:{astra}").status == "ok"
+    assert not unusable_backend(service.session, "codex", None, sol)
+    assert not unusable_backend(service.session, "codex", None, astra)
+
+    record_backend_status(service.session, "codex", None, "quota_exhausted", "usage limit", model=astra)
+    with pytest.raises(RuntimeError, match="账户级.*未发起"):
+        await owner.review_report(project, title="另一次", content="已核对", user_request="再核对")
+    assert starts == [sol]
+
+
+@pytest.mark.asyncio
+async def test_owner_keeps_terminal_quota_code_when_message_is_generic(owner_takeover):
+    owner, project, calls, control = owner_takeover
+    project.context = {"execution_provider": "codex", "lead_model": "gpt-6.3-astra"}
+    control["error"] = "usageLimitExceeded"
+    await owner.decide(project, [_question()])
+    mark = unusable_backend(owner.service.session, "codex", None, "gpt-6.3-astra")
+    assert mark and "usageLimitExceeded" in mark.detail
+    assert mark.id == "codex"
+    assert unusable_backend(owner.service.session, "codex", None, "gpt-6.2-sol")
+    assert calls.count(("kimi_code", "run")) == 1
+
+
+@pytest.mark.asyncio
+async def test_owner_transient_failure_never_blocks_codex(owner_takeover):
+    owner, project, _, control = owner_takeover
+    control["error"] = AppServerProtocolError("HTTP 429 Please slow down")
+    await owner.decide(project, [_question()])
+    assert not unusable_backend(owner.service.session, "codex", None, "gpt-6.2-sol")
+
+
+@pytest.mark.asyncio
 async def test_quota_mark_skips_owner_start_and_preserves_one_handoff(owner_takeover):
-    from mac_system.core.provider_status import record_backend_status
     owner, project, calls, _ = owner_takeover
     record_backend_status(owner.service.session, "codex", None, "quota_exhausted", model="gpt-6.2-sol")
     result = await owner.decide(project, [_question()])
@@ -309,8 +386,6 @@ async def test_kimi_owner_uses_empty_native_tools_and_explicit_empty_mcp(tmp_pat
 
 @pytest.mark.asyncio
 async def test_weekly_quota_hands_approval_to_backup_and_skips_exhausted_owner(owner_multi_provider, monkeypatch):
-    from mac_system.core.provider_status import unusable_backend
-
     owner, project, calls, failing = owner_multi_provider
     owner.settings.claude_model = "requested-flash"
     owner.settings.anthropic_base_url = "https://ark.cn-beijing.volces.com/api/coding"

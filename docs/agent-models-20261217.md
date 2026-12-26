@@ -33,6 +33,22 @@
 
 主助手、Owner 和派工模型分开配置。Codex 主助手未指定模型时默认 `gpt-6.2-sol`，已指定的项目保留原选择。Codex Owner 使用 `gpt-6.2-sol`。已授权的本地按次审批不需要模型。Kimi 主助手用 `/model k3.2-flash` 选择 K3.2 Flash，用 `/model default` 恢复客户端默认配置。Claude Code 和 DSH 主助手可选 `volcengine-flash`、`volcengine-pro`、`deepseek-flash`、`deepseek-pro`，需要对应渠道独立可用的凭据。主助手的 Flash 选项与火山派工固定的 1214 型号分开。
 
+### 如何判断可用性
+
+| 拒绝原因 | 影响范围 | 恢复依据 |
+|---|---|---|
+| Codex 原生订阅返回 `usageLimitExceeded` 或明确的通用用量上限 | 当前登录的共享额度，覆盖主助手、Owner 和派工 | 拒绝之后，同一额度组内任一模型真实调用成功 |
+| 明确指定型号的配额上限，例如火山 `SetLimitExceeded` | 该渠道的该模型 | 该模型恢复成功 |
+| Kimi Code 会员用量耗尽、并发风控 | 当前 Kimi 账户，分别标注用量和风控 | 账户再次调用成功，风控可能需要向服务商申诉 |
+| DeepSeek 等返回余额不足，或火山套餐周期用量耗尽 | 当前助手的对应计费渠道 | 该渠道上的成功请求 |
+| 单独的 429、超时、服务繁忙、请求格式错误、上下文过长、普通认证或权限错误 | 当前请求 | 保留原始错误，不据此封锁额度 |
+
+手动重选只允许所选路线重试。成功回执按发生时间生效，旧回执不能覆盖较新的拒绝。恢复可用不会让已接管的项目自动切回，也不会重跑已结束的审阅。
+
+当前 MAC 原生 Codex 登录使用一个 `codex` 额度组。其他计费渠道单独判断。官方协议允许按 `limitId` 返回多个额度组，接入独立额度组时需要单独标识。
+
+参考 [Codex 额度协议](https://developers.openai.com/codex/app-server/)、[Kimi Code 错误参考](https://www.kimi.com/code/docs/kimi-code/error-reference.html)、[DeepSeek 错误码](https://api-docs.deepseek.com/zh-cn/quick_start/error_codes/)、[火山方舟错误码](https://docs.volcengine.com/docs/ark/error-codes)、[火山 Coding Plan](https://docs.volcengine.com/docs/ark/coding-plan-personal-faq)、[OpenRouter 额度说明](https://openrouter.ai/docs/api_reference/limits)。
+
 ## 价格和能力
 
 ### OpenAI 订阅积分

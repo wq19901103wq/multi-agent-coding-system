@@ -22,7 +22,7 @@ from typing import Any, Callable
 import httpx
 from mac_system.agents import owner_adapters
 from mac_system.agents.ds_models import is_quota_failure
-from mac_system.agents.lead_adapters import backend_channel, lead_backend_model
+from mac_system.agents.lead_adapters import backend_channel, lead_backend_model, observed_backend_model
 from mac_system.agents.owner_adapters import (
     _turn_failure_message,
     owner_infrastructure_failure, validate_owner_provider_output,
@@ -38,7 +38,7 @@ from mac_system.agents.root_runtime import (
 from mac_system.agents.runtime import parse_json_output
 from mac_system.config import Settings
 from mac_system.core.project_service import ProjectService, generate_id
-from mac_system.core.provider_status import record_backend_status, unusable_backend
+from mac_system.core.provider_status import describe_backend_block, record_backend_status, unusable_backend
 from mac_system.feishu.card import build_content_card
 from mac_system.models import Project, ProjectHistoryRound
 from mac_system.utils.redaction import redact_secrets, redact_text
@@ -223,6 +223,7 @@ class ProjectOwnerRuntimeContext:
     owner_dir: Path
     tools: list[DynamicTool]
     event_handler: Callable[[AgentEvent], None]
+    model: str | None = None
 
 
 ProjectOwnerRuntimeBuilder = Callable[
@@ -2171,7 +2172,7 @@ class ProjectOwner:
         provider = candidates[0]
         next_candidate = 1
 
-        def create_runtime() -> ProjectLeadRuntime:
+        def create_runtime(model: str | None) -> ProjectLeadRuntime:
             return self.runtime_registry.create(
                 provider,
                 ProjectOwnerRuntimeContext(
@@ -2179,6 +2180,7 @@ class ProjectOwner:
                     owner_dir=owner_dir,
                     tools=tools,
                     event_handler=record_runtime_event,
+                    model=model,
                 ),
             )
 
@@ -2454,6 +2456,8 @@ class ProjectOwner:
                         output_schema=output_schema,
                     )
 
+                # Owner has an independent model. Shared limits are resolved by
+                # the registry, never by inheriting the Lead's model or route.
                 channel = backend_channel(self.settings, provider, {})
                 requested_model = lead_backend_model(self.settings, provider, {})
                 blocked = unusable_backend(
@@ -2461,21 +2465,22 @@ class ProjectOwner:
                 )
                 try:
                     if blocked is not None:
-                        raise ProjectLeadRuntimeError(f"{provider} 已标记为不可用")
-                    runtime = create_runtime()
+                        raise ProjectLeadRuntimeError(f"{describe_backend_block(blocked)}，本次未发起审阅请求。")
+                    runtime = create_runtime(requested_model)
                     # Leave time for an authorized backup when a provider hangs.
                     timeout = remaining / 2 if next_candidate < len(candidates) else remaining
                     turn_result = await asyncio.wait_for(run_attempt(), timeout=timeout)
                 except (ProjectLeadRuntimeError, OSError, asyncio.TimeoutError) as exc:
                     transport_error = exc
                 finally:
+                    observed_at = datetime.utcnow()
                     # Never overlap a failed runtime with its replacement.
                     if runtime is not None:
                         await runtime.close()
                 infrastructure_failure = transport_error is not None or (
                     turn_result is not None and owner_infrastructure_failure(turn_result)
                 )
-                model = requested_model or getattr(runtime, "active_model", None)
+                model = observed_backend_model(provider, requested_model, getattr(runtime, "active_model", None))
                 if infrastructure_failure:
                     reason = redact_text(
                         (str(transport_error) or "Owner runtime timed out")
@@ -2483,11 +2488,10 @@ class ProjectOwner:
                     )
                     if blocked is None and is_quota_failure(reason):
                         record_backend_status(self.service.session, provider, channel,
-                                              "quota_exhausted", reason, model=model)
-                elif turn_result.status == "completed" and unusable_backend(
-                    self.service.session, provider, channel, model
-                ):
-                    record_backend_status(self.service.session, provider, channel, "ok", model=model)
+                                              "quota_exhausted", reason, model=model, observed_at=observed_at)
+                elif turn_result.status == "completed" and (turn_result.final_message or "").strip():
+                    record_backend_status(self.service.session, provider, channel, "ok",
+                                          model=model, observed_at=observed_at)
                 if (infrastructure_failure and next_candidate < len(candidates)
                         and monotonic() < deadline):
                     handoff_provider = candidates[next_candidate]
@@ -2497,7 +2501,7 @@ class ProjectOwner:
                         "id": handoff_id, "from_provider": provider,
                         "to_provider": handoff_provider,
                         "reason": reason[:1200], "context": prompt_payload,
-                        "previous_model": getattr(runtime, "active_model", None),
+                        "previous_model": getattr(runtime, "active_model", None) or model,
                         "previous_usage": latest_usage,
                     })
                     self.service.session.commit()
@@ -2508,8 +2512,8 @@ class ProjectOwner:
                             intent_type="progress", payload={
                                 "card": build_content_card(
                                     "Project Owner 助手接管",
-                                    f"{owner_adapters.OWNER_PROVIDER_NAMES.get(provider, provider)} 暂时不可用，"
-                                    "原审阅已停止；本次由 "
+                                    f"{owner_adapters.OWNER_PROVIDER_NAMES.get(provider, provider)} "
+                                    f"{model or '默认模型'} 未完成本次审阅，改由 "
                                     f"{owner_adapters.OWNER_PROVIDER_NAMES.get(handoff_provider, handoff_provider)} "
                                     "继续只读审阅。\n原因：" + reason[:1200],
                                     color="orange",
@@ -2562,7 +2566,7 @@ class ProjectOwner:
                     context_refs=tuple(dict.fromkeys(
                         [*context_refs, *sorted(read_evidence_refs)]
                     )),
-                    model=runtime.active_model,
+                    model=runtime.active_model or model,
                     usage=latest_usage,
                     duration_seconds=monotonic() - started_monotonic,
                     user_request="\n".join(

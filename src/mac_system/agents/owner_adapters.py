@@ -12,6 +12,7 @@ import jsonschema
 from mac_system.agents.claude_runtime import ClaudeCodeThread, claude_runtime_env
 from mac_system.agents.ds_models import is_quota_failure, model_default
 from mac_system.agents.kimi_runtime import KimiWireThread
+from mac_system.agents.lead_adapters import native_failure_message
 from mac_system.agents.codex_runtime import CodexAppServerThread, _turn_error_code
 from mac_system.agents.root_runtime import EventKind, ProjectLeadRuntime, TurnResult
 from mac_system.config import Settings
@@ -33,7 +34,8 @@ def owner_builders(instructions: str):
 
 
 def _isolated_codex(settings: Settings, owner_dir: Path, instructions: str, *,
-                    tools, event_handler, timeout: int, review: bool = False) -> ProjectLeadRuntime:
+                    tools, event_handler, timeout: int, review: bool = False,
+                    model: str | None = None) -> ProjectLeadRuntime:
     return CodexAppServerThread(
         codex_bin=settings.codex_bin, cwd=owner_dir, tools=tools,
         developer_instructions=instructions, event_handler=event_handler,
@@ -45,7 +47,7 @@ def _isolated_codex(settings: Settings, owner_dir: Path, instructions: str, *,
         ephemeral=True,
         environments=[],
         thread_config={
-            "model": model_default("codex"),
+            "model": model or model_default("codex"),
             "model_provider": "mac_openai_https",
             "model_reasoning_effort": "xhigh",
             "model_reasoning_summary": "none",
@@ -67,7 +69,7 @@ def _build_codex_owner_runtime(
     return _isolated_codex(
         context.settings, context.owner_dir, instructions,
         tools=context.tools, event_handler=context.event_handler,
-        review=True,
+        review=True, model=context.model,
         timeout=min(180, max(30, context.settings.agent_timeout_seconds)),
     )
 
@@ -163,10 +165,9 @@ def _turn_failure_message(result: TurnResult) -> str:
             turn = event.payload.get("turn")
             if isinstance(turn, dict):
                 error = turn.get("error")
-        elif event.kind == EventKind.ERROR:
+        elif event.kind == EventKind.ERROR and event.payload.get("willRetry") is not True:
             error = event.payload.get("error")
-        if isinstance(error, dict):
-            error = error.get("message") or error.get("codexErrorInfo")
+        error = native_failure_message(error)
         message = " ".join(redact_text(str(error or "")).split())[:1_000]
         if message:
             return message
