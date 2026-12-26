@@ -18,11 +18,11 @@ MAC 让你在手机上用飞书指挥自己电脑上的 Coding Agent。出门前
 | --- | --- |
 | [正式发布包 v0.1.0](https://github.com/wq19901103wq/multi-agent-coding-system/releases/tag/v0.1.0) · [对应说明](https://github.com/wq19901103wq/multi-agent-coding-system/blob/v0.1.0/README.md) | 飞书项目会话、目录绑定、问题与审批卡片、Owner 审阅。可选 Codex、Kimi 作为主助手。 |
 | [默认分支 main](https://github.com/wq19901103wq/multi-agent-coding-system/tree/main) | 在上述能力之外，增加 Claude Code、DeepSeek Harness（DSH）主助手，以及按上线操作记录验收结果的能力。 |
-| [公开开发快照 1fc5a9f](https://github.com/wq19901103wq/multi-agent-coding-system/tree/1fc5a9fd9f1c617b14c54c753efdf25dc6b346bc) | 提供 `/multi` 按需派工、隔离工作副本与补丁校验。这些功能尚未进入 `main` 或上述发布包。 |
+| [开发分支 codex/rebuild-core](https://github.com/wq19901103wq/multi-agent-coding-system/tree/codex/rebuild-core) · [本次快照 76c128a](https://github.com/wq19901103wq/multi-agent-coding-system/tree/76c128a355a70a9b42610b000eaecc1e165c7d63) | 支持 `/multi` 按需派工、隔离工作副本和补丁校验。另提供 [Harness RSI 项目试用](#harness-rsi)和 [JEV 偏好提示](https://github.com/wq19901103wq/multi-agent-coding-system/blob/76c128a355a70a9b42610b000eaecc1e165c7d63/docs/owner-choice-jev.md)，两项默认关闭。 |
 
-**仍在探索**的 [Harness RSI 自适应开工检查](#harness-rsi)和 JEV 选择偏好预测尚未随以上版本提供。
+**Owner 的权限随版本而异。** 在 `main` 中，启用的 Owner 可以在有依据和授权时[代答部分问题与审批](#project-owner-做什么)。在上述开发快照中，Owner 只给建议，JEV 预测也不会代你提交选择。
 
-**审批范围取决于助手和请求。** 在 `main` 中，Codex 和 Kimi 的部分请求已支持「本会话允许」。启用 Owner 后，它也可以在有依据和授权时代答。使用前请了解[代答范围与关闭方式](#project-owner-做什么)。
+**「本会话允许」取决于助手和具体请求。** `main` 中的 Codex 和 Kimi 已支持部分请求。开发快照还支持 Claude Code 在 SDK 明确提供适用规则时展示该选项。详见[各助手的权限差异](https://github.com/wq19901103wq/multi-agent-coding-system/blob/76c128a355a70a9b42610b000eaecc1e165c7d63/README.md#harness-中立)。
 
 ## 为什么做 MAC
 
@@ -179,7 +179,9 @@ Harness 是负责模型对话、工具调用、上下文管理和执行循环的
 
 ### Harness RSI
 
-**设计方向，尚未随 `main` 或 `v0.1.0` 提供。** Owner 关注你的验收标准。Harness RSI 关注另一类经验——上次执行为什么受阻，下次能否提前发现？
+**仅在[开发快照](https://github.com/wq19901103wq/multi-agent-coding-system/blob/76c128a355a70a9b42610b000eaecc1e165c7d63/README.md#harness-rsi)中提供项目试用，默认关闭。** 在该版本用 `/multi rsi` 查看状态，用 `/multi rsi on` 开启，用 `/multi rsi off` 关闭。`main` 和 `v0.1.0` 尚未提供这些命令。
+
+Owner 关注你的验收标准。Harness RSI 关注另一类经验——上次执行为什么受阻，下次能否提前发现？
 
 以验证时找不到 `ruff` 为例。一次有用的改进需要经过三步。
 
