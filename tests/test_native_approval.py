@@ -836,6 +836,70 @@ def test_mcp_grant_only_covers_live_one_time_tool_calls(root_context, authorized
     assert not live() and runtime._mcp_origin(params) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persist", ["session", ["session", "always"]])
+async def test_session_access_requires_explicit_app_choice(root_context, authorized_native_approval, persist):
+    session, engine = root_context
+    pid = authorized_native_approval
+    engine.store.set_native_thread(pid, "thread-1")
+    engine.store.set_turn(pid, turn_id="turn-1", status="running")
+    enable_once(session, pid)
+    before = json.dumps(session.get(Project, pid).approval_config, sort_keys=True)
+    params = mcp_params()
+    params["_meta"].update(riskLevel="high", persist=persist, tool_params={"app": "com.google.Chrome"})
+    request = codex_request(MCP_ELICITATION, params, mcp_origin=lambda: True)
+    assert request.authorization(engine.service, pid) is None
+    send = AsyncMock()
+    engine.feishu_bridge = SimpleNamespace(_send_interactive=AsyncMock(return_value="om-manual"))
+    pending = asyncio.create_task(engine._request_native_approval(
+        pid, request, reply=NativeApprovalReply(lambda: True, send),
+    ))
+    await asyncio.sleep(0)
+    interaction = session.exec(select(QuestionInteraction).where(QuestionInteraction.status == "pending")).one()
+    card = str(engine.feishu_bridge._send_interactive.await_args)
+    assert "com.google.Chrome" in card and "高风险" in card and "粘贴" in card
+    assert "允许本次" in card and "本会话允许" in card and "永久允许" not in card
+    assert not pending.done()
+    send.assert_not_awaited()
+    question = engine.service.get_questions_for_interaction(interaction.id)[0]
+    await engine.service.submit_question_answer(question.id, "本会话允许", "本会话允许", False, "user")
+    await engine.service.resolve_question_interaction(interaction.id)
+    assert resolve_root_user_input(engine.service, interaction.id)
+    response = await asyncio.wait_for(pending, 1)
+    assert response == {"action": "accept", "content": {}, "_meta": {"persist": "session"}}
+    assert request.automatic({"本会话允许": response}) is None
+    assert not request.matches_grant(response)
+    assert json.dumps(session.get(Project, pid).approval_config, sort_keys=True) == before
+    assert session.exec(select(ProjectDecision)).first() is None
+
+
+@pytest.mark.parametrize("overrides,meta,origin", [
+    ({}, {}, None), ({}, {}, lambda: False),
+    ({"environmentId": "remote"}, {}, lambda: True),
+    ({"serverName": "other"}, {}, lambda: True),
+    ({"provider": "other"}, {}, lambda: True),
+    ({}, {"persist": None}, lambda: True),
+    ({}, {"persist": ["always"]}, lambda: True),
+    ({}, {"persist": "session,always"}, lambda: True),
+    ({}, {"persist": {"session": True}}, lambda: True),
+    ({}, {"connector_id": "other"}, lambda: True),
+    ({}, {"tool_params": {"app": " "}}, lambda: True),
+    ({}, {"tool_params": {"app": "example", "scope": "other"}}, lambda: True),
+    ({}, {"codex_sensitive_action": True}, lambda: True),
+    ({}, {"codex_strict_auto_review": True}, lambda: True),
+    ({}, {"codex_request_type": "input"}, lambda: True),
+])
+def test_session_access_rejects_unoffered_or_untrusted_choice(overrides, meta, origin):
+    params = {**mcp_params(), **overrides}
+    params["_meta"].update(meta)
+    request = codex_request(MCP_ELICITATION, params, mcp_origin=origin)
+    questions, build = request.describe("Codex", None)
+    assert [opt["key"] for opt in questions[0]["options"]] == ["允许本次", "拒绝本次", "取消本次请求"]
+    for invalid in ("本会话允许", "永久允许"):
+        with pytest.raises(ValueError):
+            build({"approval_decision": invalid})
+
+
 def test_approval_binds_running_bridge_to_reviewed_registration(tmp_path, monkeypatch):
     binary = tmp_path / "bridge"
     binary.write_bytes(b"verified")
@@ -912,7 +976,7 @@ async def test_mcp_data_or_url_waits_for_manual_resolution(
     await asyncio.sleep(0)
     interaction = session.exec(select(QuestionInteraction).where(QuestionInteraction.status == "pending")).one()
     card = str(engine.feishu_bridge._send_interactive.await_args)
-    assert "private-test-value" not in card and "允许本次" not in card and choice in card
+    assert "private-test-value" not in card and "允许本次" not in card and "本会话允许" not in card and choice in card
     assert not pending.done()
     question = engine.service.get_questions_for_interaction(interaction.id)[0]
     await engine.service.submit_question_answer(question.id, choice, choice, False, "user")

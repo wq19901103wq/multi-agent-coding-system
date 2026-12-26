@@ -34,19 +34,34 @@ def _mcp_tool_approval(params: dict[str, Any]) -> bool:
     )
 
 
-def _one_time_computer_action(params: dict[str, Any]) -> bool:
+def _computer_action(params: dict[str, Any]) -> bool:
     if not _mcp_tool_approval(params):
         return False
     meta = params["_meta"]
     # A trusted JS call can still ask for data, a sensitive confirmation,
     # or an unrelated action. Never infer a grant for those from the parent.
     return (
-        meta.get("connector_id") == "computer-use" and meta.get("riskLevel") == "low"
+        params.get("serverName") == "cua_repl" and params.get("environmentId") == "local"
+        and meta.get("connector_id") == "computer-use"
         and meta.get("codex_request_type", "approval_request") == "approval_request"
         and all(meta.get(key, False) is False for key in (
             "codex_sensitive_action", "codex_strict_auto_review",
         ))
         and set(params["requestedSchema"]) <= {"type", "properties", "required"}
+    )
+
+
+def _offers_app_session(params: dict[str, Any]) -> bool:
+    if not _computer_action(params):
+        return False
+    meta = params["_meta"]
+    target = meta.get("tool_params")
+    persist = meta.get("persist")
+    # Codex accepts either a single mode or an array of offered modes.
+    return (
+        isinstance(target, dict) and set(target) == {"app"}
+        and isinstance(target["app"], str) and bool(target["app"].strip())
+        and (persist == "session" or isinstance(persist, list) and "session" in persist)
     )
 
 
@@ -105,13 +120,17 @@ def codex_request(
             raise RuntimeError("Native approval request is incomplete")
         if method == MCP_ELICITATION and not _mcp_tool_approval(params):
             return _manual_mcp_request(params)
-        return _native_approval_spec(method, {**params, "provider": provider}, file_changes=changes)
+        return _native_approval_spec(
+            method, {**params, "provider": provider}, file_changes=changes,
+            mcp_origin=mcp_origin if params.get("provider", "Codex") == "Codex" else None,
+        )
 
     def authorization(service, project_id):
         if method != MCP_ELICITATION:
             return service.get_native_approval_authorization(project_id, method, params)
         if (mcp_origin is None or not mcp_origin()
-                or params.get("provider", "Codex") != "Codex" or not _one_time_computer_action(params)):
+                or params.get("provider", "Codex") != "Codex" or not _computer_action(params)
+                or params["_meta"].get("riskLevel") != "low"):
             return None
         if not service.is_current_operation(
             project_id, "codex", params.get("threadId"), params.get("turnId"),
@@ -121,7 +140,7 @@ def codex_request(
 
     def matches_grant(response):
         if method == MCP_ELICITATION:
-            # The request may offer session/always. Never persist either choice.
+            # Project grants only authorize one call, even when the user can choose a session.
             return response == {"action": "accept", "content": {}, "_meta": None}
         if method == "item/permissions/requestApproval":
             return response == {"permissions": params["permissions"], "scope": "turn"}
@@ -140,6 +159,7 @@ def _native_approval_spec(
     params: dict[str, Any],
     *,
     file_changes: list[dict[str, Any]] | None = None,
+    mcp_origin: Callable[[], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], Callable[[dict[str, str]], dict[str, Any]]]:
     """Map Codex v2 approval requests to one mobile choice and response.
 
@@ -176,7 +196,18 @@ def _native_approval_spec(
             details.append("参数：" + json.dumps(
                 visible_arguments(metadata["tool_params"]), ensure_ascii=False,
             ))
-        labels = {"允许本次": "accept", "拒绝本次": "decline", "取消本次请求": "cancel"}
+        labels = {"允许本次": ("accept", "只批准这一次工具调用，不保存长期或会话授权")}
+        if (provider_name == "Codex" and mcp_origin is not None
+                and _offers_app_session(params) and mcp_origin()):
+            if metadata.get("riskLevel") == "high":
+                details.append("插件将访问此应用标为高风险。")
+            labels["本会话允许"] = (
+                "accept", "允许当前原生会话继续使用此应用，可能包括读取、按键和粘贴。会话结束后失效。",
+            )
+        labels.update({
+            "拒绝本次": ("decline", "拒绝这一次工具调用"),
+            "取消本次请求": ("cancel", "取消此审批请求，由 Codex 处理后续"),
+        })
         questions = [{
             "question_id": question_id,
             "decision_key": question_id,
@@ -185,11 +216,7 @@ def _native_approval_spec(
             "reason": redact_text("\n".join(details)),
             "options": [
                 {"key": label, "label": label, "description": description}
-                for label, description in (
-                    ("允许本次", "只批准这一次工具调用，不保存长期或会话授权"),
-                    ("拒绝本次", "拒绝这一次工具调用"),
-                    ("取消本次请求", "取消此审批请求，由 Codex 处理后续"),
-                )
+                for label, (_, description) in labels.items()
             ],
             "allow_free_text": False,
             "sensitivity": "internal",
@@ -199,8 +226,9 @@ def _native_approval_spec(
             choice = selected.get(question_id, "")
             if choice not in labels:
                 raise ValueError("MCP approval response did not match a native option")
-            action = labels[choice]
-            return {"action": action, "content": {} if action == "accept" else None, "_meta": None}
+            action = labels[choice][0]
+            meta = {"persist": "session"} if choice == "本会话允许" else None
+            return {"action": action, "content": {} if action == "accept" else None, "_meta": meta}
 
         return questions, build
 

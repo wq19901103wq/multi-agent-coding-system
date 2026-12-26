@@ -23,7 +23,8 @@ MAC 的 Codex 项目可以通过 Google 官方 [Chrome DevTools MCP](https://git
 ## 连接失败
 
 - 飞书/MAC 项目使用 `mac_chrome`，不是桌面聊天的 `@Chrome` 入口；安装桌面扩展不代表 MAC 的 DevTools 连接已启用。
-- Codex 的 MCP 工具审批通过原生 `mcpServer/elicitation/request` 投影到飞书。先展示原问题和脱敏参数。原私聊已设置 `native_once` 且当前主助手会话、轮次和请求仍有效时，MAC 本地选择「允许本次」，不调用 Owner，不保存会话或长期权限。其他可操作的审批由用户在原卡选择。命令清单不覆盖 MCP。自动放行仅适用于本机内置电脑操作插件发出的低风险请求。Codex 原生调用、主助手会话和轮次须匹配，提交时仍须有效。其他工具审批由用户处理。表单和链接请求仅可手动拒绝或取消，MAC 不采集数据或打开链接。
+- 飞书出现 `Allow Computer Use to use "Google Chrome"?` 时，请求来自电脑操作插件。通过验证的本机插件明确提供会话授权时，可手动选「本会话允许」。当前原生会话内，插件可以继续操作该应用，包括读取、按键和粘贴。只想批准眼前这一步时选「允许本次」。是否再次询问由原生插件决定。此选择不改变其他项目的审批设置，也不代替 Chrome 自身的连接确认。
+- Codex 的 MCP 工具审批通过原生 `mcpServer/elicitation/request` 投影到飞书，先展示原问题和脱敏参数。项目的 `native_once` 或 `computer_use_once` 仅对符合条件的低风险电脑操作自动选择「允许本次」。高风险操作等用户选择。命令清单不覆盖 MCP。表单和链接请求仅可手动拒绝或取消，MAC 不采集数据或打开链接。
 - 若立即出现 `user rejected MCP tool call`，应先核对事件中的 MCP 审批是否已成功投影，不能直接归因于真人拒绝或要求重装扩展。
 - 提示开启远程调试：检查上述 Chrome 内置页面；无需重复安装扩展。
 - 文件存在但报 `EPERM` / `permission denied`：检查 macOS「隐私与安全性 → 文件与文件夹」中实际 MCP 宿主对 Google Chrome 应用数据的访问权限。桌面聊天和 LaunchDaemon 后台宿主的权限不共享；不要把此错误当成调试开关未开启，也不要修改 TCC 数据库或复制浏览器资料绕过权限。

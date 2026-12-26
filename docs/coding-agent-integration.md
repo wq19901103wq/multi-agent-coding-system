@@ -104,8 +104,12 @@ ADAPTERS["example_cli"] = CodingAgent(
 - 支持运行中追加时，校验当前轮次后提交。协议不支持或明确未提交时，像 DSH 一样抛出 `ProjectLeadRuntimeError`，由宿主将消息排到下一轮。不要返回虚假的成功回执。
 - 支持当前轮完工提醒时实现 `notify_completion(thread_id, turn_id, text)`。只向匹配的活动轮次发送内部状态。没有该接口时，沿用派工工具回执中的 `completion_notices`。
 - 用 `AgentEvent` 和 `TurnResult` 返回公开事件与终态。通过[审批适配层](../src/mac_system/agents/approval_adapter.py)转换原生审批和提问，交给宿主判断授权并展示原卡，再把答复送回原请求。
-- Codex 的 MCP 工具审批复用同一次性授权和回执流程。仅当前主助手会话、当前轮次的 `mcp_tool_call` 空表单可按 `native_once` 返回 `{"action":"accept","content":{},"_meta":null}`。不把请求列出的持久化选项带入答复。验收覆盖重复请求、授权撤回、回执投递失败和断流，见 `tests/test_native_approval.py` 和 `tests/test_root_runtime.py`。自动放行仅适用于本机内置电脑操作插件发出的低风险请求。Codex 原生调用、主助手会话和轮次须匹配，提交时仍须有效。其他工具审批由用户处理。表单和链接请求仅可手动拒绝或取消，MAC 不采集数据或打开链接。
-- 发布时由启动器指定 `MAC_CUA_CONFIG` 和 `MAC_CUA_SHA256`。后者按插件清单、注册文件、已验签程序顺序记录摘要，用冒号分隔。仅信任当前 Codex 进程首次启动且就绪的本地电脑操作连接。按注册参数确认唯一直接子进程在就绪前已启动，核对路径、文件版本和环境。匹配不唯一、连接重载或来源不明时转人工。缺少配置、升级后摘要变化或进程已退出时保留人工审批。
+- Codex 的 MCP 工具审批复用同一次性授权和回执流程。仅当前主助手会话、当前轮次的低风险电脑操作 `mcp_tool_call` 空表单可按原项目授权自动返回 `{"action":"accept","content":{},"_meta":null}`。其他工具审批由用户处理。表单和链接请求仅可手动拒绝或取消，MAC 不采集数据或打开链接。
+- 已验证的本机电脑操作插件请求访问单个应用，且 `_meta.persist` 为 `"session"` 或包含该值的列表时，卡片增加「本会话允许」。只有用户明确选择才返回 `{"action":"accept","content":{},"_meta":{"persist":"session"}}`。写入时若原始调用或桥接进程已失效，取消该审批。会话授权由原生插件管理，MAC 不写项目授权，也不提供永久允许。验收见 `tests/test_native_approval.py` 和 `tests/test_root_runtime.py`。
+- 启动器用 `MAC_CUA_CONFIG` 指定注册文件，用 `MAC_CUA_SHA256` 依次记录插件清单、注册文件、已验签程序的 SHA-256，以冒号分隔。原版本和自定义路径仍须精确匹配。缺少配置或摘要格式错误时保留人工审批。
+- 仅当原路径是 `~/.codex/plugins/cache/openai-bundled/unified-computer-use/<版本>/.mcp.json` 时，MAC 才跟随 `/Applications/ChatGPT.app` 内置的更高版本。旧目录可以已被清理。版本取自应用内置清单，并与应用版本及缓存清单核对。每次用 macOS 校验应用、桥接程序和辅助服务的签名、OpenAI 团队标识及各自的程序标识。签名校验失败、路径重定向或校验期间文件变化时转人工。
+- 桌面端会将内置模板生成可运行的注册文件。MAC 核对启动命令、参数、启用状态、传入的环境变量名及模板其余字段。环境中的版本、用户目录、可信代码路径和辅助服务路径逐项核对。其余环境值包含审批策略和工具定义，按键排序后以紧凑 JSON 计算 SHA-256，与 `codex_computer.py` 中的已审阅摘要比对。若这些设置变化，须审阅差异后更新摘要。不得从待验证的缓存自动更新信任依据。
+- 两条路径都只接受当前 Codex 进程首次启动且就绪的本地连接。核对唯一直接子进程的参数、程序路径、环境和启动时间。进程退出、匹配不唯一或连接重载时转人工。识别升级不会写回启动器配置或修改项目授权。仍须命中原项目 `native_once` 或 `computer_use_once`，且只对符合条件的低风险请求选择「允许本次」。
 - 需要持久工具、累计用量或原生子任务事件时，在同一条登记中传入 `capabilities=LeadCapabilities(...)`，对应字段为 `persistent_tools`、`cumulative_usage`、`native_children`。
 
 ## 独立的 Project Owner 权限

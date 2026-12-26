@@ -3068,11 +3068,15 @@ async def test_codex_root_can_disable_execution_environment_without_hiding_host_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", [
-    "sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain",
-    "resolved", "disconnected", "subagent",
+@pytest.mark.parametrize("method,outcome", [
+    (method, outcome)
+    for method in ("item/commandExecution/requestApproval", "mcpServer/elicitation/request")
+    for outcome in ("sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain",
+                    "resolved", "disconnected", "subagent")
+] + [
+    ("mcpServer/elicitation/request", "manual_session"),
+    ("mcpServer/elicitation/request", "session_bridge_exited"),
 ])
-@pytest.mark.parametrize("method", ["item/commandExecution/requestApproval", "mcpServer/elicitation/request"])
 async def test_native_approval_transport_tracks_live_root_request(
     monkeypatch, tmp_path, outcome, method
 ):
@@ -3084,6 +3088,7 @@ async def test_native_approval_transport_tracks_live_root_request(
         "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "command-1"},
     }
     accept, decline = {"decision": "accept"}, {"decision": "decline"}
+    manual_session = outcome in {"manual_session", "session_bridge_exited"}
     if method == "mcpServer/elicitation/request":
         request["params"].pop("itemId")
         request["params"].update({
@@ -3094,6 +3099,10 @@ async def test_native_approval_transport_tracks_live_root_request(
         })
         accept = {"action": "accept", "content": {}, "_meta": None}
         decline = {"action": "decline", "content": None, "_meta": None}
+        if manual_session:
+            request["params"]["_meta"].update(
+                persist=["session", "always"], riskLevel="high", tool_params={"app": "example"},
+            )
 
     class ApprovalProcess(_FakeProcess):
         async def receive(self, message):
@@ -3203,11 +3212,17 @@ async def test_native_approval_transport_tracks_live_root_request(
     async def on_approval(req, reply):
         root_calls.append((req.request_key, req.turn_id))
         assert reply.is_pending()
-        if method == "mcpServer/elicitation/request":
+        if method == "mcpServer/elicitation/request" and not manual_session:
             service = Mock()
             service.get_operation_approval_authorization.return_value = {"scope": "native_once"}
             assert req.authorization(service, "project") == {"scope": "native_once"}
         try:
+            if manual_session:
+                _, build = req.describe("Codex", None)
+                result = build({"approval_decision": "本会话允许"})
+                if outcome == "session_bridge_exited":
+                    bridge.is_running.return_value = False
+                return result
             if outcome in {"sent", "terminal_during_drain", "deferred_write_error", "incomplete_drain"}:
                 def submit(write):
                     assert process.stdin.limits == (0, 0)
@@ -3264,7 +3279,11 @@ async def test_native_approval_transport_tracks_live_root_request(
         assert key.startswith(f"native-approval:{method}:mcp-elicitation:")
     else:
         assert key == f"native-approval:{method}:command-1"
-    if outcome == "subagent":
+    if manual_session:
+        assert ordinary_calls == [] and handler_exited.is_set()
+        assert responses == ([{**accept, "_meta": {"persist": "session"}}] if outcome == "manual_session"
+                             else [{"action": "cancel", "content": None, "_meta": None}])
+    elif outcome == "subagent":
         assert root_calls == []
         assert responses == [decline]
     else:
