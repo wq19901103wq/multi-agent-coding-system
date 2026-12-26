@@ -104,6 +104,7 @@ ADAPTERS["example_cli"] = CodingAgent(
 - 支持运行中追加时，校验当前轮次后提交。协议不支持或明确未提交时，像 DSH 一样抛出 `ProjectLeadRuntimeError`，由宿主将消息排到下一轮。不要返回虚假的成功回执。
 - 支持当前轮完工提醒时实现 `notify_completion(thread_id, turn_id, text)`。只向匹配的活动轮次发送内部状态。没有该接口时，沿用派工工具回执中的 `completion_notices`。
 - 用 `AgentEvent` 和 `TurnResult` 返回公开事件与终态。通过[审批适配层](../src/mac_system/agents/approval_adapter.py)转换原生审批和提问，交给宿主判断授权并展示原卡，再把答复送回原请求。
+- 各主助手在原生协议支持时提供「本会话允许」，由用户手动选择。Kimi 的 Wire 审批返回 `approve_for_session`。Claude Code 仅在 SDK 为当前工具明确提供一条可完整展示的会话允许规则（`addRules`、`allow`、`session`）时展示规则范围，原样返回该规则。不会将写入用户或项目配置的建议转成会话授权。当前 DSH 的 ACP 只提供 `allow_once` 和 `reject_once`，不推断 `allow_always` 为会话权限。自动审批始终按次处理。
 - Codex 的 MCP 工具审批复用同一次性授权和回执流程。仅当前主助手会话、当前轮次的低风险电脑操作 `mcp_tool_call` 空表单可按原项目授权自动返回 `{"action":"accept","content":{},"_meta":null}`。其他工具审批由用户处理。表单和链接请求仅可手动拒绝或取消，MAC 不采集数据或打开链接。
 - 已验证的本机电脑操作插件请求访问单个应用，且 `_meta.persist` 为 `"session"` 或包含该值的列表时，卡片增加「本会话允许」。只有用户明确选择才返回 `{"action":"accept","content":{},"_meta":{"persist":"session"}}`。写入时若原始调用或桥接进程已失效，取消该审批。会话授权由原生插件管理，MAC 不写项目授权，也不提供永久允许。验收见 `tests/test_native_approval.py` 和 `tests/test_root_runtime.py`。
 - 启动器用 `MAC_CUA_CONFIG` 指定注册文件，用 `MAC_CUA_SHA256` 依次记录插件清单、注册文件、已验签程序的 SHA-256，以冒号分隔。原版本和自定义路径仍须精确匹配。缺少配置或摘要格式错误时保留人工审批。

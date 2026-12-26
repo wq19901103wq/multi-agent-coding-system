@@ -103,7 +103,8 @@ def operation_resolution(response, *, actor="AI Project Owner 已代你选择"):
 
 
 def operation_approval(*, runtime, item_id: str, command: str, reason: str, cwd: str,
-                       choices: tuple[str, ...], pending: Callable[[], bool]) -> ApprovalRequest:
+                       choices: tuple[str, ...], pending: Callable[[], bool],
+                       session_description: str | None = None) -> ApprovalRequest:
     """Simple operation approval. Never add an option the adapter did not offer."""
     provider, thread_id, turn_id = runtime.display_name, runtime.thread_id, runtime.active_turn_id
     if not item_id or not thread_id or not turn_id or not choices:
@@ -111,6 +112,8 @@ def operation_approval(*, runtime, item_id: str, command: str, reason: str, cwd:
     if not isinstance(command, str):
         command = ""
     labels = command_labels(provider)
+    if session_description:
+        labels["acceptForSession"] = ("本会话允许", redact_text(session_description))
     candidates = [(labels[value][0], value, labels[value][1]) for value in choices]
 
     def describe(_name, _changes):

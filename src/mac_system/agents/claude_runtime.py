@@ -18,7 +18,7 @@ from uuid import uuid4
 import psutil
 from claude_agent_sdk import (
     AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, CLIConnectionError,
-    PermissionResultAllow, PermissionResultDeny, ResultMessage, SystemMessage,
+    PermissionResultAllow, PermissionResultDeny, PermissionUpdate, ResultMessage, SystemMessage,
     TextBlock, ToolResultBlock, ToolUseBlock, UserMessage,
     create_sdk_mcp_server, tool as sdk_tool,
 )
@@ -28,11 +28,36 @@ from mac_system.agents.root_runtime import (
     ProjectLeadRuntime, ProjectLeadRuntimeError, ToolContext, TurnResult, TurnSuperseded,
     _isolated_project_process_env, finish_cleanup,
 )
+from mac_system.utils.redaction import redact_text
 
 logger = logging.getLogger(__name__)
 
 _IDLE_GRACE_SECONDS = 2
 _ABORTED = {"aborted_streaming", "aborted_tools"}
+
+
+def _session_rule(name, context):
+    """Only expose a native, unambiguous session rule for the requested tool."""
+    suggestions = getattr(context, "suggestions", None)
+    if (getattr(context, "agent_id", None) or not isinstance(suggestions, list)
+            or len(suggestions) != 1 or not isinstance(suggestions[0], PermissionUpdate)):
+        return None
+    update = suggestions[0]
+    if (update.type != "addRules" or update.destination != "session" or update.behavior != "allow"
+            or update.mode is not None or update.directories is not None
+            or not isinstance(update.rules, list) or len(update.rules) != 1):
+        return None
+    rule = update.rules[0]
+    if getattr(rule, "tool_name", None) != name:
+        return None
+    content = rule.rule_content
+    if content is not None and (not isinstance(content, str) or not content.strip()):
+        return None
+    scope = f"{name}({content})" if content else f"{name} 的全部操作"
+    if len(scope) > 160 or not scope.isprintable() or redact_text(scope) != scope:
+        return None
+    # Freeze the SDK suggestion before displaying it. Never change its destination.
+    return PermissionUpdate.from_dict(update.to_dict()), f"仅当前 Claude Code 会话允许 {scope}"
 
 
 def claude_runtime_env(settings) -> dict[str, str]:
@@ -461,15 +486,24 @@ class ClaudeCodeThread(ProjectLeadRuntime):
                     q["question"]: ", ".join(answers[str(i)]["answers"])
                     for i, q in enumerate(native_questions)}})
             # Only the native one-use allow response is eligible for a project grant.
+            session = _session_rule(name, context)
+            binding = self.thread_id, self.active_turn_id, self._client
             response = await self._host_request(operation_approval(
                 runtime=self, pending=lambda: not self._closed and not self._interrupted,
                 item_id=context.tool_use_id, cwd=str(self.cwd),
                 reason=context.description or f"Claude Code 请求使用 {name}",
                 command=(arguments.get("command") or "") if name == "Bash"
                         else f"{name} {json.dumps(arguments, ensure_ascii=False)}",
-                choices=("accept", "decline", "cancel"),
+                choices=(("accept", "acceptForSession", "decline", "cancel")
+                         if session else ("accept", "decline", "cancel")),
+                session_description=session[1] if session else None,
             ))
             decision = response.get("decision")
+            if decision == "acceptForSession":
+                if (not session or self._closed or self._interrupted
+                        or binding != (self.thread_id, self.active_turn_id, self._client)):
+                    return PermissionResultDeny(message="No matching live Claude Code session rule")
+                return PermissionResultAllow(updated_permissions=[session[0]])
             if decision == "cancel":
                 self._interrupted = True
             return (PermissionResultAllow() if decision == "accept" else

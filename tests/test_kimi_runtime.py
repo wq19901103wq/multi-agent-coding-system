@@ -400,7 +400,11 @@ async def test_wire_parallel_requests_approval_question_tool(wire):
         observed.append(request)
         await release.wait()
         if isinstance(request, ApprovalRequest):
-            return {'decision': 'acceptForSession'}
+            questions, build = request.describe("Kimi", None)
+            assert "本会话允许" in [o["key"] for o in questions[0]["options"]]
+            answer = build({"approval_decision": "本会话允许"})
+            assert not request.matches_grant(answer)
+            return answer
         return {'answers': {'0': {'answers': ['A']}}}
     runtime.server_request_handler = handler
     runtime.tools = {'status': DynamicTool('status', 'status', {'type': 'object'},

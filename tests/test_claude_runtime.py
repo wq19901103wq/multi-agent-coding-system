@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from claude_agent_sdk import (
-    AssistantMessage, PermissionResultAllow, PermissionResultDeny,
+    AssistantMessage, PermissionResultAllow, PermissionResultDeny, PermissionUpdate,
     ResultMessage, SystemMessage, TextBlock, ThinkingBlock,
     ToolResultBlock, ToolUseBlock, UserMessage,
 )
@@ -361,6 +361,68 @@ async def test_native_questions_permissions_and_live_tool_bindings(runtime):
     client.idle()
     await task
     assert child.cancelled() and not runtime._delegations
+
+
+@pytest.mark.parametrize("choice", ["允许本次", "本会话允许", "changed_turn"])
+async def test_native_session_rule_requires_manual_selection(runtime, choice):
+    task, client = await start(runtime)
+    rule = {"toolName": "Bash", "ruleContent": "git status"}
+    native = {"type": "addRules", "destination": "session", "behavior": "allow", "rules": [rule]}
+    update = PermissionUpdate.from_dict(native)
+    context = SimpleNamespace(tool_use_id="id", description="cmd", suggestions=[update])
+    turn = runtime.active_turn_id
+
+    async def handler(request):
+        questions, build = request.describe("Claude Code", None)
+        options = questions[0]["options"]
+        assert options[1]["key"] == "本会话允许"
+        assert "Bash(git status)" in options[1]["description"]
+        assert request.automatic({"session": {"decision": "acceptForSession"},
+                                  "once": {"decision": "accept"}}) == "once"
+        assert not request.matches_grant({"decision": "acceptForSession"})
+        update.destination = "userSettings"
+        if choice == "changed_turn":
+            runtime.active_turn_id = "another"
+        return build({"approval_decision": "本会话允许" if choice == "changed_turn" else choice})
+
+    runtime.server_request_handler = handler
+    answer = await runtime._permission("Bash", {"command": "git status"}, context)
+    runtime.active_turn_id = turn
+    if choice == "changed_turn":
+        assert isinstance(answer, PermissionResultDeny)
+    elif choice == "本会话允许":
+        assert [u.to_dict() for u in answer.updated_permissions] == [native]
+    else:
+        assert isinstance(answer, PermissionResultAllow) and answer.updated_permissions is None
+    client.result()
+    client.idle()
+    await task
+
+
+@pytest.mark.parametrize("override", [
+    {"destination": "userSettings"}, {"destination": "projectSettings"}, {"destination": "localSettings"},
+    {"type": "setMode"}, {"type": "replaceRules"}, {"behavior": "deny"},
+    {"rules": [{"toolName": "Write"}]}, {"rules": [{"toolName": "Bash"}, {"toolName": "Edit"}]},
+    {"rules": [{"toolName": "Bash", "ruleContent": "x" * 250}]},
+])
+async def test_unsafe_or_ambiguous_rules_do_not_offer_session(runtime, override):
+    task, client = await start(runtime)
+    native = {"type": "addRules", "destination": "session", "behavior": "allow",
+              "rules": [{"toolName": "Bash", "ruleContent": "pwd"}], **override}
+    context = SimpleNamespace(tool_use_id="id", description="cmd", suggestions=[PermissionUpdate.from_dict(native)])
+
+    async def handler(request):
+        questions, build = request.describe("Claude Code", None)
+        assert "本会话允许" not in str(questions)
+        with pytest.raises(ValueError):
+            build({"approval_decision": "本会话允许"})
+        return {"decision": "acceptForSession"}
+
+    runtime.server_request_handler = handler
+    assert isinstance(await runtime._permission("Bash", {"command": "pwd"}, context), PermissionResultDeny)
+    client.result()
+    client.idle()
+    await task
 
 
 async def test_foreign_session_result_fails_closed(runtime):
